@@ -173,10 +173,6 @@ carried — PyTorch stopped publishing Intel Mac builds after 2.2 — and fall b
 their own. Every binary inside it is signed on its own before the app is, since `codesign --deep`
 does not look in `Resources`. Like the recogniser, a failed build warns and leaves it out.
 
-Booth's AcoustID application key goes in at compile time from `BOOTH_ACOUSTID_KEY`, which the
-workflow sets from the repository's `ACOUSTID_KEY` secret; without the secret the app is built
-without it, and the workflow says so.
-
 To run either window without packaging anything:
 
 ```sh

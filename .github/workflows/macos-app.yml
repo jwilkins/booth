@@ -61,20 +61,12 @@ jobs:
           # The release's own name, so the disk image and the bundle agree with
           # the tag rather than with whatever the manifest last said.
           BOOTH_VERSION: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
-          # Booth's own AcoustID application key, compiled in so that
-          # identifying tracks works with nothing set: see
-          # `booth_cli::tag::acoustid::BUNDLED_KEY`. Empty, and the app asks
-          # for a key of one's own as before, until the secret is set.
-          BOOTH_ACOUSTID_KEY: ${{ secrets.ACOUSTID_KEY }}
         run: scripts/package-macos.sh
 
       # Unsigned by design: signing needs a Developer ID certificate, which
       # belongs in this repository's secrets rather than in the workflow. Set
       # BOOTH_SIGN_IDENTITY and BOOTH_NOTARY_PROFILE here once there is one.
       - name: Check the app is put together properly
-        env:
-          # Whether there is one, and not the key itself.
-          HAS_ACOUSTID_KEY: ${{ secrets.ACOUSTID_KEY != '' }}
         run: |
           set -euo pipefail
           app=dist/Booth.app
@@ -89,11 +81,6 @@ jobs:
           lipo -info "$app/Contents/MacOS/booth" | grep -q x86_64
           # The command-line tool in the bundle actually runs.
           "$app/Contents/MacOS/booth-cli" --version
-          # Said on the run's summary, so a release built without the key is
-          # one somebody notices.
-          if [ "$HAS_ACOUSTID_KEY" != true ]; then
-            echo "::warning::no ACOUSTID_KEY secret: this app carries no AcoustID key"
-          fi
           # The recogniser, where it built: both architectures, nothing of its
           # own to load, and it runs. Where it did not build, the packaging
           # step said so as a warning, and the app ships without it.

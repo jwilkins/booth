@@ -326,16 +326,13 @@ never sees.
 ## Identifying tracks
 
 Analysis also fingerprints each track and asks AcoustID and MusicBrainz what it
-is, filling in names the file does not carry. AcoustID needs a key, and the
-released app carries Booth's own — an application's key, which names the
-program and not the person, as MusicBrainz Picard carries its own — so it
-works with nothing set. A key of your own, free from
+is, filling in names the file does not carry. AcoustID needs a key, and Booth
+carries its own — an application's key, which names the program and not the
+person, as MusicBrainz Picard carries its own — so it works with nothing set,
+in the app and in a build from source alike. A key of your own, free from
 [acoustid.org](https://acoustid.org/new-application), in Settings or as
 `ACOUSTID_API_KEY`, comes first, and counts against your own allowance rather
-than everybody's. Booth's is compiled in from `BOOTH_ACOUSTID_KEY`, which the
-release workflow sets from the repository's `ACOUSTID_KEY` secret, so a build
-from source has none and wants one of yours; without any, the rest still works
-and the window says so.
+than everybody's.
 
 What happens to a match depends on how sure it is and on what the track already
 claims:

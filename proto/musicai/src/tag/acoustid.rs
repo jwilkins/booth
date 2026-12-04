@@ -27,15 +27,18 @@ pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(340);
 /// `ACOUSTID_API_KEY` still comes first, and is somebody's own allowance
 /// rather than everybody's.
 ///
-/// Taken from `BOOTH_ACOUSTID_KEY` when the program is compiled, which the
-/// macOS release workflow sets from the repository's `ACOUSTID_KEY` secret: in
-/// every release, then, and out of the source, where anyone could take it and
-/// spend Booth's allowance under Booth's name. Empty in a build made without
-/// it, and then a key of one's own is what there is, as before. The key comes
-/// from <https://acoustid.org/new-application>.
+/// Booth's own, registered at <https://acoustid.org/new-application> and
+/// carried in the source as the rekordbox keys are, so that every build has it
+/// — a release, and one made from a checkout. Checked on 4 December 2026: a
+/// lookup with it is answered, where one with a made-up key comes back
+/// `invalid API key`.
+///
+/// `BOOTH_ACOUSTID_KEY`, when the program is compiled, replaces it — for the
+/// day it is replaced with another, without waiting on a release of the
+/// source — and an empty one is no key at all rather than this one blanked.
 pub const BUNDLED_KEY: &str = match option_env!("BOOTH_ACOUSTID_KEY") {
-    Some(key) => key,
-    None => "",
+    Some(key) if !key.is_empty() => key,
+    _ => "0uXR7jHkhK",
 };
 
 /// The key to look up with: the one given where there is one, and this
@@ -177,6 +180,12 @@ fn first_artist(recording: &Value) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_build_carries_booths_own_key() {
+        assert!(!BUNDLED_KEY.trim().is_empty());
+        assert_eq!(key(None).as_deref(), Some(BUNDLED_KEY));
+    }
 
     #[test]
     fn somebodys_own_key_comes_first_and_the_builds_own_after() {
