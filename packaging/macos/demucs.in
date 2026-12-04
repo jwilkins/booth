@@ -1,0 +1,15 @@
+# What Booth.app carries to separate stems with, on Apple silicon.
+#
+# Regenerate the lock after changing this:
+#
+#     uv pip compile packaging/macos/demucs.in --python-platform aarch64-apple-darwin \
+#         --python-version 3.12 --generate-hashes --no-header -o packaging/macos/demucs-arm64.txt
+#
+# scripts/bundle-demucs.sh installs the lock, every file checked against its hash.
+
+demucs==4.1.0
+# demucs imports it and declares it only for Intel Macs.
+numpy
+# The newest PyTorch with an Apple silicon wheel for macOS 11, which Booth runs
+# on; 2.6 and later want 14. demucs asks for 2.1 or later.
+torch==2.5.1

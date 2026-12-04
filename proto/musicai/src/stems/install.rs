@@ -273,6 +273,14 @@ fn pipx_bin_dir() -> Option<PathBuf> {
 
 /// Look for a program, including where a pipx install would have just put it.
 pub fn locate(program: &OsStr) -> Option<PathBuf> {
+    // demucs by its bare name is the one Booth.app carries, where it carries
+    // one: pinned and known to work, ahead of whatever the path happens to
+    // hold. A path somebody gave, or another program, is looked for as named.
+    if program == OsStr::new("demucs") {
+        if let Some(bundled) = super::demucs::bundled() {
+            return Some(bundled);
+        }
+    }
     find_executable(program).or_else(|| {
         // Only worth checking pipx's directory for a bare name; an explicit
         // path means the user knows where it is.

@@ -9,6 +9,10 @@
 # what lets cueing from the words run with nothing installed: the window looks
 # for `whisper-cli` next to itself before anywhere else.
 #
+# With BOOTH_DEMUCS_DIR set to what scripts/bundle-demucs.sh built, demucs —
+# its launcher and its own Python — goes in at Resources/demucs, which is where
+# the window and booth-cli look for it before anywhere else.
+#
 # This is only file copying and a plist substitution, so it runs anywhere. That
 # is deliberate: the bundle layout is the part worth checking, and keeping it
 # free of macOS-only tools means it can be checked without a Mac.
@@ -61,6 +65,17 @@ if [ -n "$WHISPER_CLI" ] || [ -n "$WHISPER_LICENSE" ]; then
 	install -m 755 "$WHISPER_CLI" "$APP/Contents/MacOS/whisper-cli"
 	mkdir -p "$APP/Contents/Resources/Licenses"
 	install -m 644 "$WHISPER_LICENSE" "$APP/Contents/Resources/Licenses/whisper.cpp.txt"
+fi
+
+# demucs and the Python it runs in, where package-macos.sh managed to build them.
+DEMUCS_DIR=${BOOTH_DEMUCS_DIR:-}
+if [ -n "$DEMUCS_DIR" ]; then
+	if [ ! -x "$DEMUCS_DIR/bin/demucs" ] || [ ! -d "$DEMUCS_DIR/python" ]; then
+		echo "BOOTH_DEMUCS_DIR has no bin/demucs and python/ in it: $DEMUCS_DIR" >&2
+		exit 1
+	fi
+	mkdir -p "$APP/Contents/Resources"
+	cp -R "$DEMUCS_DIR" "$APP/Contents/Resources/demucs"
 fi
 
 install -m 644 "$RESOURCES/icon.icns" "$APP/Contents/Resources/icon.icns"

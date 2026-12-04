@@ -326,12 +326,16 @@ never sees.
 ## Identifying tracks
 
 Analysis also fingerprints each track and asks AcoustID and MusicBrainz what it
-is, filling in names the file does not carry. AcoustID needs a key: one of
-your own, free from [acoustid.org](https://acoustid.org/new-application), in
-Settings or as `ACOUSTID_API_KEY`, or the one a build of Booth carries for
-itself where it carries one — an application's key, which names the program
-and not the person, as MusicBrainz Picard carries its own. Yours comes first.
-Without any, the rest still works and the window says so.
+is, filling in names the file does not carry. AcoustID needs a key, and the
+released app carries Booth's own — an application's key, which names the
+program and not the person, as MusicBrainz Picard carries its own — so it
+works with nothing set. A key of your own, free from
+[acoustid.org](https://acoustid.org/new-application), in Settings or as
+`ACOUSTID_API_KEY`, comes first, and counts against your own allowance rather
+than everybody's. Booth's is compiled in from `BOOTH_ACOUSTID_KEY`, which the
+release workflow sets from the repository's `ACOUSTID_KEY` secret, so a build
+from source has none and wants one of yours; without any, the rest still works
+and the window says so.
 
 What happens to a match depends on how sure it is and on what the track already
 claims:
@@ -933,9 +937,17 @@ Three modes, on the right of the cue row, remembered between runs:
 
 Two choices in Settings, **demucs** by default:
 
-- **demucs** — three stems from one program, and the one most people have.
+- **demucs** — three stems from one program. **Booth.app carries it** on
+  Apple silicon: demucs 4.1.0 with PyTorch 2.5.1 in a Python of its own, at
+  `Booth.app/Contents/Resources/demucs`, so nothing needs installing. It
+  fetches its model weights the first time a model is used — 80 MB for
+  `htdemucs`, four times that for `htdemucs_ft`, which **high** uses — from
+  Meta's server into `~/.cache/torch`, each checked against the hash in its
+  name; after that it runs offline. Intel Macs are not carried: PyTorch stopped
+  publishing Intel Mac builds after 2.2, and demucs 4.1.0 needs `sphn`, which
+  publishes nothing for them. There, and in a build from source, it is
   `pipx install demucs` (with `pipx inject demucs numpy`, which it forgets to
-  depend on).
+  depend on), found on the path.
 - **RoFormer** — `audio-separator`'s BS-RoFormer for the voice, and its demucs
   for the rest. The band-split RoFormers separate a voice about three decibels
   cleaner than the Demucs family, which is the difference between a stem that is
@@ -949,7 +961,7 @@ Two choices in Settings, **demucs** by default:
   record, its vocal stem is silent — zero — wherever nobody sings, and the
   words read off the record cut by it came back line for line.
 
-Neither comes with Booth. Changing the choice renders nothing again on its own:
+RoFormer does not come with Booth. Changing the choice renders nothing again on its own:
 a kit already on disk stays, and **Re-stem** is what asks for a new one. On the
 command line it is `--backend demucs|roformer|dsp`.
 

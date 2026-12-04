@@ -148,6 +148,21 @@ else
 	unset BOOTH_WHISPER_CLI BOOTH_WHISPER_LICENSE
 fi
 
+# -- demucs, so separating stems needs nothing installed --------------------
+#
+# Its own Python, PyTorch and demucs, for Apple silicon: see
+# scripts/bundle-demucs.sh for why not Intel, and for what is pinned. About
+# 380 MB in the bundle and a hundred in the disk image, against a separation
+# that otherwise starts with a Python install. Not fatal, for the reason the
+# recogniser is not.
+echo "==> building demucs"
+if "$REPO/scripts/bundle-demucs.sh" "$DIST/demucs"; then
+	export BOOTH_DEMUCS_DIR=$DIST/demucs
+else
+	echo "::warning::demucs did not build; this app has no separator of its own"
+	unset BOOTH_DEMUCS_DIR
+fi
+
 echo "==> assembling the bundle"
 APP=$("$REPO/scripts/make-bundle.sh" \
 	"$DIST/universal/booth" \
@@ -156,7 +171,26 @@ APP=$("$REPO/scripts/make-bundle.sh" \
 	"$VERSION")
 
 echo "==> signing"
+# Every binary in the bundle gets a signature of its own first. demucs's
+# Python, its libraries and each of PyTorch's and numpy's extension modules are
+# loose Mach-O files under Resources, and `codesign --deep` follows nested
+# bundles and frameworks, not those: left alone they keep whatever their wheels
+# came with, which notarization refuses, and which a re-signed app then seals
+# as data rather than as code. Signed with the same identity as the app, they
+# pass library validation without an entitlement to turn it off.
+sign_nested() {
+	local identity=$1
+	shift
+	find "$APP/Contents/MacOS" "$APP/Contents/Resources" -type f \
+		\( -perm -u+x -o -name '*.so' -o -name '*.dylib' \) -print0 |
+		while IFS= read -r -d '' file; do
+			if file -b "$file" | grep -q '^Mach-O'; then
+				codesign --force "$@" --sign "$identity" "$file" >/dev/null
+			fi
+		done
+}
 if [ -n "${BOOTH_SIGN_IDENTITY:-}" ]; then
+	sign_nested "$BOOTH_SIGN_IDENTITY" --options runtime --timestamp
 	# The hardened runtime is what notarization requires. Nothing here loads
 	# plugins or JIT-compiles; the one entitlement is the audio input, which
 	# the hardened runtime otherwise refuses however the user answers the
@@ -168,6 +202,7 @@ if [ -n "${BOOTH_SIGN_IDENTITY:-}" ]; then
 else
 	# Apple silicon refuses to run an unsigned binary at all, so even a local
 	# build needs at least this.
+	sign_nested -
 	codesign --force --deep --sign - "$APP"
 	echo "    ad-hoc signed: fine on this machine, not distributable"
 fi
