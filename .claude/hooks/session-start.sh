@@ -126,7 +126,7 @@ fi
 
 # whisper.cpp rather than OpenAI's: it needs no Python and no ffmpeg, it reads
 # the 16 kHz wav the exporter hands it directly, and it runs offline once its
-# weights are on disk. See booth/README.md, "Installing a recogniser".
+# weights are on disk. See booth/README.md, "The recogniser".
 WHISPER_DIR="$CACHE/whisper.cpp"
 WHISPER_BIN="$WHISPER_DIR/build/bin/whisper-cli"
 

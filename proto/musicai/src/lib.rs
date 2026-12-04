@@ -16,6 +16,7 @@ pub mod discover;
 pub mod dsp;
 pub mod emulator;
 pub mod export;
+pub mod fetch;
 pub mod hash;
 pub mod loudness;
 pub mod normalize;

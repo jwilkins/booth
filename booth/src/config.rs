@@ -625,10 +625,13 @@ const DEFAULT_WHISPER: &str = "whisper-cli";
 
 /// Where the speech recogniser lives and what to ask it for.
 ///
-/// Off by default in the sense that nothing here points anywhere: Booth does
-/// not ship a recogniser and will not download one, so the one thing that needs
-/// it says what to install rather than failing quietly. Everything else in the
-/// program works without it.
+/// Nothing here needs filling in. Booth.app carries whisper.cpp's program, and
+/// Settings fetches its weights into the models cache, where they are found
+/// when the model is left empty — see
+/// [`booth_cli::transcribe::whisper::found_program`] and
+/// [`booth_cli::transcribe::whisper::downloaded_model`]. The settings are for
+/// pointing somewhere else: a bigger model, OpenAI's program, a build of one's
+/// own.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Whisper {
@@ -636,13 +639,15 @@ pub struct Whisper {
     /// OpenAI's Python one, and is called differently — which of the two it is
     /// is worked out from this name.
     ///
-    /// Empty means fall back to `BOOTH_WHISPER_BIN`, and then to `whisper-cli`.
+    /// Empty means fall back to `BOOTH_WHISPER_BIN`, then to the whisper.cpp
+    /// Booth came with, then to `whisper-cli` on the path.
     pub program: String,
     /// The weights. A path to a `.bin` for whisper.cpp, which cannot run
     /// without one; a name like `small` or `turbo` for the Python program,
     /// which picks its own when this is empty.
     ///
-    /// Empty means fall back to `BOOTH_WHISPER_MODEL`.
+    /// Empty means fall back to `BOOTH_WHISPER_MODEL`, and then, for
+    /// whisper.cpp, to the best model fetched into the models cache.
     pub model: String,
     /// The language to transcribe as, e.g. `en`.
     ///
@@ -675,18 +680,48 @@ impl Whisper {
         Self::chosen(stored, std::env::var(variable).ok())
     }
 
-    /// The same rule with the fallback on the end, kept apart from the
-    /// environment for the reason [`Self::chosen`] gives.
-    fn program_from(stored: &str, from_env: Option<String>) -> String {
-        Self::chosen(stored, from_env).unwrap_or_else(|| DEFAULT_WHISPER.to_string())
+    /// The same rule with the fallbacks on the end — the whisper.cpp Booth
+    /// came with, then the one on the path — kept apart from the environment
+    /// and the disk for the reason [`Self::chosen`] gives.
+    fn program_from(stored: &str, from_env: Option<String>, found: Option<PathBuf>) -> String {
+        Self::chosen(stored, from_env)
+            .or_else(|| found.map(|path| path.display().to_string()))
+            .unwrap_or_else(|| DEFAULT_WHISPER.to_string())
     }
 
     pub fn program(&self) -> String {
-        Self::program_from(&self.program, std::env::var("BOOTH_WHISPER_BIN").ok())
+        Self::program_from(
+            &self.program,
+            std::env::var("BOOTH_WHISPER_BIN").ok(),
+            booth_cli::transcribe::whisper::found_program(),
+        )
+    }
+
+    /// The same rule for the weights, with the downloaded model on the end.
+    ///
+    /// Only for whisper.cpp. OpenAI's program takes a name like `turbo` and
+    /// fetches its own, and handed a ggml file it would fail on it.
+    fn model_from(
+        stored: &str,
+        from_env: Option<String>,
+        cpp: bool,
+        downloaded: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        Self::chosen(stored, from_env).map(PathBuf::from).or_else(|| match cpp {
+            true => downloaded(),
+            false => None,
+        })
     }
 
     pub fn model(&self) -> Option<PathBuf> {
-        Self::setting(&self.model, "BOOTH_WHISPER_MODEL").map(PathBuf::from)
+        let cpp = booth_cli::transcribe::whisper::Flavour::of(Path::new(&self.program()))
+            == booth_cli::transcribe::whisper::Flavour::Cpp;
+        Self::model_from(
+            &self.model,
+            std::env::var("BOOTH_WHISPER_MODEL").ok(),
+            cpp,
+            booth_cli::transcribe::whisper::downloaded_model,
+        )
     }
 
     pub fn language(&self) -> Option<String> {
@@ -715,7 +750,8 @@ impl Whisper {
             == booth_cli::transcribe::whisper::Flavour::Cpp;
         match cpp && self.model().is_none() {
             true => Err(format!(
-                "{program} needs a model file. Set one in Settings, or in BOOTH_WHISPER_MODEL."
+                "{program} needs a model file. Download one under Words in Settings, or name \
+                 one there or in BOOTH_WHISPER_MODEL."
             )),
             false => Ok(()),
         }
@@ -724,15 +760,15 @@ impl Whisper {
 
 /// Whether to say what kind of record each track is, and with what.
 ///
-/// A switch, and one that starts off. Booth does not ship the model and will
-/// not download it — it is the Music Technology Group's, under a licence that
-/// is theirs to grant and not this program's to assume — and even with the
-/// file to hand, hearing a track costs about thirteen seconds on top of its
-/// analysis. [`Whisper`] gets by without a switch because the words are asked
+/// A switch, and one that starts off. Booth does not ship the model — it is
+/// the Music Technology Group's, under a licence that is theirs to grant and
+/// not this program's to assume — and fetches it from them only when asked,
+/// which switches this on; and even with the file to hand, hearing a track
+/// costs about thirteen seconds on top of its analysis. [`Whisper`] gets by without a switch because the words are asked
 /// for by a button and cost nothing until then; the genre is heard as part of
 /// every analysis, so a file that happens to be in the cache — this
 /// repository's own hook puts one there — must not be the same thing as
-/// wanting it. The README says where to get the model and what it is.
+/// wanting it. The README says what the model is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Genre {
@@ -996,13 +1032,12 @@ fn default_library_path() -> PathBuf {
 }
 
 impl Config {
-    /// The key to use, from the settings or the environment.
+    /// The AcoustID key to use: the settings', the environment's, and then
+    /// the one this build carries, if it carries one — see
+    /// [`booth_cli::tag::acoustid::BUNDLED_KEY`].
     pub fn key(&self) -> Option<String> {
-        let configured = self.acoustid_key.trim();
-        if !configured.is_empty() {
-            return Some(configured.to_string());
-        }
-        std::env::var("ACOUSTID_API_KEY").ok().filter(|key| !key.trim().is_empty())
+        let chosen = Whisper::chosen(&self.acoustid_key, std::env::var("ACOUSTID_API_KEY").ok());
+        booth_cli::tag::acoustid::key(chosen.as_deref())
     }
 
     pub fn path() -> PathBuf {
@@ -1668,11 +1703,36 @@ mod whisper_settings {
     }
 
     #[test]
-    fn with_nothing_set_anywhere_it_is_the_one_the_readme_tells_you_to_install() {
-        assert_eq!(Whisper::program_from("", None), "whisper-cli");
-        // And a setting still beats a default, which is the half of this that
-        // would go unnoticed if the default were the only thing asserted.
-        assert_eq!(Whisper::program_from(" whisper ", None), "whisper");
+    fn with_nothing_set_anywhere_it_is_the_one_booth_came_with_and_then_the_one_on_the_path() {
+        let bundled = || Some(PathBuf::from("/Applications/Booth.app/Contents/MacOS/whisper-cli"));
+        assert_eq!(
+            Whisper::program_from("", None, bundled()),
+            "/Applications/Booth.app/Contents/MacOS/whisper-cli"
+        );
+        assert_eq!(Whisper::program_from("", None, None), "whisper-cli");
+        // And a setting or the environment still beats both, which is the half
+        // of this that would go unnoticed if the defaults were all asserted.
+        assert_eq!(Whisper::program_from(" whisper ", None, bundled()), "whisper");
+        assert_eq!(Whisper::program_from("", Some("/opt/w".into()), bundled()), "/opt/w");
+    }
+
+    #[test]
+    fn a_downloaded_model_is_used_for_whisper_cpp_when_nothing_names_one() {
+        let downloaded = || Some(PathBuf::from("/cache/ggml-large-v3-turbo.bin"));
+        assert_eq!(
+            Whisper::model_from("", None, true, downloaded),
+            Some(PathBuf::from("/cache/ggml-large-v3-turbo.bin"))
+        );
+        assert_eq!(
+            Whisper::model_from("/mine.bin", None, true, downloaded),
+            Some(PathBuf::from("/mine.bin")),
+            "a setting beats a download"
+        );
+        assert_eq!(
+            Whisper::model_from("", None, false, downloaded),
+            None,
+            "OpenAI's whisper picks its own and cannot read a ggml file"
+        );
     }
 }
 

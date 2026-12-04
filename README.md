@@ -157,6 +157,13 @@ versions of each other. Symlink it onto your `PATH` if you want it there:
 ln -s /Applications/Booth.app/Contents/MacOS/booth-cli /usr/local/bin/booth-cli
 ```
 
+It also carries whisper.cpp's `whisper-cli`, so that cueing a track from its words needs nothing
+installed: the script builds a pinned release of it once per architecture, static and with Metal,
+and puts it beside the app with its licence in `Resources/Licenses`. That build needs `cmake`,
+which GitHub's macOS runners have. If it fails the app is still built, without the recogniser, and
+the workflow says so as a warning. The recogniser's weights are not in the bundle — they are a
+hundred megabytes to a gigabyte and a half — and Settings fetches them.
+
 To run either window without packaging anything:
 
 ```sh

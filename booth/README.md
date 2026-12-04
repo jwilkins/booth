@@ -326,9 +326,12 @@ never sees.
 ## Identifying tracks
 
 Analysis also fingerprints each track and asks AcoustID and MusicBrainz what it
-is, filling in names the file does not carry. It needs a free key from
-[acoustid.org](https://acoustid.org/new-application), in Settings or as
-`ACOUSTID_API_KEY`; without one the rest still works and the window says so.
+is, filling in names the file does not carry. AcoustID needs a key: one of
+your own, free from [acoustid.org](https://acoustid.org/new-application), in
+Settings or as `ACOUSTID_API_KEY`, or the one a build of Booth carries for
+itself where it carries one — an application's key, which names the program
+and not the person, as MusicBrainz Picard carries its own. Yours comes first.
+Without any, the rest still works and the window says so.
 
 What happens to a match depends on how sure it is and on what the track already
 claims:
@@ -741,7 +744,7 @@ seven it misses are the octave: hip hop read at double, drum and bass and
 half-time records read at half. The seventh reads 120 as 80. The octave is a
 convention as much as a measurement, which is what the `÷2` and `×2` below
 are for, and where the genre model or the file's tag knows it, the genre:
-see [Installing the genre model](#installing-the-genre-model).
+see [The genre model](#the-genre-model).
 
 ### Which beat is the one
 
@@ -1513,25 +1516,42 @@ a slot from a drop and never lend their words to a section they happen to land
 on — the hook's comeback after a verse's worth of absence included, which is
 under a button only where a drop is.
 
-### Installing a recogniser
+### The recogniser
 
-Booth does not ship a speech recogniser and will not download one. Set it up
-under **Words** in Settings:
+**Booth.app comes with whisper.cpp, and Settings fetches the weights.** Under
+**Words** in Settings there is a button for each:
 
-- **whisper.cpp** — `brew install whisper-cpp`, or build it. Needs no Python and
-  no network, and needs a ggml model file naming. `ggml-large-v3-turbo.bin`
-  (1.6 GB) is the one to use: on the published lyrics benchmarks the large
-  Whisper models get about one sung word in three wrong, and the small ones far
-  more, so the quick `ggml-base.en.bin` (150 MB) is for trying the feature
-  rather than for cueing from it. This is the one to reach for.
+- **large-v3-turbo** (1.6 GB) is the one to cue from: on the published lyrics
+  benchmarks the large Whisper models get about one sung word in three wrong,
+  and the small ones far more.
+- **base.en** (148 MB) is for trying the feature, in a tenth of the time to
+  fetch.
+
+Either comes from the whisper.cpp project's own repository on Hugging Face,
+into `~/.cache/booth/models/`, and is checked against the SHA-256 it is
+published with before it is used. A download cut off part way carries on from
+where it stopped the next time, and one can be stopped at any point. The one
+fetched becomes the model the words are read with; with the field left empty,
+the better of those already fetched is. `booth-cli fetch turbo` and `booth-cli
+fetch base` do the same from a terminal.
+
+The bundled program is whisper.cpp built for macOS 13.3 and later, which is
+what its Metal code is built for; Booth itself runs from 11.0. Settings says
+under the fields which program and which weights the words will be read with.
+To use something else, name it there:
+
+- **Your own whisper.cpp** — `brew install whisper-cpp`, or a build of your
+  own, and any ggml model file. Without a bundled one — on Linux, or a build
+  from source — this is what is looked for, as `whisper-cli` on the path.
 - **OpenAI's `whisper`** — `pipx install openai-whisper`. Name the program
   `whisper` and it is called the Python way; anything else is treated as
-  whisper.cpp. It downloads its weights the first time it runs, and shells out to
-  ffmpeg, so it is only offline afterwards.
+  whisper.cpp. It downloads its own weights the first time it runs, and shells
+  out to ffmpeg, so it is only offline afterwards; the downloaded ggml models
+  are not handed to it.
 
 `BOOTH_WHISPER_BIN`, `BOOTH_WHISPER_MODEL` and `BOOTH_WHISPER_LANGUAGE` are used
-when the corresponding setting is empty, so the feature can be tried without
-editing a file. Setting the **language** is worth doing: left to itself the
+when the corresponding setting is empty, so a different recogniser can be tried
+without editing a file. Setting the **language** is worth doing: left to itself the
 recogniser guesses it off the first few seconds, and the first few seconds of an
 isolated vocal are usually a breath.
 
@@ -1540,12 +1560,13 @@ separation that finishes and only then finds there is nothing to hand the stem t
 has wasted the expensive half of the work. Nothing else in Booth needs any of
 this — only the words do.
 
-### Installing the genre model
+### The genre model
 
 Booth can say what kind of record each track is — **Goa Trance**, **Tech
 House**, **Hardstyle**: one of the 400 styles Discogs files records under — and
 put it in the collection's Genre column and the player's genre field. It takes
-a model to do it, and Booth does not ship the model or download it.
+a model to do it, which Booth does not ship and fetches on request: **Download
+the genre model**, under **Genre** in Settings.
 
 The model is **Discogs-EffNet**, from the Music Technology Group at Universitat
 Pompeu Fabra: an EfficientNet trained on four million Discogs-tagged tracks
@@ -1553,23 +1574,20 @@ Pompeu Fabra: an EfficientNet trained on four million Discogs-tagged tracks
 Editorial Metadata from Discogs*, ISMIR 2022), released under
 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Booth is
 free software, and it runs the model's ONNX export with a pure-Rust runtime, so
-there is nothing else to install. Fetch the file:
+there is nothing else to install.
 
-```sh
-mkdir -p ~/.cache/booth/models
-curl -L -o ~/.cache/booth/models/discogs-effnet-bsdynamic-1.onnx \
-  https://essentia.upf.edu/models/music-style-classification/discogs-effnet/discogs-effnet-bsdynamic-1.onnx
-```
+The button fetches it from the Music Technology Group's own server into
+`~/.cache/booth/models/` — 18 MB, checked against its published SHA-256,
+`a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c` — and
+switches **Hear the genre of each track analysed** on, under the same heading,
+because fetching it was the asking. `booth-cli fetch genre` puts it in the
+same place. A file somewhere else can be named in the field, or in
+`BOOTH_GENRE_MODEL`.
 
-It is 18 MB, and its SHA-256 as published is
-`a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c`. That
-location is looked in when nothing else names the file; otherwise point at it
-under **Genre** in Settings, or in `BOOTH_GENRE_MODEL`. Then tick **Hear the
-genre of each track analysed**, under the same heading. It is a switch, and it
-starts off: the genre is heard as part of every analysis, at about thirteen
-seconds a track on top, and a file that happens to be on the disk should not
-be the same thing as asking for that. Settings says, under the path, where the
-model would be read from, or that none was found.
+The switch starts off until then: the genre is heard as part of every
+analysis, at about thirteen seconds a track on top, and a file that happens to
+be on the disk should not be the same thing as asking for that. Settings says,
+under the path, where the model would be read from, or that none was found.
 
 From then on every track analysed gets a genre: in the Genre column, with the
 model's confidence beside it in the inspector, and on the drive the next time

@@ -77,6 +77,77 @@ for binary in booth-cli booth; do
 	lipo -info "$DIST/universal/$binary"
 done
 
+# -- whisper.cpp, so cueing from the words needs nothing installed --------
+#
+# The program only: its weights are a hundred megabytes to a gigabyte and a
+# half, and Settings fetches them on request. Pinned, so that every app is
+# built from the same source; static, because a default build links four
+# shared libraries from its own build folder (measured: `ldd` on one lists
+# libwhisper, libggml, libggml-base and libggml-cpu, all under build/bin) and
+# would not start once copied into a bundle; Metal, with its shaders embedded,
+# as whisper.cpp's own build-xcframework.sh builds for macOS, and from the same
+# macOS version that script names, 13.3, the oldest its Metal code is built
+# for. Booth itself runs from 11.0; on 11 and 12 the words need a whisper.cpp
+# of one's own, named in Settings.
+#
+# One architecture at a time and then lipo, as for Booth itself, and not one
+# build for both: ggml chooses its CPU code by the one architecture it is
+# told, and told "arm64;x86_64" it matches neither and builds the generic
+# fallback for both (ggml/cmake/common.cmake, ggml_get_system_arch).
+#
+# Not fatal. A release without the recogniser is a release where the words
+# want a Homebrew install, as every release before this was; a release without
+# an app is no release at all.
+WHISPER_CPP_TAG=v1.9.6
+WHISPER_MACOS_MIN=13.3
+WHISPER_SRC=$DIST/whisper.cpp
+
+build_whisper() {
+	rm -rf "$WHISPER_SRC"
+	git clone --depth 1 --branch "$WHISPER_CPP_TAG" -q \
+		https://github.com/ggml-org/whisper.cpp "$WHISPER_SRC" || return 1
+	local built=()
+	for target in "${TARGETS[@]}"; do
+		local arch=${target%%-*}
+		[ "$arch" = aarch64 ] && arch=arm64
+		cmake -S "$WHISPER_SRC" -B "$WHISPER_SRC/build-$arch" \
+			-DCMAKE_BUILD_TYPE=Release \
+			-DCMAKE_OSX_ARCHITECTURES="$arch" \
+			-DCMAKE_OSX_DEPLOYMENT_TARGET="$WHISPER_MACOS_MIN" \
+			-DBUILD_SHARED_LIBS=OFF \
+			-DGGML_NATIVE=OFF \
+			-DGGML_METAL=ON \
+			-DGGML_METAL_EMBED_LIBRARY=ON \
+			-DGGML_OPENMP=OFF \
+			-DWHISPER_BUILD_TESTS=OFF \
+			-DWHISPER_BUILD_SERVER=OFF \
+			-DWHISPER_BUILD_EXAMPLES=ON >/dev/null || return 1
+		cmake --build "$WHISPER_SRC/build-$arch" --config Release --target whisper-cli \
+			-j "$(sysctl -n hw.ncpu)" >/dev/null || return 1
+		built+=("$WHISPER_SRC/build-$arch/bin/whisper-cli")
+	done
+	lipo -create -output "$DIST/universal/whisper-cli" "${built[@]}" || return 1
+	lipo -info "$DIST/universal/whisper-cli"
+	# Nothing of its own left to find at run time: only the system's
+	# libraries and frameworks.
+	if otool -L "$DIST/universal/whisper-cli" | grep -Eq 'libwhisper|libggml|@rpath'; then
+		echo "whisper-cli still links its own libraries:" >&2
+		otool -L "$DIST/universal/whisper-cli" >&2
+		return 1
+	fi
+	"$DIST/universal/whisper-cli" --help >/dev/null 2>&1 || return 1
+}
+
+echo "==> building whisper.cpp $WHISPER_CPP_TAG"
+if build_whisper; then
+	export BOOTH_WHISPER_CLI=$DIST/universal/whisper-cli
+	export BOOTH_WHISPER_LICENSE=$WHISPER_SRC/LICENSE
+else
+	# Annotated, so a release built without it says so on its summary page.
+	echo "::warning::whisper.cpp $WHISPER_CPP_TAG did not build; this app has no recogniser"
+	unset BOOTH_WHISPER_CLI BOOTH_WHISPER_LICENSE
+fi
+
 echo "==> assembling the bundle"
 APP=$("$REPO/scripts/make-bundle.sh" \
 	"$DIST/universal/booth" \

@@ -81,6 +81,16 @@ jobs:
           lipo -info "$app/Contents/MacOS/booth" | grep -q x86_64
           # The command-line tool in the bundle actually runs.
           "$app/Contents/MacOS/booth-cli" --version
+          # The recogniser, where it built: both architectures, nothing of its
+          # own to load, and it runs. Where it did not build, the packaging
+          # step said so as a warning, and the app ships without it.
+          if [ -e "$app/Contents/MacOS/whisper-cli" ]; then
+            lipo -info "$app/Contents/MacOS/whisper-cli" | grep -q arm64
+            lipo -info "$app/Contents/MacOS/whisper-cli" | grep -q x86_64
+            ! otool -L "$app/Contents/MacOS/whisper-cli" | grep -Eq 'libwhisper|libggml|@rpath'
+            "$app/Contents/MacOS/whisper-cli" --help >/dev/null
+            test -f "$app/Contents/Resources/Licenses/whisper.cpp.txt"
+          fi
           codesign --verify --deep --strict "$app"
 
       - uses: actions/upload-artifact@v4
