@@ -1,9 +1,11 @@
-//! Optional backend that drives a locally installed `demucs`.
+//! Optional backend that drives `demucs`.
 //!
 //! Demucs is a neural separator and gets far cleaner results than the built-in
-//! DSP pass, but it is a Python program you have to install yourself
-//! (`pipx install demucs`). Nothing here downloads or installs anything; if
-//! the binary is not on the machine, the caller is told to use `--backend dsp`.
+//! DSP pass. It is a Python program with PyTorch behind it, which Booth.app
+//! carries for Apple silicon — see [`bundled`] — and which is otherwise
+//! installed by hand (`pipx install demucs`). Nothing here downloads or
+//! installs anything; if there is no demucs, the caller is told to use
+//! `--backend dsp`.
 //!
 //! Demucs emits four stems — vocals, drums, bass, other — so its `bass` and
 //! `other` are summed to make our `melody`.
@@ -26,6 +28,41 @@ use crate::audio::decode::decode_file;
 use crate::audio::Audio;
 
 use super::StemSet;
+
+/// The demucs Booth.app carries — its own Python, PyTorch and demucs, at
+/// `Contents/Resources/demucs/bin/demucs` (see `scripts/bundle-demucs.sh`) —
+/// where this program is running out of the app and the machine can run it.
+///
+/// Apple silicon only, because that is all that is bundled: an Intel copy of
+/// the app running under Rosetta can still start it, since it is a process of
+/// its own, and on an Intel Mac it is passed over for a demucs on the path.
+pub fn bundled() -> Option<PathBuf> {
+    let launcher = in_the_app(&std::env::current_exe().ok()?)?;
+    (launcher.is_file() && on_apple_silicon()).then_some(launcher)
+}
+
+/// Where the bundled launcher is, for a program at `exe` inside an app:
+/// `Contents/MacOS/<exe>` to `Contents/Resources/demucs/bin/demucs`.
+fn in_the_app(exe: &Path) -> Option<PathBuf> {
+    let contents = exe.parent()?.parent()?;
+    Some(contents.join("Resources").join("demucs").join("bin").join("demucs"))
+}
+
+/// Whether this Mac is Apple silicon, whatever this program was built for.
+fn on_apple_silicon() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    if cfg!(target_arch = "aarch64") {
+        return true;
+    }
+    // An Intel build asks the machine, which answers for the hardware rather
+    // than for the process: 1 on Apple silicon, under Rosetta or not.
+    Command::new("sysctl")
+        .args(["-n", "hw.optional.arm64"])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "1")
+}
 
 /// Where to find demucs and which weights to ask it for.
 #[derive(Clone, Debug)]
@@ -305,6 +342,25 @@ fn read_stem(dir: &Path, name: &str) -> Result<Audio> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bundled_demucs_is_looked_for_in_the_apps_resources() {
+        assert_eq!(
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth")),
+            Some(PathBuf::from("/Applications/Booth.app/Contents/Resources/demucs/bin/demucs"))
+        );
+        assert_eq!(
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth-cli")),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth")),
+            "the command-line tool finds the same one"
+        );
+    }
+
+    #[test]
+    fn outside_an_app_there_is_no_bundled_demucs() {
+        // A test binary in target/ has no Resources two folders up.
+        assert_eq!(bundled(), None);
+    }
     use std::sync::Mutex;
 
     /// A tqdm bar, drawn the way demucs draws one: carriage returns, no

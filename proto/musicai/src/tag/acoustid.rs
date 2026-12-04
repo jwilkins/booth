@@ -27,10 +27,16 @@ pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(340);
 /// `ACOUSTID_API_KEY` still comes first, and is somebody's own allowance
 /// rather than everybody's.
 ///
-/// Empty until Booth has one registered, at
-/// <https://acoustid.org/new-application>, and then it goes here, as the
-/// rekordbox keys go in `crate::rekordbox`.
-pub const BUNDLED_KEY: &str = "";
+/// Taken from `BOOTH_ACOUSTID_KEY` when the program is compiled, which the
+/// macOS release workflow sets from the repository's `ACOUSTID_KEY` secret: in
+/// every release, then, and out of the source, where anyone could take it and
+/// spend Booth's allowance under Booth's name. Empty in a build made without
+/// it, and then a key of one's own is what there is, as before. The key comes
+/// from <https://acoustid.org/new-application>.
+pub const BUNDLED_KEY: &str = match option_env!("BOOTH_ACOUSTID_KEY") {
+    Some(key) => key,
+    None => "",
+};
 
 /// The key to look up with: the one given where there is one, and this
 /// build's own otherwise. `None` where there is neither.
