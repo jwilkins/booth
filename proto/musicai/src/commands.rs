@@ -2099,7 +2099,7 @@ pub fn tag_files(args: &TagArgs, files: &[PathBuf], reporter: &dyn Reporter) -> 
         return outcome.report(reporter);
     }
 
-    let key = args.acoustid_key.clone().unwrap_or_default();
+    let key = crate::tag::acoustid::key(args.acoustid_key.as_deref()).unwrap_or_default();
     let mut lookup = Lookup::new(key, args)?;
 
     let mut failures = Vec::new();
@@ -2223,7 +2223,7 @@ pub fn run_pipeline(
             Step::Tag => {
                 // Every lookup needs the key, so without one this is a long
                 // list of identical failures rather than a tagging run.
-                if pipeline.tag.acoustid_key.as_deref().unwrap_or_default().trim().is_empty() {
+                if crate::tag::acoustid::key(pipeline.tag.acoustid_key.as_deref()).is_none() {
                     reporter.event(Event::Summary(
                         "skipping tag: no AcoustID key (set ACOUSTID_API_KEY, or pass \
                          --acoustid-key; free from https://acoustid.org/new-application)"
@@ -2500,6 +2500,37 @@ pub fn audit(args: &crate::cli::AuditArgs, reporter: &dyn Reporter) -> Result<()
         true => "every player sees the same drive, and everything on it loads".into(),
         false => "see above for what differs between players".into(),
     }));
+    Ok(())
+}
+
+/// Fetch one of the files [`crate::fetch`] knows into the models cache.
+pub fn fetch(args: &crate::cli::FetchArgs, reporter: &dyn Reporter) -> Result<()> {
+    use crate::report::Event;
+
+    let download = args.what.download();
+    let dir = crate::fetch::models_dir().context("no home directory to keep models under")?;
+    reporter.event(Event::Line(format!(
+        "fetching {} ({}) from {}",
+        download.name,
+        crate::fetch::size(download.bytes),
+        download.url
+    )));
+    // A step a percent rather than one a read, which for the larger model is
+    // twenty-five thousand of them.
+    let mut said = None;
+    let got = crate::fetch::fetch(
+        download,
+        &dir,
+        &mut |have, of| {
+            let percent = (have * 100 / of.max(1)).min(100) as u8;
+            if said != Some(percent) {
+                said = Some(percent);
+                reporter.event(Event::Step { percent });
+            }
+        },
+        &|| false,
+    )?;
+    reporter.event(Event::Summary(format!("{} is at {}", download.name, got.display())));
     Ok(())
 }
 

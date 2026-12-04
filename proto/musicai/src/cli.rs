@@ -78,6 +78,9 @@ pub enum Command {
     /// Say what a drive's My Settings files set the players and the mixer to,
     /// and anything in them nobody has named yet. Reads; changes nothing.
     Settings(SettingsArgs),
+    /// Fetch the genre model, or a speech recogniser's weights, into the cache
+    /// they are looked for in, `~/.cache/booth/models/`.
+    Fetch(FetchArgs),
 }
 
 /// Where to send an image, and which emulator to send it to.
@@ -109,6 +112,35 @@ pub struct EmulatorArgs {
     /// success and should not read as one.
     #[arg(long)]
     pub no_reveal: bool,
+}
+
+/// What to fetch.
+#[derive(clap::Args, Debug)]
+pub struct FetchArgs {
+    #[arg(value_enum)]
+    pub what: Fetchable,
+}
+
+/// The files `fetch` knows: where each comes from, its size and its digest
+/// are in [`crate::fetch`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Fetchable {
+    /// The genre model, Discogs-EffNet: 18 MB.
+    Genre,
+    /// whisper.cpp's large-v3-turbo weights, the ones to cue from: 1.6 GB.
+    Turbo,
+    /// whisper.cpp's base.en weights, to try the words with: 148 MB.
+    Base,
+}
+
+impl Fetchable {
+    pub fn download(self) -> &'static crate::fetch::Download {
+        match self {
+            Fetchable::Genre => &crate::fetch::GENRE_MODEL,
+            Fetchable::Turbo => &crate::fetch::WHISPER_MODELS[0],
+            Fetchable::Base => &crate::fetch::WHISPER_MODELS[1],
+        }
+    }
 }
 
 /// Which settings to read.
@@ -451,10 +483,10 @@ pub struct GenreArgs {
 
     /// The model file, `discogs-effnet-bsdynamic-1.onnx`.
     ///
-    /// Not shipped and not downloaded: it is the Music Technology Group's,
-    /// under CC BY-NC-SA 4.0, and the README says where to fetch it from. When
-    /// this is not given, `BOOTH_GENRE_MODEL` is read, and then
-    /// `~/.cache/booth/models/` is looked in.
+    /// Not shipped: it is the Music Technology Group's, under CC BY-NC-SA
+    /// 4.0, and `booth-cli fetch genre` fetches it from them. When this is
+    /// not given, `BOOTH_GENRE_MODEL` is read, and then
+    /// `~/.cache/booth/models/` is looked in, which is where that puts it.
     #[arg(long, value_name = "FILE")]
     pub model: Option<PathBuf>,
 

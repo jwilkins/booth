@@ -117,11 +117,7 @@ const BATCH: usize = 1;
 /// by hand. The same place on every platform, because the one thing a person
 /// following the README should not need is a different path per machine.
 pub fn default_location() -> Option<PathBuf> {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(cache.join("booth").join("models").join(MODEL_FILE))
+    Some(crate::fetch::models_dir()?.join(MODEL_FILE))
 }
 
 /// The model file: the one named, else the one `BOOTH_GENRE_MODEL` names,

@@ -1,8 +1,10 @@
-//! Optional backend that drives a locally installed Whisper.
+//! Optional backend that drives a Whisper program.
 //!
-//! Like the demucs backend, nothing here installs or downloads anything. Two
-//! programs are recognised, because both are common and they are invoked quite
-//! differently:
+//! Nothing here installs or downloads anything: Booth.app carries whisper.cpp's
+//! program, and [`crate::fetch`] fetches its weights on request — see
+//! [`found_program`] and [`downloaded_model`] for where each is looked for.
+//! Two programs are recognised, because both are common and they are invoked
+//! quite differently:
 //!
 //! * `whisper-cli` from whisper.cpp — a C++ binary and a model file on disk.
 //!   It needs no Python and no network, which makes it the one to reach for.
@@ -59,6 +61,51 @@ impl Flavour {
             _ => Flavour::Cpp,
         }
     }
+}
+
+/// What whisper.cpp's program is called.
+const PROGRAM: &str = if cfg!(windows) { "whisper-cli.exe" } else { "whisper-cli" };
+
+/// A whisper.cpp that came with Booth, or that Booth's cache holds a build of:
+/// `whisper-cli` beside this program — which inside Booth.app is where it is
+/// put, see `scripts/package-macos.sh` — and then where the repository's
+/// session hook builds it, `~/.cache/booth/whisper.cpp/build/bin/`.
+///
+/// `None` where neither is there, and then it is `whisper-cli` on `PATH` or
+/// nothing: a Homebrew install, or whatever somebody named in a setting.
+pub fn found_program() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(PROGRAM)));
+    let built = crate::fetch::models_dir()
+        .and_then(|models| Some(models.parent()?.join("whisper.cpp/build/bin").join(PROGRAM)));
+    [beside, built].into_iter().flatten().find(|path| path.is_file())
+}
+
+/// The best recogniser weights fetched into the models cache — see
+/// [`crate::fetch::WHISPER_MODELS`], best first — or `None` where none has
+/// been.
+pub fn downloaded_model() -> Option<PathBuf> {
+    best_in(&crate::fetch::models_dir()?)
+}
+
+/// The rule behind [`downloaded_model`], for any folder: the first of the
+/// models `fetch` knows that is in it, best first, and failing those, any
+/// other ggml model somebody put there, by name.
+fn best_in(dir: &Path) -> Option<PathBuf> {
+    let known = crate::fetch::WHISPER_MODELS.iter().map(|model| dir.join(model.file));
+    if let Some(found) = known.into_iter().find(|path| path.is_file()) {
+        return Some(found);
+    }
+    let mut others: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+            name.is_some_and(|name| name.starts_with("ggml-") && name.ends_with(".bin"))
+        })
+        .collect();
+    others.sort();
+    others.into_iter().next()
 }
 
 /// Where to find Whisper and which weights to ask it for.
@@ -204,9 +251,9 @@ fn uncut(mut transcript: Transcript) -> Transcript {
 fn set_up(config: &Config) -> Result<()> {
     if config.kind() == Flavour::Cpp && config.model.is_none() {
         bail!(
-            "whisper.cpp needs a model file and none is set. Download one — \
-             ggml-base.en.bin is a good first choice — and point at it with \
-             --whisper-model, or use OpenAI's `whisper` instead."
+            "whisper.cpp needs a model file and none is set or downloaded. Download one \
+             under Words in Settings, or with `booth-cli fetch turbo`, or use OpenAI's \
+             `whisper` instead."
         );
     }
     Ok(())
@@ -592,6 +639,24 @@ fn write_speech(audio: &Audio, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_the_models_downloaded_the_better_is_used_and_any_other_failing_those() {
+        let dir = std::env::temp_dir().join(format!("booth-best-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(best_in(&dir), None);
+        std::fs::write(dir.join("ggml-small.en.bin"), b"").unwrap();
+        assert_eq!(best_in(&dir), Some(dir.join("ggml-small.en.bin")), "one put there by hand");
+        std::fs::write(dir.join("ggml-base.en.bin"), b"").unwrap();
+        assert_eq!(best_in(&dir), Some(dir.join("ggml-base.en.bin")), "one fetched");
+        std::fs::write(dir.join("ggml-large-v3-turbo.bin"), b"").unwrap();
+        assert_eq!(best_in(&dir), Some(dir.join("ggml-large-v3-turbo.bin")), "the better one");
+        std::fs::write(dir.join("ggml-large-v3-turbo.bin.part"), b"").unwrap();
+        std::fs::remove_file(dir.join("ggml-large-v3-turbo.bin")).unwrap();
+        assert_eq!(best_in(&dir), Some(dir.join("ggml-base.en.bin")), "not one half fetched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     const CPP_JSON: &str = r#"{
         "systeminfo": "AVX = 1",

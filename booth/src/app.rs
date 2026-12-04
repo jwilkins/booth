@@ -313,6 +313,8 @@ pub struct App {
     record_failure_said: bool,
     /// The inputs a set can be recorded from, listed when the settings open.
     inputs: Option<Vec<crate::recorder::Input>>,
+    /// A model coming down, where one is.
+    fetching: Option<Fetching>,
     /// Set while the My Settings sheet is open: the players' and the mixer's
     /// settings, as against this program's.
     my_settings: bool,
@@ -1019,6 +1021,7 @@ impl App {
             record_meter: [0.0; 2],
             record_failure_said: false,
             inputs: None,
+            fetching: None,
             my_settings: false,
             settings_taken: None,
             settings_over: false,
@@ -2369,7 +2372,7 @@ impl App {
     fn guess_genres(&mut self, ids: &[u32]) {
         let Some(model) = self.config.genre.model() else {
             self.note(
-                "no genre model \u{2014} point at one under Genre in Settings",
+                "no genre model \u{2014} download it under Genre in Settings",
                 theme::amber(),
             );
             return;
@@ -4820,11 +4823,169 @@ fn bitrate(bytes: u64, duration_secs: f64) -> u32 {
 
 // -- painting --------------------------------------------------------------
 
+/// A model coming down: the genre model, or a recogniser's weights.
+///
+/// Beside the jobs rather than among them. The jobs run one at a time, and a
+/// gigabyte and a half is half an hour on a slow line: every analysis queued
+/// behind it would wait that long for a download that needs nothing from
+/// them.
+struct Fetching {
+    download: &'static booth_cli::fetch::Download,
+    /// Bytes there are so far, as the download thread last said.
+    have: Arc<std::sync::atomic::AtomicU64>,
+    /// Set to stop at the next read, keeping what has come to be carried on.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::mpsc::Receiver<Result<PathBuf, String>>,
+}
+
+impl Fetching {
+    /// How far it has got, 0 to 100.
+    fn percent(&self) -> u64 {
+        let have = self.have.load(std::sync::atomic::Ordering::Relaxed);
+        (have * 100 / self.download.bytes.max(1)).min(100)
+    }
+}
+
+impl App {
+    /// Start fetching a model into the models cache, unless one is already
+    /// coming down.
+    fn fetch(&mut self, download: &'static booth_cli::fetch::Download) {
+        if self.fetching.is_some() {
+            return;
+        }
+        let Some(dir) = booth_cli::fetch::models_dir() else {
+            self.note("there is no home folder to keep the models in", theme::alert());
+            return;
+        };
+        let have = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (counter, stopped, wake) = (have.clone(), stop.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let mut said = u64::MAX;
+            let result = booth_cli::fetch::fetch(
+                download,
+                &dir,
+                &mut |now, of| {
+                    counter.store(now, std::sync::atomic::Ordering::Relaxed);
+                    // A repaint a percent, not one a read.
+                    let percent = now * 100 / of.max(1);
+                    if percent != said {
+                        said = percent;
+                        wake();
+                    }
+                },
+                &|| stopped.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let _ = tx.send(result.map_err(|e| format!("{e:#}")));
+            wake();
+        });
+        crate::info!(
+            "downloading {} ({}) from {}",
+            download.name,
+            booth_cli::fetch::size(download.bytes),
+            download.url
+        );
+        self.fetching = Some(Fetching { download, have, stop, done });
+    }
+
+    /// Fold in a download that has finished, if one has.
+    ///
+    /// A model that came down is put to use there and then, because fetching
+    /// it was the asking: the genre model switches hearing the genre on, and a
+    /// recogniser's weights become the ones the words are read with.
+    fn collect_fetched(&mut self) {
+        let Some(fetching) = &self.fetching else { return };
+        let download = fetching.download;
+        let result = match fetching.done.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the download stopped without saying why".to_string())
+            }
+        };
+        self.fetching = None;
+        let path = match result {
+            Ok(path) => path,
+            Err(why) if why.starts_with("stopped fetching") => {
+                self.note(why, theme::dim());
+                return;
+            }
+            Err(why) => {
+                self.note(format!("could not download {}: {why}", download.name), theme::alert());
+                return;
+            }
+        };
+        if download == &booth_cli::fetch::GENRE_MODEL {
+            self.config.genre.enabled = true;
+            self.note(
+                "the genre model is in, and every track analysed from now on is heard for its \
+                 genre: Analyse the ones already in to hear theirs",
+                theme::go(),
+            );
+        } else {
+            self.config.whisper.model = path.display().to_string();
+            self.note(
+                format!("{} is in, and the words are read with it", download.name),
+                theme::go(),
+            );
+        }
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.note(format!("could not save the settings: {e:#}"), theme::alert());
+        }
+    }
+}
+
+/// A download offered in Settings: a button saying what and how big, or how
+/// far it has got and a way to stop it. Returns what was asked for: to start
+/// this download, or to stop the one in progress.
+fn fetch_row(
+    ui: &mut egui::Ui,
+    download: &'static booth_cli::fetch::Download,
+    label: &str,
+    fetching: Option<&Fetching>,
+) -> (bool, bool) {
+    let (mut start, mut stop) = (false, false);
+    ui.horizontal_wrapped(|ui| match fetching {
+        Some(now) if now.download == download => {
+            ui.label(
+                RichText::new(format!(
+                    "Downloading {} \u{2014} {}% of {}",
+                    download.name,
+                    now.percent(),
+                    booth_cli::fetch::size(download.bytes)
+                ))
+                .size(theme::SMALL),
+            );
+            stop = ui
+                .small_button("Stop")
+                .on_hover_text(
+                    "Stops at once. What has come down is kept, and carried on next time.",
+                )
+                .clicked();
+        }
+        other => {
+            let size = booth_cli::fetch::size(download.bytes);
+            start = ui
+                .add_enabled(other.is_none(), egui::Button::new(format!("{label} ({size})")))
+                .on_hover_text(format!(
+                    "From {}, checked against the digest it is published with, into \
+                     ~/.cache/booth/models/.",
+                    download.url
+                ))
+                .on_disabled_hover_text("One download at a time: another is coming down.")
+                .clicked();
+        }
+    });
+    (start, stop)
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.wake_from(ctx);
         theme::help_delay(ctx, self.config.help_delay_ms);
         self.collect();
+        self.collect_fetched();
         self.collect_picked();
         if let Some(what) = self.want_pick.take() {
             self.pick(what, ctx);
@@ -11748,6 +11909,10 @@ impl App {
         let mut changed = false;
         let mut pick_library = false;
         let mut pick_recordings = false;
+        // A download asked for, or the one in progress asked to stop: acted on
+        // once the sheet is drawn, as the folder pickers are.
+        let mut fetch: Option<&'static booth_cli::fetch::Download> = None;
+        let mut stop_fetch = false;
         // Asked once a time the sheet is opened, not every frame.
         if self.inputs.is_none() {
             self.inputs = Some(crate::recorder::inputs());
@@ -12048,10 +12213,18 @@ impl App {
                                     .desired_width(ui.available_width())
                                     .font(theme::mono(11.0))
                                     .hint_text(
-                                        RichText::new(match std::env::var("ACOUSTID_API_KEY") {
-                                            Ok(_) => "using ACOUSTID_API_KEY",
-                                            Err(_) => "free from acoustid.org/new-application",
-                                        })
+                                        RichText::new(
+                                            match (
+                                                std::env::var("ACOUSTID_API_KEY").is_ok(),
+                                                booth_cli::tag::acoustid::BUNDLED_KEY.is_empty(),
+                                            ) {
+                                                (true, _) => "using ACOUSTID_API_KEY",
+                                                (false, false) => "using Booth's own key",
+                                                (false, true) => {
+                                                    "free from acoustid.org/new-application"
+                                                }
+                                            },
+                                        )
                                         .monospace()
                                         .color(theme::dim()),
                                     ),
@@ -12126,12 +12299,11 @@ impl App {
                         RichText::new(
                             "Saying what kind of record a track is — Goa trance rather than \
                          progressive, tech house rather than hard house — takes a model \
-                         trained on Discogs, and Booth does not ship it or download it: \
-                         it is the Music Technology Group's, under CC BY-NC-SA 4.0. Fetch \
-                         discogs-effnet-bsdynamic-1.onnx from their Essentia models page, \
-                         point at it here and switch it on; it is heard the next time \
-                         tracks are analysed, at about thirteen seconds a track on top. \
-                         Everything else works without it.",
+                         trained on Discogs. It is the Music Technology Group's, under CC \
+                         BY-NC-SA 4.0, so Booth does not ship it: the button below fetches \
+                         it from them and switches hearing the genre on. It is heard the \
+                         next time tracks are analysed, at about thirteen seconds a track \
+                         on top. Everything else works without it.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -12208,16 +12380,35 @@ impl App {
                             );
                         }
                     }
+                    let genre_there =
+                        self.config.genre.model().is_some_and(|path| path.is_file());
+                    let downloading_genre = self.fetching.as_ref().is_some_and(|now| {
+                        now.download == &booth_cli::fetch::GENRE_MODEL
+                    });
+                    if !genre_there || downloading_genre {
+                        let (start, stop) = fetch_row(
+                            ui,
+                            &booth_cli::fetch::GENRE_MODEL,
+                            "Download the genre model",
+                            self.fetching.as_ref(),
+                        );
+                        if start {
+                            fetch = Some(&booth_cli::fetch::GENRE_MODEL);
+                        }
+                        stop_fetch |= stop;
+                    }
 
                     ui.add_space(14.0);
                     pane_label(ui, "Words");
                     ui.label(
                         RichText::new(
-                            "Cueing a track by what is sung on it needs a speech recogniser, \
-                         and Booth does not ship one or download one. Install whisper.cpp \
-                         and point at a ggml model file, or install OpenAI's `whisper` and \
-                         name the program `whisper` here. Everything else in the program \
-                         works without this; only the words need it.",
+                            "Cueing a track by what is sung on it needs a speech recogniser \
+                         and the weights it reads. Booth comes with whisper.cpp, and the \
+                         buttons below fetch its weights: large-v3-turbo to cue from, \
+                         base.en, a tenth the size, to try the feature. The fields are for \
+                         pointing somewhere else — a model of your own, a whisper.cpp you \
+                         built, or OpenAI's `whisper`, named `whisper` here. Everything else \
+                         in the program works without this; only the words need it.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -12275,6 +12466,70 @@ impl App {
                     {
                         self.config.whisper.language = language.trim().to_string();
                         changed = true;
+                    }
+                    // What the words will be read with, said rather than left
+                    // to a failed job: the program and the weights are found
+                    // as well as set, and the one answer anyone wants from
+                    // the fields is whether the pair will run.
+                    let program = self.config.whisper.program();
+                    let cpp = booth_cli::transcribe::whisper::Flavour::of(std::path::Path::new(&program))
+                        == booth_cli::transcribe::whisper::Flavour::Cpp;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Runs").color(theme::dim()).size(theme::SMALL));
+                        path_label(ui, std::path::Path::new(&program), theme::dim());
+                    });
+                    match self.config.whisper.model() {
+                        Some(model) if !cpp || model.is_file() => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("with").color(theme::dim()).size(theme::SMALL),
+                                );
+                                path_label(ui, &model, theme::dim());
+                            });
+                        }
+                        Some(model) => {
+                            ui.horizontal_wrapped(|ui| {
+                                path_label(ui, &model, theme::amber());
+                                ui.label(
+                                    RichText::new("is not there")
+                                        .color(theme::amber())
+                                        .size(theme::SMALL),
+                                );
+                            });
+                        }
+                        None if cpp => {
+                            ui.label(
+                                RichText::new(
+                                    "with no model yet: download one, or name one above.",
+                                )
+                                .color(theme::amber())
+                                .size(theme::SMALL),
+                            );
+                        }
+                        None => {}
+                    }
+                    // Offered for whisper.cpp only, which is what reads these;
+                    // and only the ones not already down.
+                    let models = booth_cli::fetch::models_dir();
+                    for (download, label) in booth_cli::fetch::WHISPER_MODELS.iter().zip([
+                        "Download large-v3-turbo, to cue from",
+                        "Download base.en, to try it",
+                    ]) {
+                        let there = models
+                            .as_ref()
+                            .is_some_and(|dir| dir.join(download.file).is_file());
+                        let coming = self
+                            .fetching
+                            .as_ref()
+                            .is_some_and(|now| now.download == download);
+                        if cpp && (!there || coming) {
+                            let (start, stop) =
+                                fetch_row(ui, download, label, self.fetching.as_ref());
+                            if start {
+                                fetch = Some(download);
+                            }
+                            stop_fetch |= stop;
+                        }
                     }
                     ui.add_space(6.0);
                     ui.label(
@@ -12622,6 +12877,14 @@ impl App {
         }
         if pick_recordings {
             self.want_pick = Some(Picking::RecordingsFolder);
+        }
+        if let Some(download) = fetch {
+            self.fetch(download);
+        }
+        if stop_fetch {
+            if let Some(now) = &self.fetching {
+                now.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if pick_library {
             self.want_pick = Some(Picking::LibraryFolder);
@@ -15942,6 +16205,74 @@ mod tests {
                 dir.join("config.json"),
                 String::new(),
             )
+        }
+
+        /// A download that has already finished with `result`.
+        fn fetched(
+            download: &'static booth_cli::fetch::Download,
+            result: Result<PathBuf, String>,
+        ) -> Fetching {
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(result).unwrap();
+            Fetching { download, have: Arc::default(), stop: Arc::default(), done }
+        }
+
+        #[test]
+        fn a_model_that_comes_down_is_put_to_use_and_saved() {
+            let mut app = app("fetched");
+            app.fetching = Some(fetched(&booth_cli::fetch::GENRE_MODEL, Ok("/m/g.onnx".into())));
+            app.collect_fetched();
+            assert!(app.fetching.is_none());
+            assert!(app.config.genre.enabled, "fetching the genre model was asking for it");
+            let turbo = &booth_cli::fetch::WHISPER_MODELS[0];
+            app.fetching = Some(fetched(turbo, Ok("/m/ggml-large-v3-turbo.bin".into())));
+            app.collect_fetched();
+            assert_eq!(app.config.whisper.model, "/m/ggml-large-v3-turbo.bin");
+            let saved = Config::load(&app.config_path);
+            assert!(saved.genre.enabled && saved.whisper.model.ends_with("turbo.bin"));
+        }
+
+        #[test]
+        fn settings_offers_the_genre_model_and_a_download_under_way_can_be_stopped() {
+            let mut app = app("settings-fetch");
+            // Named and not there, so that what the machine running this has
+            // in its cache or its environment does not decide what is shown.
+            app.config.genre.model = "/nowhere/discogs-effnet-bsdynamic-1.onnx".into();
+            app.settings = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 8000.0))
+                .build_state(|ctx, app: &mut App| app.settings_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("Download the genre model (18 MB)");
+
+            // Under way, it says how far, and offers to stop rather than to
+            // start: clicking the button above would fetch for real.
+            let (_tx, done) = std::sync::mpsc::channel();
+            harness.state_mut().fetching = Some(Fetching {
+                download: &booth_cli::fetch::GENRE_MODEL,
+                have: Arc::new(std::sync::atomic::AtomicU64::new(9_013_859)),
+                stop: Arc::default(),
+                done,
+            });
+            harness.run();
+            assert!(harness.query_by_label("Download the genre model (18 MB)").is_none());
+            harness.get_by_label_contains("Downloading the genre model \u{2014} 50% of 18 MB");
+            harness.get_by_label("Stop").click_accesskit();
+            harness.run();
+            let stopping = harness.state().fetching.as_ref().unwrap();
+            assert!(stopping.stop.load(std::sync::atomic::Ordering::Relaxed));
+        }
+
+        #[test]
+        fn a_download_that_fails_or_is_stopped_changes_no_setting() {
+            let mut app = app("fetch-failed");
+            let genre = &booth_cli::fetch::GENRE_MODEL;
+            app.fetching = Some(fetched(genre, Err("could not reach the server".into())));
+            app.collect_fetched();
+            app.fetching = Some(fetched(genre, Err("stopped fetching the genre model".into())));
+            app.collect_fetched();
+            assert!(app.fetching.is_none());
+            assert!(!app.config.genre.enabled);
         }
 
         #[test]

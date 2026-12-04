@@ -4,6 +4,11 @@
 #
 #   scripts/make-bundle.sh <booth-binary> <cli-binary> <output-dir> [version]
 #
+# With BOOTH_WHISPER_CLI and BOOTH_WHISPER_LICENSE set, whisper.cpp's program
+# goes in beside the window and its licence in Resources/Licenses, which is
+# what lets cueing from the words run with nothing installed: the window looks
+# for `whisper-cli` next to itself before anywhere else.
+#
 # This is only file copying and a plist substitution, so it runs anywhere. That
 # is deliberate: the bundle layout is the part worth checking, and keeping it
 # free of macOS-only tools means it can be checked without a Mac.
@@ -43,6 +48,20 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # two can never be different versions of each other.
 install -m 755 "$BOOTH_BIN" "$APP/Contents/MacOS/booth"
 install -m 755 "$CLI_BIN" "$APP/Contents/MacOS/booth-cli"
+
+# The recogniser, where package-macos.sh managed to build it. Both or neither:
+# whisper.cpp is MIT, and the licence goes wherever the program does.
+WHISPER_CLI=${BOOTH_WHISPER_CLI:-}
+WHISPER_LICENSE=${BOOTH_WHISPER_LICENSE:-}
+if [ -n "$WHISPER_CLI" ] || [ -n "$WHISPER_LICENSE" ]; then
+	if [ ! -f "$WHISPER_CLI" ] || [ ! -f "$WHISPER_LICENSE" ]; then
+		echo "BOOTH_WHISPER_CLI and BOOTH_WHISPER_LICENSE go together, and both must exist" >&2
+		exit 1
+	fi
+	install -m 755 "$WHISPER_CLI" "$APP/Contents/MacOS/whisper-cli"
+	mkdir -p "$APP/Contents/Resources/Licenses"
+	install -m 644 "$WHISPER_LICENSE" "$APP/Contents/Resources/Licenses/whisper.cpp.txt"
+fi
 
 install -m 644 "$RESOURCES/icon.icns" "$APP/Contents/Resources/icon.icns"
 

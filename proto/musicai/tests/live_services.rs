@@ -275,3 +275,42 @@ fn when_lrclib_turns_a_lookup_away_its_own_reason_is_what_is_reported() {
         }
     }
 }
+
+/// The genre model comes down from the Music Technology Group's server and
+/// hashes to the digest it is published with. Measured on 4 December 2026.
+#[test]
+#[ignore = "hits essentia.upf.edu and fetches 18 MB"]
+fn the_genre_model_comes_down_and_hashes_to_what_it_is_published_with() {
+    use booth_cli::fetch;
+    let dir = std::env::temp_dir().join(format!("booth-live-genre-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let got = fetch::fetch(&fetch::GENRE_MODEL, &dir, &mut |_, _| {}, &|| false).unwrap();
+    assert_eq!(std::fs::metadata(&got).unwrap().len(), fetch::GENRE_MODEL.bytes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A recogniser model half fetched is carried on across Hugging Face's
+/// redirect to its file store, and comes out whole: the `Range` survives the
+/// redirect, and the store honours it. Measured on 4 December 2026, with the
+/// smaller of the two models.
+#[test]
+#[ignore = "hits huggingface.co and fetches 148 MB"]
+fn a_recogniser_model_half_fetched_is_carried_on_across_the_redirect() {
+    use booth_cli::fetch;
+    let base = &fetch::WHISPER_MODELS[1];
+    let dir = std::env::temp_dir().join(format!("booth-live-whisper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let half = base.bytes / 2;
+    // Stopped half way through: the part file keeps what came.
+    let stop = std::cell::Cell::new(false);
+    let _ = fetch::fetch(base, &dir, &mut |have, _| stop.set(have >= half), &|| stop.get());
+    let kept = std::fs::metadata(dir.join(format!("{}.part", base.file))).unwrap().len();
+    assert!(kept >= half && kept < base.bytes, "{kept}");
+    // And carried on from there.
+    let mut first = None;
+    let got =
+        fetch::fetch(base, &dir, &mut |have, _| _ = first.get_or_insert(have), &|| false).unwrap();
+    assert!(first.unwrap() > kept, "started again from nothing: {first:?}");
+    assert_eq!(fetch::hash_of(&got).unwrap(), base.sha256);
+    std::fs::remove_dir_all(&dir).ok();
+}

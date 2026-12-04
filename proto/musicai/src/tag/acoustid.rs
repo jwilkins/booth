@@ -17,6 +17,37 @@ pub const LOOKUP_URL: &str = "https://api.acoustid.org/v2/lookup";
 /// AcoustID asks for no more than three requests a second.
 pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(340);
 
+/// The application key this build identifies itself to AcoustID with, where
+/// it carries one.
+///
+/// AcoustID gives each application a key of its own, and that key is meant to
+/// travel with the application: it names the program, not the person running
+/// it, which is why MusicBrainz Picard carries its own in its source. With one
+/// here, identifying tracks works with nothing set; a key in Settings or in
+/// `ACOUSTID_API_KEY` still comes first, and is somebody's own allowance
+/// rather than everybody's.
+///
+/// Empty until Booth has one registered, at
+/// <https://acoustid.org/new-application>, and then it goes here, as the
+/// rekordbox keys go in `crate::rekordbox`.
+pub const BUNDLED_KEY: &str = "";
+
+/// The key to look up with: the one given where there is one, and this
+/// build's own otherwise. `None` where there is neither.
+pub fn key(given: Option<&str>) -> Option<String> {
+    key_from(given, BUNDLED_KEY)
+}
+
+/// The rule behind [`key`], with the build's key passed in so that both sides
+/// of it can be tested whatever this build carries.
+fn key_from(given: Option<&str>, bundled: &str) -> Option<String> {
+    given
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .or_else(|| Some(bundled.trim()).filter(|key| !key.is_empty()))
+        .map(str::to_string)
+}
+
 /// One possible identification of a track.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
@@ -140,6 +171,14 @@ fn first_artist(recording: &Value) -> (Option<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn somebodys_own_key_comes_first_and_the_builds_own_after() {
+        assert_eq!(key_from(Some(" mine "), "booths").as_deref(), Some("mine"));
+        assert_eq!(key_from(Some("  "), "booths").as_deref(), Some("booths"));
+        assert_eq!(key_from(None, "booths").as_deref(), Some("booths"));
+        assert_eq!(key_from(None, ""), None, "a build without one has none to give");
+    }
 
     /// Shaped like a real AcoustID response, including a result whose score is
     /// lower and one recording that is missing an id.
