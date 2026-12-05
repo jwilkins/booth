@@ -871,14 +871,14 @@ the real binary over real encoded files, `tests/separation_quality.rs` pins how 
 separator routes known sources, and `tests/tagging.rs` round-trips tags through real flac and mp3
 files. The macOS bundle's layout is checked by `booth/tests/packaging.rs`, next to the app it
 describes. The pipeline has its own end-to-end tests: that the steps run in order and announce
-themselves, that re-encoding hands the new files to the next step rather than the originals, that
-a wav survives a ReplayGain run, and that a missing key skips tagging instead of failing every
-file.
+themselves, that re-encoding hands the new files to the next step rather than the originals, and
+that a wav survives a ReplayGain run. That a run with no key of its own tags with the one Booth
+carries is an ignored test, since it is AcoustID that answers.
 
 The batch window has its own tests, in its own crate:
 
 ```sh
-cargo test -p booth-gui --release
+cargo test -p booth-batch --release
 ```
 
 They run real jobs through the worker thread and assert on what comes back — progress, per-file

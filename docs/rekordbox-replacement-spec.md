@@ -749,7 +749,7 @@ Engine DJ makes, on the hardware Engine DJ cannot touch.
 Build on what is here. This is already a Rust workspace with a CLI crate and a
 separate `eframe` GUI crate, symphonia decoding, LAME/flacenc/hound encoding, chromaprint
 fingerprinting, `ebur128` loudness, a look-ahead limiter, an STFT, a rayon-parallel batch
-pipeline, and a job model in `gui/src/job.rs` that already runs long work off the UI
+pipeline, and a job model in `batch/src/job.rs` that already runs long work off the UI
 thread with cancellation. The parts that do not exist are the library, the analysis
 (beatgrid, key, phrase, waveforms) and the drive writer.
 

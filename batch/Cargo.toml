@@ -1,5 +1,5 @@
 [package]
-name = "booth-gui"
+name = "booth-batch"
 version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
@@ -7,7 +7,7 @@ description = "Booth's batch window: loudness normalization, stem separation and
 license-file = "../LICENSE"
 
 [[bin]]
-name = "booth-gui"
+name = "booth-batch"
 path = "src/main.rs"
 
 [dependencies]

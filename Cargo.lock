@@ -744,6 +744,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "booth-batch"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-std",
+ "booth-cli",
+ "clap",
+ "eframe",
+ "rayon",
+ "rfd",
+]
+
+[[package]]
 name = "booth-cli"
 version = "0.1.1"
 dependencies = [
@@ -774,19 +787,6 @@ dependencies = [
  "tract-onnx",
  "ureq",
  "walkdir",
-]
-
-[[package]]
-name = "booth-gui"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "async-std",
- "booth-cli",
- "clap",
- "eframe",
- "rayon",
- "rfd",
 ]
 
 [[package]]
