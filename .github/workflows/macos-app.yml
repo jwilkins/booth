@@ -70,6 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           app=dist/Booth.app
+          # The seal holds as signed, before anything in the bundle has run.
+          # --verbose=2 names the file when it does not.
+          codesign --verify --deep --strict --verbose=2 "$app"
           test -x "$app/Contents/MacOS/booth"
           test -x "$app/Contents/MacOS/booth-cli"
           test -f "$app/Contents/Resources/icon.icns"
@@ -92,13 +95,18 @@ jobs:
             test -f "$app/Contents/Resources/Licenses/whisper.cpp.txt"
           fi
           # demucs, where it built: the launcher runs it in the bundle's own
-          # Python, on this runner's Apple silicon, and PyTorch loads.
+          # Python, on this runner's Apple silicon, and PyTorch loads. The
+          # import goes straight to the interpreter, without the launcher's
+          # PYTHONDONTWRITEBYTECODE, so that byte code Python thinks is stale
+          # gets written, and the seal check below catches it.
           if [ -e "$app/Contents/Resources/demucs" ]; then
             "$app/Contents/Resources/demucs/bin/demucs" --help >/dev/null
             "$app/Contents/Resources/demucs/python/bin/python3" -c "import torch, demucs.api"
             du -sh "$app/Contents/Resources/demucs" >>"$GITHUB_STEP_SUMMARY"
           fi
-          codesign --verify --deep --strict "$app"
+          # And it still holds after all of that has run: nothing in the
+          # bundle writes into the bundle.
+          codesign --verify --deep --strict --verbose=2 "$app"
 
       - uses: actions/upload-artifact@v6
         with:
