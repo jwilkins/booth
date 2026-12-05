@@ -206,10 +206,17 @@ impl Http {
     }
 }
 
-/// Marker put on 404 errors so callers can treat them as absence.
-const NOT_FOUND_MARKER: &str = "HTTP 404";
+/// Marker put on 404 errors so callers can treat them as absence: what
+/// [`status_error`] writes after the URL.
+///
+/// With the word before it, because the URL comes first in the same message
+/// and a URL can hold `404` — in a port, or in a track called "Error 404" — but
+/// not a space, which it carries as `%20`.
+const NOT_FOUND_MARKER: &str = " returned HTTP 404";
 
-fn is_not_found(error: &anyhow::Error) -> bool {
+/// Whether an error is a service saying it has nothing at that address,
+/// which for a lookup is an answer rather than a failure.
+pub fn is_not_found(error: &anyhow::Error) -> bool {
     error.to_string().contains(NOT_FOUND_MARKER)
 }
 
@@ -464,6 +471,18 @@ mod tests {
         let err = anyhow::anyhow!("https://x.example/a returned HTTP 404");
         assert!(is_not_found(&err), "404 was not recognised: {err}");
         assert!(!is_not_found(&anyhow::anyhow!("https://x.example/a returned HTTP 500")));
+    }
+
+    #[test]
+    fn a_404_in_the_address_is_not_a_service_saying_404() {
+        // Seen in CI: a server on a port with 404 in it, answering 500.
+        let port = anyhow::anyhow!("http://127.0.0.1:40412/api/get?x returned HTTP 500: boom");
+        assert!(!is_not_found(&port), "{port}");
+        let title =
+            anyhow::anyhow!("https://lrclib.net/api/get?track_name=Error%20404 returned HTTP 503");
+        assert!(!is_not_found(&title), "{title}");
+        let refused = anyhow::anyhow!("could not reach https://x.example/a: host not found");
+        assert!(!is_not_found(&refused), "a lookup that never got an answer is not a miss");
     }
 
     #[test]

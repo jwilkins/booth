@@ -490,16 +490,10 @@ fn ask(
         Ok(value) => value,
         // A track the database has never heard of is the ordinary case,
         // not a failure: most of a crate of white labels will be misses.
-        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) if super::http::is_not_found(&e) => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("asking {base} for the words")),
     };
     Ok(Some(read(&value)?))
-}
-
-/// Whether an error is the service saying it has never heard of the track.
-fn is_not_found(error: &anyhow::Error) -> bool {
-    let said = error.to_string();
-    said.contains("404") || said.contains("not found")
 }
 
 /// Turn one of the server's answers into what this program keeps.
@@ -1142,6 +1136,19 @@ mod tests {
         assert_eq!(mirror.asked(), 10, "with the length and without, each time");
         assert_eq!(lrclib.asked(), 0);
         assert!(client.given_up_on().is_empty());
+    }
+
+    #[test]
+    fn a_failure_looking_up_a_track_called_404_is_a_failure_and_not_a_miss() {
+        // Its name is in the URL, and the URL is in the error: read for a bare
+        // "404", every failure for this track was taken for the server not
+        // having it, and the next server was never asked.
+        let (mirror, lrclib) = (stand_in(&[BROKEN]), stand_in(&[FOUND]));
+        let mut client =
+            Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
+        let found = client.lookup("Error 404", "Not Found", None).unwrap();
+        assert!(found.is_some(), "lrclib was never asked");
+        assert_eq!(lrclib.asked(), 1);
     }
 
     #[test]
