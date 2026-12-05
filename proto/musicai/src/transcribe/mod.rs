@@ -80,6 +80,10 @@ pub struct Transcript {
     /// line is worded the same each time it comes round and broken where the
     /// song breaks, which is neither of a recogniser's segments.
     pub written: bool,
+    /// The track's title, where it is known: a line that comes round with the
+    /// title sung in it is the hook, however often another line comes round.
+    /// See [`Self::hook`].
+    pub title: String,
 }
 
 /// A line the track returns to, and every time it does.
@@ -351,9 +355,31 @@ impl Transcript {
     }
 
     /// The line the track repeats most, if any line is repeated at all and
-    /// lands somewhere to be cued. See [`shares_its_time`].
+    /// lands somewhere to be cued — see [`shares_its_time`] — or, where one of
+    /// those lines sings the title, that one.
     pub fn hook(&self) -> Option<Refrain> {
-        self.repeated().into_iter().find(|refrain| !refrain.at.is_empty())
+        self.hook_first().into_iter().next()
+    }
+
+    /// The lines a hook can be: the ones that come round and land somewhere to
+    /// be cued, most repeated first, and then the first of them that sings
+    /// the title — see [`sings_the_title`] — moved ahead of them all.
+    ///
+    /// The title because it is somebody's word on which line the record is:
+    /// a record is named after its hook far more often than after anything
+    /// else in it, and where a verse line or a tag happens to come round
+    /// more, counting airings picks the wrong one. The rest keep their order,
+    /// so that the line repeated most is then the second line.
+    fn hook_first(&self) -> Vec<Refrain> {
+        let mut repeated: Vec<Refrain> =
+            self.repeated().into_iter().filter(|refrain| !refrain.at.is_empty()).collect();
+        if let Some(at) =
+            repeated.iter().position(|refrain| sings_the_title(&self.title, &refrain.text))
+        {
+            let titled = repeated.remove(at);
+            repeated.insert(0, titled);
+        }
+        repeated
     }
 
     /// Where the singing starts.
@@ -385,14 +411,13 @@ impl Transcript {
 
         // Most repeated first, so the top line is the hook and the next ones
         // are the lesser ones — which is the order they should lose their
-        // slots in when the arrangement wants them.
-        let (repeated, once): (Vec<Refrain>, Vec<Refrain>) =
-            self.refrains().into_iter().partition(|line| line.times() >= MIN_TIMES);
-        // A line heard only where its time is the line before's has nowhere
-        // to be cued, and is not the hook for the cues' purposes: the hook is
-        // the most repeated line that has. See `shares_its_time`.
-        let repeated: Vec<Refrain> =
-            repeated.into_iter().filter(|line| !line.at.is_empty()).collect();
+        // slots in when the arrangement wants them — but the line that sings
+        // the title first of all: see `hook_first`. A line heard only where
+        // its time is the line before's has nowhere to be cued, and is not
+        // the hook for the cues' purposes. See `shares_its_time`.
+        let repeated = self.hook_first();
+        let once: Vec<Refrain> =
+            self.refrains().into_iter().filter(|line| line.times() < MIN_TIMES).collect();
         for (rank, line) in repeated.iter().take(LINES).enumerate() {
             let text = comment(&line.text);
             let kind = match rank {
@@ -587,6 +612,41 @@ fn tidy(text: &str) -> String {
 pub fn named_as_instrumental(name: &str) -> bool {
     let said = words(name);
     said.iter().any(|word| word == "instrumental" || word == "inst")
+}
+
+/// Whether a line sings a track's title: the title, without its mix, its
+/// version or who it features — see [`sung_title`] — is the line, as loosely
+/// as two hearings of a line are matched, or is inside it, as "Praise You" is
+/// inside "I have to praise you like I should".
+pub fn sings_the_title(title: &str, line: &str) -> bool {
+    let title = sung_title(title);
+    !words(&title).is_empty() && (same_line(&title, line) || inside(&title, line))
+}
+
+/// The part of a title that is sung: what is in brackets taken out — "(Radio
+/// Edit)", "[feat. Sam Smith]", the "(I Can't Get No)" of a title that opens
+/// on one — and anything after a spaced dash or a featured artist taken off:
+/// "Sirens - Original Mix", "Latch feat. Sam Smith".
+fn sung_title(title: &str) -> String {
+    let mut bare = String::with_capacity(title.len());
+    let mut depth = 0usize;
+    for c in title.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => bare.push(c),
+            _ => {}
+        }
+    }
+    // ASCII lower-casing keeps every byte where it was, so a position found
+    // in the one is a position in the other.
+    let lower = bare.to_ascii_lowercase();
+    let cut = [" - ", " feat. ", " feat ", " ft. ", " ft ", " featuring "]
+        .iter()
+        .filter_map(|mark| lower.find(mark))
+        .min()
+        .unwrap_or(bare.len());
+    bare[..cut].trim().to_string()
 }
 
 /// Whether one written-out line is inside another: every word of it, in order
@@ -1340,6 +1400,64 @@ mod tests {
             "only the first landing is worth a button"
         );
         assert_eq!(moments[1].text, "hold me closer now");
+    }
+
+    #[test]
+    fn a_line_that_sings_the_title_is_the_hook_though_another_comes_round_more() {
+        let transcript = Transcript {
+            title: "Hold Me Closer (Radio Edit)".into(),
+            ..said(&[
+                (20_000, "and I don't want to go home"),
+                (40_000, "hold me closer now"),
+                (60_000, "and I don't want to go home"),
+                (80_000, "hold me closer now"),
+                (100_000, "and I don't want to go home"),
+            ])
+        };
+        assert_eq!(transcript.hook().map(|hook| hook.text).as_deref(), Some("hold me closer now"));
+        let moments = transcript.moments();
+        let cued: Vec<(MomentKind, &str)> = moments
+            .iter()
+            .filter(|m| matches!(m.kind, MomentKind::Hook | MomentKind::SecondLine))
+            .map(|m| (m.kind, m.text.as_str()))
+            .collect();
+        // And the line that comes round most is the second line.
+        assert_eq!(
+            cued,
+            vec![
+                (MomentKind::SecondLine, "and I don't want to go home"),
+                (MomentKind::Hook, "hold me closer now")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_title_sung_once_or_not_at_all_leaves_the_hook_to_the_count() {
+        let lines = [
+            (20_000, "and I don't want to go home"),
+            (40_000, "hold me closer now"),
+            (60_000, "and I don't want to go home"),
+        ];
+        for title in ["Hold Me Closer", "Something Else Entirely", ""] {
+            let transcript = Transcript { title: title.into(), ..said(&lines) };
+            assert_eq!(
+                transcript.hook().map(|hook| hook.text).as_deref(),
+                Some("and I don't want to go home"),
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_is_sung_without_its_mix_its_version_or_who_it_features() {
+        assert_eq!(sung_title("Latch (feat. Sam Smith)"), "Latch");
+        assert_eq!(sung_title("Sirens - Original Mix"), "Sirens");
+        assert_eq!(sung_title("Hold Me Closer [Extended] ft. Somebody"), "Hold Me Closer");
+        assert_eq!(sung_title("(I Can't Get No) Satisfaction"), "Satisfaction");
+        assert!(sings_the_title("Praise You", "I have to praise you like I should"));
+        assert!(sings_the_title("Hold Me Closer (Radio Edit)", "hold me closer"));
+        assert!(!sings_the_title("Home", "take me homeward"), "words, not letters");
+        assert!(!sings_the_title("", "hold me closer now"));
     }
 
     #[test]

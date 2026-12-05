@@ -166,6 +166,7 @@ pub fn time_words(written: &[String], heard: &Transcript) -> Option<Transcript> 
         language: heard.language.clone(),
         written: true,
         words: Vec::new(),
+        title: heard.title.clone(),
     })
 }
 
@@ -293,6 +294,7 @@ mod tests {
             language: Some("en".into()),
             written: false,
             words: Vec::new(),
+            title: String::new(),
         }
     }
 

@@ -1075,7 +1075,13 @@ left empty on a record that has none of it rather than given to something else,
 which would put the hand on the wrong moment:
 
 - **A, the hook**, sung outside a drop — the line the room sings, where the
-  least is playing under it, so that it can be laid over another record.
+  least is playing under it, so that it can be laid over another record. The
+  hook is the line that comes round most, unless one that comes round sings
+  the title: then that one is, however often another comes round, because a
+  record is named after its hook far more often than after anything else in
+  it. The title is matched without its mix, its version or who it features,
+  as the line or inside it — "Praise You" in "I have to praise you like I
+  should" — and the account under the cues says when it decided the hook.
 - **B, the main break**, the longest of the record's breaks, and of those
   about as long (within two bars), the latest: the breakdown the record builds
   to, where a second record has the most time to be laid over. Never a break
