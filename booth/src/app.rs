@@ -15460,10 +15460,17 @@ fn what_the_words_decided(
 
     said.push(match words.hook() {
         Some(hook) => format!(
-            "hook: \u{201c}{}\u{201d}, sung {} times, first at {}",
+            "hook: \u{201c}{}\u{201d}, sung {} times, first at {}{}",
             hook.text,
             hook.times(),
-            time_text(hook.at.first().copied().unwrap_or(0))
+            time_text(hook.at.first().copied().unwrap_or(0)),
+            // Said, because it can be a line that comes round less than
+            // another, and an account that did not say why would read as a
+            // miscount.
+            match booth_cli::transcribe::sings_the_title(&words.title, &hook.text) {
+                true => ", and it sings the title",
+                false => "",
+            }
         ),
         // Not a failure. A track can have words and no chorus, and saying so
         // is what stops somebody looking for a hook cue that was never going
@@ -17870,6 +17877,29 @@ mod tests {
                 });
                 drop(release);
                 assert_eq!(handed, Some([(id, drums)].into_iter().collect()));
+            }
+
+            #[test]
+            fn the_line_that_sings_the_title_is_a_though_another_comes_round_more() {
+                let (mut app, id) = sung(
+                    "titled",
+                    &[
+                        (100_100, "and I don't want to go home"),
+                        (110_100, "hold me closer now"),
+                        (200_100, "and I don't want to go home"),
+                        (210_100, "hold me closer now"),
+                        (250_100, "and I don't want to go home"),
+                    ],
+                );
+                app.library.get_mut(id).unwrap().title = "Hold Me Closer (Radio Edit)".into();
+                app.auto_cue_from(id, Some(&loud_from(60, 32)), None);
+                let cues = app.library.get(id).unwrap().cues.clone();
+                let a =
+                    cues.iter().find(|cue| cue.letter == 1).unwrap_or_else(|| panic!("{cues:?}"));
+                assert_eq!(a.label, "hold me closer now", "{cues:?}");
+                let c =
+                    cues.iter().find(|cue| cue.letter == 3).unwrap_or_else(|| panic!("{cues:?}"));
+                assert_eq!(c.label, "and I don't want to go home", "{cues:?}");
             }
 
             #[test]

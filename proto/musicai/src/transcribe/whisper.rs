@@ -391,6 +391,8 @@ fn read(json: &str, flavour: Flavour) -> Result<Transcript> {
             .and_then(|r| r.get("language"))
             .and_then(|l| l.as_str())
             .map(str::to_string),
+        // A recogniser hears the words and not what the record is called.
+        title: String::new(),
         written: false,
         words,
     })

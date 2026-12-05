@@ -498,6 +498,8 @@ pub fn stacked(lyrics: &[Lyric]) -> bool {
 pub fn words_of(track: &Track) -> booth_cli::transcribe::Transcript {
     booth_cli::transcribe::Transcript {
         written: track.words_from.written(),
+        // A line that sings it is the hook: see `Transcript::hook`.
+        title: track.title.clone(),
         ..transcript(&track.lyrics)
     }
 }
