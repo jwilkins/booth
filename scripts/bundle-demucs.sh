@@ -87,7 +87,19 @@ echo "==> compiling it once, here"
 # Python writes its byte code beside the source the first time a module is
 # imported. Inside a signed app that write would change the bundle and break
 # its seal, so it is all written now and the launcher forbids writing more.
-"$PYTHON" -m compileall -q -j 0 "$OUT/python/lib" >/dev/null
+#
+# Unchecked-hash, not the default timestamp: a timestamped .pyc is stale as
+# soon as its source's modification time changes, and make-bundle.sh's copy
+# into the app changes every one. Python then recompiles all of PyTorch at
+# every launch, and writes the result into the signed bundle wherever it is
+# allowed to. That broke the seal in the macOS workflow's own check
+# (run 47575685460). Unchecked means the .pyc is used without looking at the
+# source, which in a sealed bundle cannot change anyway.
+#
+# -f because compileall leaves alone a .pyc it thinks is current, whatever mode
+# it was asked for, and the archive ships three timestamped ones: encodings,
+# which every start of the interpreter imports.
+"$PYTHON" -m compileall -q -f -j 0 --invalidation-mode unchecked-hash "$OUT/python/lib" >/dev/null
 
 cat >"$OUT/bin/demucs" <<'LAUNCHER'
 #!/bin/sh
