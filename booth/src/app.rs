@@ -3473,26 +3473,13 @@ impl App {
         let words = crate::library::words_of(track);
         let sounds = track.sounds.clone();
         let hook = Hook { drops: &drops, main_drop };
-        let (moments, chosen, hook_in_a_drop) =
+        let (moments, chosen) =
             cued_airings(words.moments(), &words, &beats, &sounds, &sections, &hook);
         for moment in &moments {
             let mut candidate = cues::from_moment(moment);
             // From where the stem has the line's singing start, not from the
             // time its lyric gave it, which inside a verse is an estimate.
             let begins = heard_start(moment.time_ms, &words, &sounds);
-            // Button C: the hook's airing in a drop, a button rather than the
-            // marker every other return is.
-            if hook_in_a_drop.as_ref().is_some_and(|(at, text)| {
-                *at == moment.time_ms && *text == moment.text && moment.kind != MomentKind::Hook
-            }) {
-                candidate = Candidate::named(
-                    booth_cli::analysis::place::place(begins, &beats, &sounds).time_ms,
-                    Reason::Comeback,
-                    &moment.text,
-                );
-                candidates.push(candidate);
-                continue;
-            }
             candidate.time_ms = match moment.kind {
                 // A marker is for reading the words where they are sung, so it
                 // stays on the beat before them. A button is for pressing on
@@ -15208,8 +15195,7 @@ struct Hook<'a> {
     main_drop: Option<u32>,
 }
 
-/// Give each line's button to the airing that places best, and the hook a
-/// second where it is sung in a drop.
+/// Give each line's button to the airing that places best.
 ///
 /// `moments()` puts the hook and the refrains where they first land and makes
 /// every later airing a return, a marker. The button goes instead to the
@@ -15220,9 +15206,9 @@ struct Hook<'a> {
 /// The hook's button, A, goes to the airing that places best outside a drop:
 /// the hook as the room sings it over the verse or the build, where the drop
 /// is D's. A hook sung only in drops has A on its first airing not within two
-/// bars of D, so that the two are two places. And the hook's airing that
-/// places best inside a drop, at least [`cues::HOOK_IN_A_DROP_BARS`] from D,
-/// is handed back by its time and words for button C.
+/// bars of D, so that the two are two places. The second line's, C, and the
+/// other lines', go to whichever of all their airings places best. The hook
+/// sung in a drop is a marker, as every airing but a line's best is.
 fn cued_airings(
     mut moments: Vec<booth_cli::transcribe::Moment>,
     words: &booth_cli::transcribe::Transcript,
@@ -15230,7 +15216,7 @@ fn cued_airings(
     sung: &[(u32, u32)],
     sections: &[u32],
     hook: &Hook,
-) -> (Vec<booth_cli::transcribe::Moment>, Vec<Chosen>, Option<(u32, String)>) {
+) -> (Vec<booth_cli::transcribe::Moment>, Vec<Chosen>) {
     use booth_cli::analysis::cues;
     use booth_cli::analysis::place::{self, beats_between, BEATS_PER_BAR};
     use booth_cli::transcribe::MomentKind;
@@ -15242,11 +15228,14 @@ fn cued_airings(
         None => f32::MAX,
     };
     let mut chosen = Vec::new();
-    let mut hook_in_a_drop = None;
     for refrain in words.repeated() {
         let Some(&first) = refrain.at.first() else { continue };
         let button = moments.iter().position(|moment| {
-            moment.time_ms == first && matches!(moment.kind, MomentKind::Hook | MomentKind::Refrain)
+            moment.time_ms == first
+                && matches!(
+                    moment.kind,
+                    MomentKind::Hook | MomentKind::SecondLine | MomentKind::Refrain
+                )
         });
         let Some(button) = button else { continue };
         let is_hook = moments[button].kind == MomentKind::Hook;
@@ -15274,18 +15263,6 @@ fn cued_airings(
             continue;
         };
         let best = running[which];
-        if is_hook {
-            let in_drops: Vec<u32> = refrain
-                .at
-                .iter()
-                .copied()
-                .filter(|&at| at != best && in_a_drop(begun(&at)))
-                .filter(|at| bars_from_d(begun(at)) >= cues::HOOK_IN_A_DROP_BARS as f32)
-                .collect();
-            let begins: Vec<u32> = in_drops.iter().map(begun).collect();
-            hook_in_a_drop = place::best_airing(&begins, grid, sung, sections)
-                .map(|(which, _)| (in_drops[which], text.clone()));
-        }
         let marker = moments.iter().position(|moment| {
             moment.time_ms == best
                 && matches!(moment.kind, MomentKind::Return | MomentKind::Comeback)
@@ -15316,7 +15293,7 @@ fn cued_airings(
         });
     }
     moments.sort_by_key(|moment| moment.time_ms);
-    (moments, chosen, hook_in_a_drop)
+    (moments, chosen)
 }
 
 /// The buttons, A first, one to a line: what each is for, where it is on the
@@ -15381,7 +15358,7 @@ fn the_cue_points(
         let (name, why) = match slot {
             Slot::Hook => ('A', "no line comes round to be the hook"),
             Slot::MainBreak => ('B', "no break"),
-            Slot::HookInADrop => ('C', "the hook is not sung in a drop clear of D"),
+            Slot::SecondLine => ('C', "no second line comes round"),
             Slot::MainDrop => ('D', "no drop"),
         };
         said.push((slot.letter(), format!("{name}:  {:<wide$} - {why}", "\u{2014}")));
@@ -17455,7 +17432,7 @@ mod tests {
                         "A:  \u{2014}     - no line comes round to be the hook",
                         // Inside a line with none coming: the one it is in.
                         "B:  break - 00:42.00 -  22/1 - \u{201c}the line it is for\u{201d}",
-                        "C:  \u{2014}     - the hook is not sung in a drop clear of D",
+                        "C:  \u{2014}     - no second line comes round",
                         "D:  drop  - 00:38.00 -  20/1 - \u{201c}the line it is for\u{201d}",
                     ]
                 );
@@ -17480,7 +17457,7 @@ mod tests {
                     said[1..],
                     [
                         "B:  \u{2014}    - no break",
-                        "C:  \u{2014}    - the hook is not sung in a drop clear of D",
+                        "C:  \u{2014}    - no second line comes round",
                         "D:  \u{2014}    - no drop",
                     ]
                 );
@@ -17639,7 +17616,7 @@ mod tests {
                     [
                         "A:  hook         - 02:40.00 -  81/1 - \u{201c}hold me closer now\u{201d}",
                         "B:  \u{2014}            - no break",
-                        "C:  \u{2014}            - the hook is not sung in a drop clear of D",
+                        "C:  \u{2014}            - no second line comes round",
                         "D:  drop         - 00:32.00 -  17/1",
                         "E:  line         - 00:20.00 -  11/1 - \u{201c}walking through the city at night\u{201d}",
                     ],
@@ -17823,12 +17800,13 @@ mod tests {
             }
 
             #[test]
-            fn the_hook_sung_in_a_drop_clear_of_d_is_c_and_outside_a_drop_is_a() {
+            fn the_hook_outside_a_drop_is_a_and_sung_in_one_is_a_marker_not_c() {
                 // The picture has the record loud and kicking from bar 60 to 92,
                 // 2:00 to 3:04: that is the drop, and D, wherever the
                 // arrangement analysis put its own drop. The hook sung at
                 // 1:40 is outside it and is A; sung at 2:40, twenty bars
-                // into it, it is C.
+                // into it, it is a marker, and C, with no second line on the
+                // record, is empty.
                 let (mut app, id) = sung(
                     "hook-in-a-drop",
                     &[
@@ -17843,7 +17821,13 @@ mod tests {
                     |n: u8| cues.iter().find(|cue| cue.letter == n).map(|cue| cue.time_ms);
                 assert_eq!(lettered(4), Some(120_000), "{cues:?}");
                 assert_eq!(lettered(1), Some(100_000), "{cues:?}");
-                assert_eq!(lettered(3), Some(160_000), "{cues:?}");
+                assert_eq!(lettered(3), None, "{cues:?}");
+                assert!(
+                    cues.iter().any(|cue| cue.letter == 0
+                        && (159_000..161_000).contains(&cue.time_ms)
+                        && cue.label.ends_with("hold me closer now")),
+                    "the hook in the drop lost its marker: {cues:?}"
+                );
             }
 
             #[test]
@@ -17889,20 +17873,31 @@ mod tests {
             }
 
             #[test]
-            fn the_hook_in_a_drop_within_eight_bars_of_d_is_not_c() {
-                // The same, the hook sung four bars into the main drop: C is
-                // a press of D a few bars late, and is left empty.
+            fn the_second_most_repeated_line_is_c() {
+                // The hook three times and a second line twice: A is the hook
+                // outside the drop, and C the second line, on one of its two
+                // airings, rather than the hook again.
                 let (mut app, id) = sung(
-                    "hook-near-d",
-                    &[(100_100, "hold me closer now"), (128_100, "hold me closer now")],
+                    "second-line",
+                    &[
+                        (100_100, "hold me closer now"),
+                        (110_100, "and I don't want to go home"),
+                        (160_100, "hold me closer now"),
+                        (200_100, "and I don't want to go home"),
+                        (250_100, "hold me closer now"),
+                    ],
                 );
                 app.auto_cue_from(id, Some(&loud_from(60, 32)), None);
                 let cues = app.library.get(id).unwrap().cues.clone();
-                assert!(!cues.iter().any(|cue| cue.letter == 3), "{cues:?}");
-                assert!(
-                    cues.iter().any(|cue| cue.letter == 4 && cue.time_ms == 120_000),
-                    "{cues:?}"
-                );
+                let c =
+                    cues.iter().find(|cue| cue.letter == 3).unwrap_or_else(|| panic!("{cues:?}"));
+                assert_eq!(c.label, "and I don't want to go home", "{cues:?}");
+                assert!([110_000, 200_000].contains(&c.time_ms), "{cues:?}");
+                let hook = cues
+                    .iter()
+                    .filter(|cue| cue.letter != 0 && cue.label == "hold me closer now")
+                    .count();
+                assert_eq!(hook, 1, "the hook is under one button: {cues:?}");
             }
 
             #[test]
