@@ -178,11 +178,18 @@ echo "==> signing"
 # came with, which notarization refuses, and which a re-signed app then seals
 # as data rather than as code. Signed with the same identity as the app, they
 # pass library validation without an entitlement to turn it off.
+#
+# Not the app's own executable, which the step after this signs. Handed
+# Contents/MacOS/booth, codesign signs the whole bundle, and refuses while
+# anything inside it is still unsigned: on the first runner to build this, it
+# reached booth before whisper-cli and stopped there, with "code object is not
+# signed at all, in subcomponent: Contents/MacOS/whisper-cli".
 sign_nested() {
 	local identity=$1
 	shift
 	find "$APP/Contents/MacOS" "$APP/Contents/Resources" -type f \
-		\( -perm -u+x -o -name '*.so' -o -name '*.dylib' \) -print0 |
+		\( -perm -u+x -o -name '*.so' -o -name '*.dylib' \) \
+		! -path "$APP/Contents/MacOS/booth" -print0 |
 		while IFS= read -r -d '' file; do
 			if file -b "$file" | grep -q '^Mach-O'; then
 				codesign --force "$@" --sign "$identity" "$file" >/dev/null
