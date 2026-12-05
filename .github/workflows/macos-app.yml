@@ -47,7 +47,7 @@ jobs:
       # The tag's own code, not the branch's. A release published from the web
       # interface reports the branch it was cut from in `github.ref`, so
       # checking that out would build something other than what was released.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
 
@@ -100,7 +100,7 @@ jobs:
           fi
           codesign --verify --deep --strict "$app"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: booth-macos
           path: dist/*.dmg

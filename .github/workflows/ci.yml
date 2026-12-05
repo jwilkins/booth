@@ -19,7 +19,7 @@ jobs:
       github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name != github.repository
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The audio output binds ALSA at build time, so the headers are needed
       # even though nothing here opens a device. ffmpeg is what decodes WMA,
