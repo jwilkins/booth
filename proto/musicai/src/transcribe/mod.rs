@@ -126,6 +126,9 @@ pub enum MomentKind {
     VocalIn,
     /// Where the line the track repeats most first lands.
     Hook,
+    /// Where the line it repeats second most first lands: the second line the
+    /// room sings, which is button C.
+    SecondLine,
     /// Where one of the other lines it keeps coming back to first lands.
     Refrain,
     /// A line coming back round, after the airing that named it.
@@ -394,6 +397,7 @@ impl Transcript {
             let text = comment(&line.text);
             let kind = match rank {
                 0 => MomentKind::Hook,
+                1 => MomentKind::SecondLine,
                 _ => MomentKind::Refrain,
             };
             let Some((&first, again)) = line.at.split_first() else { continue };
@@ -1339,7 +1343,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_line_the_track_keeps_returning_to_gets_a_cue_of_its_own() {
+    fn the_second_most_repeated_line_is_the_second_line_and_gets_a_cue_of_its_own() {
         // One cue each, which is the other half of the rule: the slots saved
         // by not repeating the hook are worth spending on a different line.
         let transcript = said(&[
@@ -1353,15 +1357,16 @@ mod tests {
         let moments = transcript.moments();
         let cued: Vec<(MomentKind, &str)> = moments
             .iter()
-            .filter(|m| matches!(m.kind, MomentKind::Hook | MomentKind::Refrain))
+            .filter(|m| matches!(m.kind, MomentKind::Hook | MomentKind::SecondLine))
             .map(|m| (m.kind, m.text.as_str()))
             .collect();
-        // In time order, and the one sung three times is the hook.
+        // In time order, and the one sung three times is the hook; the one
+        // sung twice is the second line.
         assert_eq!(
             cued,
             vec![
                 (MomentKind::Hook, "hold me closer now"),
-                (MomentKind::Refrain, "and I don't want to go home")
+                (MomentKind::SecondLine, "and I don't want to go home")
             ]
         );
         // And each comes back, carrying the same words so a cue set can tell
@@ -1437,11 +1442,21 @@ mod tests {
         // lands, rather than nowhere.
         let kinds: Vec<MomentKind> = moments
             .iter()
-            .filter(|m| matches!(m.kind, MomentKind::Hook | MomentKind::Refrain | MomentKind::Line))
+            .filter(|m| {
+                matches!(
+                    m.kind,
+                    MomentKind::Hook
+                        | MomentKind::SecondLine
+                        | MomentKind::Refrain
+                        | MomentKind::Line
+                )
+            })
             .map(|m| m.kind)
             .collect();
-        assert_eq!(kinds.iter().filter(|k| **k == MomentKind::Hook).count(), 1, "{moments:?}");
-        assert_eq!(kinds.iter().filter(|k| **k == MomentKind::Refrain).count(), 2, "{moments:?}");
+        let count = |kind: MomentKind| kinds.iter().filter(|k| **k == kind).count();
+        assert_eq!(count(MomentKind::Hook), 1, "{moments:?}");
+        assert_eq!(count(MomentKind::SecondLine), 1, "{moments:?}");
+        assert_eq!(count(MomentKind::Refrain), 1, "{moments:?}");
         let fourth: Vec<&Moment> = moments.iter().filter(|m| m.kind == MomentKind::Line).collect();
         assert_eq!(fourth.len(), 1, "{moments:?}");
         assert!(fourth[0].time_ms < 60_000, "where it first lands: {:?}", fourth[0]);
@@ -1493,7 +1508,9 @@ mod tests {
         let cued = transcript
             .moments()
             .iter()
-            .filter(|m| matches!(m.kind, MomentKind::Hook | MomentKind::Refrain))
+            .filter(|m| {
+                matches!(m.kind, MomentKind::Hook | MomentKind::SecondLine | MomentKind::Refrain)
+            })
             .count();
         assert_eq!(cued, LINES, "every repeated line took a slot: {cued}");
     }

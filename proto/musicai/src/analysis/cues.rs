@@ -21,7 +21,7 @@ const HOT_CUES: usize = 8;
 
 /// The four buttons that mean the same thing on every record, so that they
 /// are pressed without being looked for: A the hook, B the main break, C the
-/// hook in a drop, D the main drop.
+/// second line the room sings, D the main drop.
 ///
 /// Each is held for what it is for, and left empty on a record that has none:
 /// a hook on C one night and on A the next is a button that has to be read
@@ -32,9 +32,14 @@ pub enum Slot {
     Hook,
     /// The deepest break: where a second record has the most room.
     MainBreak,
-    /// The hook again, inside a drop, at least [`HOOK_IN_A_DROP_BARS`] from
-    /// the main drop.
-    HookInADrop,
+    /// The line the record repeats second most, where it places best: the
+    /// second line the room sings, after the hook.
+    ///
+    /// Not the hook again, which is what this was — the hook sung in a drop.
+    /// Two buttons on one line is the complaint a line having one button
+    /// answers, and a set wants a second line to lay over another record as
+    /// much as it wants the first.
+    SecondLine,
     /// The drop after the breakdown: see [`super::energy::Shape::main_drop`].
     MainDrop,
 }
@@ -45,37 +50,32 @@ impl Slot {
         match self {
             Slot::Hook => 1,
             Slot::MainBreak => 2,
-            Slot::HookInADrop => 3,
+            Slot::SecondLine => 3,
             Slot::MainDrop => 4,
         }
     }
 
     /// Which keeps its button when two would be within [`APART_BARS`]: lower
     /// first. The hook always; then the main drop, the main break, and the
-    /// hook in a drop.
+    /// second line.
     fn precedence(self) -> u8 {
         match self {
             Slot::Hook => 0,
             Slot::MainDrop => 1,
             Slot::MainBreak => 2,
-            Slot::HookInADrop => 3,
+            Slot::SecondLine => 3,
         }
     }
 
     /// All four, A first.
-    pub const ALL: [Slot; 4] = [Slot::Hook, Slot::MainBreak, Slot::HookInADrop, Slot::MainDrop];
+    pub const ALL: [Slot; 4] = [Slot::Hook, Slot::MainBreak, Slot::SecondLine, Slot::MainDrop];
 }
-
-/// How far the hook in a drop has to be from the main drop, in bars, to have
-/// button C. Eight, a phrase: nearer than that, C is a press of D a few bars
-/// late.
-pub const HOOK_IN_A_DROP_BARS: usize = 8;
 
 /// What the other four buttons, E to H, are for, in the order they are filled.
 ///
 /// A fixed order rather than a ranking, because what a DJ remixing a record
 /// live reaches for is a set: a way in, a way out, the build before the drop,
-/// and a second line the room sings. Ranking the arrangement against the
+/// and another line the room sings. Ranking the arrangement against the
 /// words produced sets that were all of one or all of the other. A role
 /// nothing on the record fills is skipped, and the button goes to the rest by
 /// worth — a drop other than the main one before a second break.
@@ -89,7 +89,8 @@ enum Role {
     PreDrop,
     /// Eight bars or more with nothing sung: room for another record's vocal.
     Instrumental,
-    /// A second line the room sings.
+    /// Another line the room sings, after the hook and the second line, which
+    /// have A and C.
     Refrain,
 }
 
@@ -116,12 +117,13 @@ pub enum Reason {
     /// The first landing of the line the track repeats most, read out of the
     /// words. See [`crate::transcribe`].
     Hook,
+    /// Where the line the track repeats second most lands: button C. See
+    /// [`Slot::SecondLine`].
+    SecondLine,
     /// Where another line the track keeps coming back to first lands.
     Refrain,
-    /// The hook again, inside a drop: button C, the one way a line is under
-    /// two buttons — see [`Slot::HookInADrop`]. A marker where it is the hook
-    /// coming back anywhere else; see
-    /// [`crate::transcribe::MomentKind::Comeback`].
+    /// The hook coming back from its longest absence: a marker, as every
+    /// return of a line is. See [`crate::transcribe::MomentKind::Comeback`].
     Comeback,
     /// A line sung once and never again.
     ///
@@ -143,8 +145,9 @@ impl Reason {
             Reason::Section(kind) => kind.label(),
             Reason::Vocal => "vocal",
             Reason::Hook => "hook",
+            Reason::SecondLine => "second line",
             Reason::Refrain => "refrain",
-            Reason::Comeback => "hook in drop",
+            Reason::Comeback => "hook back",
             Reason::Line => "line",
             Reason::Instrumental => "instrumental",
         }
@@ -162,7 +165,7 @@ impl Reason {
             Reason::Section(Kind::Outro) => (0x2f, 0x7d, 0x52),
             Reason::Vocal => (0x9a, 0x6b, 0xd4),
             Reason::Hook | Reason::Comeback => (0xe8, 0x3c, 0x9e),
-            Reason::Refrain => (0xb4, 0x5c, 0xc8),
+            Reason::SecondLine | Reason::Refrain => (0xb4, 0x5c, 0xc8),
             Reason::Line => (0x74, 0x55, 0xa4),
             // Teal: nothing sung, so none of the purples, and not a section.
             Reason::Instrumental => (0x2a, 0x9d, 0x8f),
@@ -182,12 +185,14 @@ impl Reason {
             Reason::Vocal if first_of_its_kind => 95,
             Reason::Section(Kind::Intro) => 90,
             Reason::Section(Kind::Down) => 70,
+            // Above the lesser lines, which it was repeated more than.
+            Reason::SecondLine => 68,
             Reason::Refrain => 65,
             Reason::Vocal => 60,
             Reason::Section(Kind::Outro) => 55,
             // Below every line the record comes back to, above any it does
             // not: the hook coming back is worth more than a verse line and
-            // less than a second line the room sings.
+            // less than another line the room sings.
             Reason::Comeback => 55,
             Reason::Section(Kind::Up) => 50,
             // Reached by its role or not at all, in practice: below a build,
@@ -263,12 +268,6 @@ impl Candidate {
         !self.memory_only
     }
 
-    /// Whether this is button C's moment: the hook in a drop, offered as a
-    /// button rather than marked.
-    fn is_hook_in_a_drop(&self) -> bool {
-        self.reason == Reason::Comeback && !self.memory_only
-    }
-
     fn comment(&self) -> String {
         self.label.clone().unwrap_or_else(|| self.reason.label().to_string())
     }
@@ -281,6 +280,7 @@ pub fn from_moment(moment: &crate::transcribe::Moment) -> Candidate {
         MomentKind::VocalIn => Reason::Vocal,
         MomentKind::Hook | MomentKind::Return => Reason::Hook,
         MomentKind::Comeback => Reason::Comeback,
+        MomentKind::SecondLine => Reason::SecondLine,
         MomentKind::Refrain => Reason::Refrain,
         MomentKind::Line => Reason::Line,
     };
@@ -564,19 +564,28 @@ pub fn assemble_with_reasons(
                 candidate.label.as_deref().is_some_and(|said| said == hook || inside(hook, said))
             })
     };
+    // The second line's, likewise, to know its button where a section it
+    // lands on has taken it in and carries its words.
+    let second_line = candidates
+        .iter()
+        .find(|candidate| candidate.reason == Reason::SecondLine && !candidate.memory_only)
+        .and_then(|candidate| candidate.label.clone());
+    let is_second_line = |candidate: &Candidate| {
+        candidate.reason == Reason::SecondLine
+            || second_line.is_some() && candidate.label == second_line
+    };
     // Which of the fixed four a moment is for, if any. The hook before the
     // main drop: where the two landed on one moment, it is the hook's button,
-    // the hook taking precedence over everything.
+    // the hook taking precedence over everything. And a second line with the
+    // hook inside it is the hook's: pressed, it plays the hook.
     let slot = |candidate: &Candidate| -> Option<Slot> {
-        if candidate.is_hook_in_a_drop() {
-            return Some(Slot::HookInADrop);
-        }
         if is_hook(candidate) {
             return Some(Slot::Hook);
         }
         match (candidate.main, candidate.reason) {
             (true, Reason::Section(Kind::Down)) => Some(Slot::MainBreak),
             (true, Reason::Section(Kind::Chorus)) => Some(Slot::MainDrop),
+            _ if is_second_line(candidate) => Some(Slot::SecondLine),
             _ => None,
         }
     };
@@ -646,11 +655,9 @@ pub fn assemble_with_reasons(
         // A line inside another line on the eight: "praise you" and "I have to
         // praise you like I should". Pressed, the longer plays the shorter, so
         // the shorter's button goes to something else, as asked — the hook's
-        // too, and then the longer line is the hook's button. Not the hook in
-        // a drop: that is the hook again by design, the one line with two.
+        // too, and then the longer line is the hook's button.
         let shorter = chosen.iter().copied().find(|&i| {
             says_a_line(&kept[i].0)
-                && slots[i] != Some(Slot::HookInADrop)
                 && chosen.iter().any(|&j| {
                     says_a_line(&kept[j].0)
                         && inside(
@@ -955,12 +962,7 @@ fn fold(ranked: Vec<(Candidate, u32)>) -> Vec<(Candidate, u32)> {
             kept.push((candidate, priority));
             continue;
         };
-        // The hook in a drop is not folded into the drop it lands on: it has
-        // a button of its own, C, where the drop has D or one of the rest.
-        if last.time_ms.abs_diff(candidate.time_ms) >= TOGETHER_MS
-            || last.is_hook_in_a_drop()
-            || candidate.is_hook_in_a_drop()
-        {
+        if last.time_ms.abs_diff(candidate.time_ms) >= TOGETHER_MS {
             kept.push((candidate, priority));
             continue;
         }
@@ -1317,7 +1319,7 @@ mod tests {
         );
 
         let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
-        // No words, so no hook on A and none in a drop on C: six, not eight,
+        // No words, so no hook on A and no second line on C: six, not eight,
         // so that B and D are what they are on every other record.
         assert_eq!(hot.len(), 6, "{hot:?}");
         let letter = |n: u8| hot.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
@@ -1610,7 +1612,7 @@ mod tests {
         let cues = assemble(0, None, &[], candidates);
         let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
         // A, the main drop on D, and four of the rest: no break for B, and
-        // nothing for C without the hook in a drop.
+        // nothing for C without a second line.
         assert_eq!(hot.len(), 6, "{hot:?}");
         assert!(
             hot.iter()
@@ -1911,12 +1913,19 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_in_a_drop_is_c_and_keeps_its_own_moment_on_the_drop_it_lands_on() {
-        // The hook on A in a verse, and again on the first bar of a drop that
-        // is not the main one: C, at its own time, where folding it into the
-        // drop would have left the hook in a drop with no button.
+    fn c_is_the_second_most_repeated_line_and_the_hook_coming_back_is_a_marker() {
+        // The hook three times, on A where it first lands; a second line
+        // twice, on C; and the hook back on the first bar of a drop that is
+        // not the main one, which is a marker and not a second button for
+        // the hook.
         let words = crate::transcribe::Transcript {
-            lines: vec![line(30_000, "hold me closer now"), line(90_000, "hold me closer now")],
+            lines: vec![
+                line(30_000, "hold me closer now"),
+                line(40_000, "and I don't want to go home"),
+                line(90_000, "hold me closer now"),
+                line(100_000, "and I don't want to go home"),
+                line(150_000, "hold me closer now"),
+            ],
             ..Default::default()
         };
         let mut candidates = vec![
@@ -1925,26 +1934,56 @@ mod tests {
             Candidate::new(90_000, Reason::Section(Kind::Chorus)),
         ];
         candidates.extend(words.moments().iter().map(from_moment));
-        candidates.push(Candidate::named(90_200, Reason::Comeback, "hold me closer now"));
         let hot: Vec<(u8, u32, String)> = assemble(0, None, &[], candidates)
             .iter()
             .filter(|cue| cue.is_hot())
             .map(|cue| (cue.hot_cue, cue.time_ms, cue.comment.clone().unwrap_or_default()))
             .collect();
         assert!(hot.contains(&(1, 30_000, "hold me closer now".into())), "{hot:?}");
-        assert!(hot.contains(&(3, 90_200, "hold me closer now".into())), "{hot:?}");
+        assert!(hot.contains(&(3, 40_000, "and I don't want to go home".into())), "{hot:?}");
         assert!(hot.contains(&(4, 10_000, "drop".into())), "{hot:?}");
         assert!(hot.contains(&(2, 50_000, "break".into())), "{hot:?}");
+        let hook = hot.iter().filter(|(_, _, said)| said == "hold me closer now").count();
+        assert_eq!(hook, 1, "the hook is under one button: {hot:?}");
     }
 
     #[test]
-    fn the_hook_in_a_drop_gives_way_to_the_break_a_bar_before_it() {
+    fn a_record_with_one_line_that_comes_round_leaves_c_empty() {
+        let words = crate::transcribe::Transcript {
+            lines: vec![line(30_000, "hold me closer now"), line(90_000, "hold me closer now")],
+            ..Default::default()
+        };
+        let mut candidates = vec![Candidate::new(10_000, Reason::Section(Kind::Chorus))];
+        candidates.extend(words.moments().iter().map(from_moment));
+        let cues = assemble(0, None, &[], candidates);
+        assert!(!cues.iter().any(|cue| cue.is_hot() && cue.hot_cue == 3), "{cues:?}");
+    }
+
+    #[test]
+    fn a_second_line_landing_on_a_section_keeps_c_with_its_words() {
+        // Folded into the build it lands on, which wins the moment and keeps
+        // the line's words: still the second line, and still C.
+        let mut candidates = vec![
+            Candidate::new(10_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(70_000, Reason::Section(Kind::Up)),
+        ];
+        candidates.push(Candidate::named(70_200, Reason::SecondLine, "take me home"));
+        let hot: Vec<(u8, u32, String)> = assemble(0, None, &[], candidates)
+            .iter()
+            .filter(|cue| cue.is_hot())
+            .map(|cue| (cue.hot_cue, cue.time_ms, cue.comment.clone().unwrap_or_default()))
+            .collect();
+        assert!(hot.contains(&(3, 70_000, "take me home".into())), "{hot:?}");
+    }
+
+    #[test]
+    fn the_second_line_gives_way_to_the_break_a_bar_before_it() {
         // The four in their order — A, D, B, C — when two are too close.
         let mut candidates = vec![
             Candidate::new(10_000, Reason::Section(Kind::Chorus)),
             Candidate::new(50_000, Reason::Section(Kind::Down)),
         ];
-        candidates.push(Candidate::named(52_000, Reason::Comeback, "hold me closer now"));
+        candidates.push(Candidate::named(52_000, Reason::SecondLine, "take me home"));
         let hot: Vec<u8> = assemble(0, None, &beats(600), candidates)
             .iter()
             .filter(|cue| cue.is_hot())
@@ -2017,10 +2056,9 @@ mod tests {
         // Everything on offer: six sections past the start, a hook that comes
         // back after a long break, a second, shorter line — between lines sung
         // as often, the longer is the hook — and a verse of one-off lines. A
-        // is the hook, B the break, D the first drop, and E to H the build in,
-        // the refrain, the second build and the outro — not the hook again
-        // where it comes back, the second drop nor any verse line. C is empty:
-        // nothing offered it the hook in a drop.
+        // is the hook, B the break, C the second line, D the first drop, and
+        // E to H the build in, the second build, the second drop and the
+        // outro — not the hook again where it comes back nor any verse line.
         let mut lines = vec![
             line(64_000, "hold me closer now"),
             line(70_000, "take me home"),
@@ -2055,9 +2093,10 @@ mod tests {
                 (5, 30_000),
                 (4, 60_000),
                 (1, 64_000),
-                (6, 70_000),
+                (3, 70_000),
                 (2, 120_000),
-                (7, 150_000),
+                (6, 150_000),
+                (7, 180_000),
                 (8, 240_000)
             ],
             "{hot:?}"
@@ -2065,15 +2104,18 @@ mod tests {
     }
 
     #[test]
-    fn an_instrumental_stretch_takes_its_button_before_a_second_line() {
-        // The same record with eight bars of nothing sung at 200 s: the
-        // stretch comes before the refrain in the order the rest are filled,
-        // so the refrain is what gives way.
+    fn an_instrumental_stretch_takes_its_button_before_a_third_line() {
+        // The same record with eight bars of nothing sung at 200 s, and a
+        // third line that comes round, after the hook on A and the second line
+        // on C: the stretch comes before the refrain in the order the rest are
+        // filled, so the refrain is what gives way.
         let mut lines = vec![
             line(64_000, "hold me closer now"),
             line(70_000, "take me home"),
+            line(100_000, "go go go"),
             line(184_000, "hold me closer now"),
             line(190_000, "take me home"),
+            line(220_000, "go go go"),
         ];
         for (i, text) in VERSE.iter().enumerate() {
             lines.push(line(10_000 + i as u32 * 7_000, text));
@@ -2096,7 +2138,8 @@ mod tests {
 
         let cues = assemble(0, None, &[], candidates);
         let hot: Vec<u32> = cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.time_ms).collect();
-        assert_eq!(hot, vec![30_000, 60_000, 64_000, 120_000, 150_000, 200_000, 240_000]);
+        assert_eq!(hot, vec![30_000, 60_000, 64_000, 70_000, 120_000, 150_000, 200_000, 240_000]);
+        assert!(!hot.contains(&100_000), "the third line kept its button: {hot:?}");
         assert!(
             marks(&cues).iter().any(|mark| mark == "Instrumental \u{b7} 16 bars"),
             "{:?}",
@@ -2136,12 +2179,10 @@ mod tests {
 
     #[test]
     fn a_busy_arrangement_cannot_push_the_words_out() {
-        // Nine drops, and a record with a hook that comes back and a refrain:
-        // the words' two are in the eight whatever the arrangement offers,
-        // because the set is incomplete without them. Sharing the buttons
-        // half and half used to see to that by count; the order does it by
-        // kind, and gives the arrangement the other six. The hook coming back
-        // is a marker: a line gets one button.
+        // Nine drops, and a record with a hook that comes back and a second
+        // line: the words' two are in the eight whatever the arrangement
+        // offers, on A and C, because the set is incomplete without them. The
+        // hook coming back is a marker: a line gets one button.
         let words = crate::transcribe::Transcript {
             lines: vec![
                 line(31_000, "hold me closer now"),
@@ -2161,14 +2202,13 @@ mod tests {
             .filter(Cue::is_hot)
             .map(|cue| (cue.time_ms, cue.comment.unwrap_or_default()))
             .collect();
-        // A, D and four of the rest: no break on the record, and the hook's
-        // return is not given C by the assembly — the window does that.
-        assert_eq!(hot.len(), 6, "{hot:?}");
-        for (at, what) in [(31_000, "the hook"), (37_000, "the refrain")] {
+        // A, C, D and four of the rest: no break on the record.
+        assert_eq!(hot.len(), 7, "{hot:?}");
+        for (at, what) in [(31_000, "the hook"), (37_000, "the second line")] {
             assert!(hot.iter().any(|(when, _)| *when == at), "{what} has no button: {hot:?}");
         }
         assert!(!hot.iter().any(|(when, _)| *when == 151_000), "the hook twice: {hot:?}");
-        assert_eq!(hot.iter().filter(|(_, name)| name == "drop").count(), 4, "{hot:?}");
+        assert_eq!(hot.iter().filter(|(_, name)| name == "drop").count(), 5, "{hot:?}");
     }
 
     #[test]
@@ -2339,10 +2379,12 @@ mod tests {
         assert!(hot.iter().any(|(at, _)| *at == 76_760), "the break: {hot:?}");
         let early_lines = hot.iter().filter(|(at, _)| *at < 20_000 && verse.contains(at)).count();
         assert!(early_lines <= 1, "the first twenty seconds took {early_lines} buttons: {hot:?}");
-        // A, B and four of the rest. The arrangement analysis found no drop,
-        // so D is empty here: in the window the energy finds it — see
+        // A, B, C — "take me higher now", sung seven times to the hook's
+        // eight — and four of the rest. The arrangement analysis found no
+        // drop, so D is empty here: in the window the energy finds it — see
         // `mark_the_main_ones`.
-        assert_eq!(hot.len(), 6, "{hot:?}");
+        assert_eq!(hot.len(), 7, "{hot:?}");
+        assert!(hot.contains(&(49_140, "take me higher now".to_string())), "{hot:?}");
     }
 
     #[test]

@@ -1062,8 +1062,8 @@ after the break, and the moment a DJ reaches for. It used to be offered a
 button of its own, which put the hook under two of the eight and left a line
 the room sings without one; eight buttons for a live remix want eight
 different places to go. So **a line has one button**, and its returns, the
-comeback among them, are markers. The one way a line is under a second button
-is C, the hook sung in a drop: see the letters below.
+comeback among them, are markers. The second most repeated line has C: see the
+letters below.
 
 Around them go **where the singing starts** and **the start of every phrase** the
 arrangement analysis found — intro, build, break, drop, outro.
@@ -1081,8 +1081,12 @@ which would put the hand on the wrong moment:
   to, where a second record has the most time to be laid over. Never a break
   of two bars or less, which is a fill; on a record with no other, B is left
   empty, and a break that short is a marker rather than any button.
-- **C, the hook in a drop**, the best airing of the hook inside one, if it is at
-  least eight bars from D. Nearer, the two pads play into the same moment.
+- **C, the second line**, the line the record repeats second most, after the
+  hook, on whichever of its airings places best: the second line the room
+  sings, to lay over another record as the hook is. Ties go as they do for the
+  hook, to the longer line and then the earlier. It used to be the hook again,
+  sung in a drop, which put one line under two of the four. A record with one
+  line that comes round has C empty.
 - **D, the main drop**, the biggest: the drop that climbs furthest out of the
   stretch before it, of those that play harder than the record does on
   average, in the part of the record its genre puts the main drop in — before
@@ -1094,7 +1098,7 @@ which would put the hand on the wrong moment:
 E to H are the rest, in time order, filled by what a set needs next: a way in,
 the intro or the build before the first drop; a way out, the outro; a build
 before a drop, to ride into it; an instrumental stretch of eight bars or more,
-to lay another record's vocal over; and a second line the room sings. A role
+to lay another record's vocal over; and a third line the room sings. A role
 nothing on the record fills is skipped, whatever buttons the roles leave go to
 the rest by worth — a third drop before a second break — and the lines sung
 once go last, spread over the record. An instrumental, with no hook, leaves A
