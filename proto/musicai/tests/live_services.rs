@@ -83,12 +83,12 @@ fn cover_art_for_an_unknown_release_is_absence_not_failure() {
 }
 
 #[test]
-#[ignore = "hits the live AcoustID service and needs ACOUSTID_API_KEY"]
+#[ignore = "hits the live AcoustID service"]
 fn acoustid_accepts_a_fingerprint_we_generated() {
-    let Ok(key) = std::env::var("ACOUSTID_API_KEY") else {
-        eprintln!("ACOUSTID_API_KEY is not set; skipping");
-        return;
-    };
+    // Somebody's own key where one is set, and Booth's otherwise, which is
+    // what the app does.
+    let key = acoustid::key(std::env::var("ACOUSTID_API_KEY").ok().as_deref())
+        .expect("this build carries Booth's own key");
 
     // Synthetic audio matches nothing in the index, so this proves the request
     // is well formed — key, duration and above all the fingerprint encoding —
@@ -97,8 +97,8 @@ fn acoustid_accepts_a_fingerprint_we_generated() {
     // Identification itself was verified by hand against Nine Inch Nails' "The
     // Slip" (Creative Commons, from archive.org), which came back as
     // "1,000,000" at score 0.99 and "Letting You" at 0.98 with correct MBIDs
-    // and track numbers. That cannot live here: it needs both an API key and a
-    // real recording, and neither belongs in the repository.
+    // and track numbers. That cannot live here: it needs a real recording,
+    // which does not belong in the repository.
     let audio = synthetic_audio(30);
     let fingerprint = booth_cli::tag::fingerprint::fingerprint(&audio).unwrap();
 

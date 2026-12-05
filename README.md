@@ -164,6 +164,15 @@ which GitHub's macOS runners have. If it fails the app is still built, without t
 the workflow says so as a warning. The recogniser's weights are not in the bundle — they are a
 hundred megabytes to a gigabyte and a half — and Settings fetches them.
 
+On Apple silicon it carries demucs too, so stems need nothing installed either:
+`scripts/bundle-demucs.sh` puts python-build-standalone's Python 3.12 in `Resources/demucs` with
+demucs 4.1.0 and PyTorch 2.5.1 installed into it from `packaging/macos/demucs-arm64.txt`, every
+file checked against its hash. It needs an Apple silicon Mac to build, since it runs what it
+builds, and adds about 380 MB to the app and a hundred to the disk image. Intel Macs are not
+carried — PyTorch stopped publishing Intel Mac builds after 2.2 — and fall back to a demucs of
+their own. Every binary inside it is signed on its own before the app is, since `codesign --deep`
+does not look in `Resources`. Like the recogniser, a failed build warns and leaves it out.
+
 To run either window without packaging anything:
 
 ```sh

@@ -663,24 +663,22 @@ fn the_pipeline_and_the_run_subcommand_are_the_same_thing() {
     assert!(err.contains("== 1/3 normalize =="), "{err}");
 }
 
+/// With no key of its own, a run tags with the one Booth carries, rather than
+/// skipping the step as it did when there was none to fall back on. Ignored,
+/// because it is AcoustID that answers: on 4 December 2026, for a synthetic
+/// song it has never heard, with one file left unmatched.
 #[test]
-fn the_pipeline_skips_tagging_without_a_key_rather_than_failing_every_file() {
+#[ignore = "hits the live AcoustID service"]
+fn the_pipeline_tags_with_booths_own_key_when_given_none() {
     let dir = Scratch::new("cli-nokey");
     write_song(&dir, "song", Codec::Flac, 0.4);
 
-    let (ok, _, err) = run_pipeline(&[
-        &dir.0.display().to_string(),
-        "--steps",
-        "tag",
-        // An empty key is the same as none: the environment must not decide
-        // whether this test talks to a network service.
-        "--acoustid-key",
-        "",
-    ]);
+    let (ok, _, err) =
+        run_pipeline(&[&dir.0.display().to_string(), "--steps", "tag", "--acoustid-key", ""]);
 
-    assert!(ok, "a missing key should skip the step, not fail the run: {err}");
-    assert!(err.contains("skipping tag"), "{err}");
-    assert!(err.contains("acoustid.org"), "the message should say how to get one: {err}");
+    assert!(ok, "{err}");
+    assert!(!err.contains("skipping tag"), "{err}");
+    assert!(err.contains("1 unmatched"), "{err}");
 }
 
 #[test]

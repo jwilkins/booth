@@ -512,15 +512,18 @@ mod tests {
     }
 
     #[test]
-    fn the_batch_runs_every_step_over_every_file() {
+    fn the_batch_runs_every_step_it_is_given_over_every_file() {
         let dir = Scratch::new("batch");
         let track = dir.0.join("track.wav");
         write_tone(&track);
 
         let mut settings = Settings { task: Task::Batch, ..Default::default() };
         settings.add_files([dir.0.clone()]);
-        // Keep it offline and off demucs: tagging is skipped without a key, and
-        // the built-in separator needs nothing installed.
+        // Kept offline and off demucs. Tagging asks AcoustID, with Booth's own
+        // key when there is no other, so it is left out here and tried against
+        // the service in `end_to_end`'s ignored tests; the built-in separator
+        // needs nothing installed.
+        settings.steps = vec![Step::Normalize, Step::Stems];
         settings.stems.backend = booth_cli::stems::Backend::Dsp;
         settings.stems.out_dir = dir.0.join("stems");
 
@@ -540,11 +543,7 @@ mod tests {
 
         assert_eq!(
             stages,
-            vec![
-                ("normalize".to_string(), 1, 3),
-                ("tag".to_string(), 2, 3),
-                ("stems".to_string(), 3, 3),
-            ],
+            vec![("normalize".to_string(), 1, 2), ("stems".to_string(), 2, 2)],
             "every step should announce itself, in order"
         );
         assert!(matches!(updates.last(), Some(Update::Done(Ok(())))), "{updates:?}");

@@ -1304,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_comes_from_the_settings_or_the_environment() {
+    fn a_key_comes_from_the_settings_or_the_environment_and_then_is_booths_own() {
         let mut config = Config::default();
         assert_eq!(config.acoustid_key, "");
 
@@ -1317,10 +1317,11 @@ mod tests {
         // SAFETY: single-threaded test, and the variable is read back at once.
         unsafe { std::env::set_var("ACOUSTID_API_KEY", "from-env") };
         assert_eq!(config.key().as_deref(), Some("from-env"));
+        let booths = Some(booth_cli::tag::acoustid::BUNDLED_KEY.to_string());
         unsafe { std::env::set_var("ACOUSTID_API_KEY", "") };
-        assert_eq!(config.key(), None, "an empty variable is not a key");
+        assert_eq!(config.key(), booths, "an empty variable is not a key");
         unsafe { std::env::remove_var("ACOUSTID_API_KEY") };
-        assert_eq!(config.key(), None);
+        assert_eq!(config.key(), booths);
     }
 
     #[test]

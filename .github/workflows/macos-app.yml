@@ -91,6 +91,13 @@ jobs:
             "$app/Contents/MacOS/whisper-cli" --help >/dev/null
             test -f "$app/Contents/Resources/Licenses/whisper.cpp.txt"
           fi
+          # demucs, where it built: the launcher runs it in the bundle's own
+          # Python, on this runner's Apple silicon, and PyTorch loads.
+          if [ -e "$app/Contents/Resources/demucs" ]; then
+            "$app/Contents/Resources/demucs/bin/demucs" --help >/dev/null
+            "$app/Contents/Resources/demucs/python/bin/python3" -c "import torch, demucs.api"
+            du -sh "$app/Contents/Resources/demucs" >>"$GITHUB_STEP_SUMMARY"
+          fi
           codesign --verify --deep --strict "$app"
 
       - uses: actions/upload-artifact@v4
