@@ -313,8 +313,21 @@ pub struct App {
     record_failure_said: bool,
     /// The inputs a set can be recorded from, listed when the settings open.
     inputs: Option<Vec<crate::recorder::Input>>,
-    /// A model coming down, where one is.
-    fetching: Option<Fetching>,
+    /// Models coming down, each batch on a thread of its own.
+    fetching: Vec<Fetching>,
+    /// Whether the Downloads window is open. It opens when a download starts
+    /// and can be shut while one carries on; the bar opens it again.
+    downloads_open: bool,
+    /// Downloads that have finished since the window was last shut, for it
+    /// to say how each went.
+    downloaded: Vec<Downloaded>,
+    /// demucs's model, waiting on a yes before anything separates.
+    weights_ahead: Option<WeightsAhead>,
+    /// Where demucs keeps its weights, where there is a demucs on this
+    /// machine to keep them for: looked up once, at start. `None` in a test
+    /// that does not set it, so that what the machine running the tests has
+    /// installed does not decide what they see.
+    demucs_weights: Option<PathBuf>,
     /// Set while the My Settings sheet is open: the players' and the mixer's
     /// settings, as against this program's.
     my_settings: bool,
@@ -942,6 +955,11 @@ impl App {
 
         let mut app = Self::assemble(library, library_path, config, config_path, status);
         app.let_go_of_apple_doubles(companions, "opening it");
+        // Where demucs will look for its weights, which is only worth knowing
+        // where there is a demucs to run: without one, a separation says so,
+        // and three hundred megabytes fetched first would be for nothing.
+        app.demucs_weights = booth_cli::stems::install::locate(std::ffi::OsStr::new("demucs"))
+            .and(booth_cli::fetch::torch_checkpoints_dir());
 
         // The device is opened once, at startup, and kept: opening one per
         // track costs a noticeable gap and, on some hosts, a click.
@@ -1021,7 +1039,11 @@ impl App {
             record_meter: [0.0; 2],
             record_failure_said: false,
             inputs: None,
-            fetching: None,
+            fetching: Vec::new(),
+            downloads_open: false,
+            downloaded: Vec::new(),
+            weights_ahead: None,
+            demucs_weights: None,
             my_settings: false,
             settings_taken: None,
             settings_over: false,
@@ -2720,6 +2742,11 @@ impl App {
             return;
         }
         let ids: Vec<u32> = waiting.iter().map(|(id, _)| *id).collect();
+        // Every separation comes through here, so this is the one place it
+        // can be held until demucs's own model is in.
+        if self.weights_first(&ids) {
+            return;
+        }
         for id in &ids {
             self.re_enveloped.remove(id);
             // The companions are about to be made of different audio, so the
@@ -4810,137 +4837,496 @@ fn bitrate(bytes: u64, duration_secs: f64) -> u32 {
 
 // -- painting --------------------------------------------------------------
 
-/// A model coming down: the genre model, or a recogniser's weights.
+/// What a download is for, which decides what happens once it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FetchedFor {
+    /// The genre model: hearing the genre is switched on.
+    Genre,
+    /// A recogniser's weights: the words are read with them from now on.
+    Recogniser,
+    /// demucs's weights, and the tracks whose separation is waiting on them.
+    Separating(Vec<u32>),
+}
+
+impl FetchedFor {
+    /// What follows once it is in, said before it is.
+    fn then(&self) -> String {
+        match self {
+            FetchedFor::Genre => "Then every track analysed is heard for its genre.".into(),
+            FetchedFor::Recogniser => "Then the words are read with it.".into(),
+            FetchedFor::Separating(tracks) if tracks.is_empty() => {
+                "Then demucs separates without fetching anything itself.".into()
+            }
+            FetchedFor::Separating(tracks) => {
+                format!("Then {} separated.", plural_be(tracks.len(), "track"))
+            }
+        }
+    }
+}
+
+/// "1 track is", "3 tracks are".
+fn plural_be(n: usize, noun: &str) -> String {
+    match n {
+        1 => format!("1 {noun} is"),
+        n => format!("{n} {noun}s are"),
+    }
+}
+
+/// Files coming down together: a model, or the four files of one.
 ///
 /// Beside the jobs rather than among them. The jobs run one at a time, and a
 /// gigabyte and a half is half an hour on a slow line: every analysis queued
 /// behind it would wait that long for a download that needs nothing from
-/// them.
+/// them. And beside each other, each on a thread of its own, so that demucs's
+/// model is not held up behind a recogniser's weights somebody asked for in
+/// Settings.
 struct Fetching {
-    download: &'static booth_cli::fetch::Download,
-    /// Bytes there are so far, as the download thread last said.
+    /// What it is, all of it together: "demucs's htdemucs_ft model".
+    name: String,
+    files: Vec<&'static booth_cli::fetch::Download>,
+    /// Where they go.
+    into: PathBuf,
+    for_what: FetchedFor,
+    /// Which of the files is coming down now.
+    at: Arc<std::sync::atomic::AtomicUsize>,
+    /// Bytes of that one there are so far, as the download thread last said.
     have: Arc<std::sync::atomic::AtomicU64>,
     /// Set to stop at the next read, keeping what has come to be carried on.
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Where the last of them landed, or why it did not.
     done: std::sync::mpsc::Receiver<Result<PathBuf, String>>,
 }
 
 impl Fetching {
+    /// How much there is to come down, all the files together.
+    fn total(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+
+    /// How much has: the files before the one coming down, and that one so far.
+    fn so_far(&self) -> u64 {
+        let at = self.at.load(std::sync::atomic::Ordering::Relaxed).min(self.files.len());
+        let before: u64 = self.files[..at].iter().map(|file| file.bytes).sum();
+        before + self.have.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// How far it has got, 0 to 100.
     fn percent(&self) -> u64 {
-        let have = self.have.load(std::sync::atomic::Ordering::Relaxed);
-        (have * 100 / self.download.bytes.max(1)).min(100)
+        (self.so_far() * 100 / self.total().max(1)).min(100)
+    }
+
+    /// Whether this file is one of the ones coming down.
+    fn holds(&self, download: &booth_cli::fetch::Download) -> bool {
+        self.files.contains(&download)
+    }
+
+    /// The server it comes from, for saying where without a URL.
+    fn from(&self) -> &str {
+        let url = self.files.first().map(|file| file.url).unwrap_or_default();
+        let host = url.split("://").nth(1).unwrap_or(url);
+        host.split('/').next().unwrap_or(host)
     }
 }
 
+/// A download that has finished, kept for the Downloads window to say how.
+struct Downloaded {
+    /// What it came to, in a sentence that names it.
+    said: String,
+    color: Color32,
+}
+
+/// demucs's model, waiting on somebody to say whether to fetch it.
+///
+/// demucs fetches its own the first time it is run, which is three hundred
+/// megabytes nobody was asked about, behind a separation whose progress bar
+/// then jumps about while it happens. So the separation is held here, the
+/// download is described, and nothing starts until somebody says yes.
+struct WeightsAhead {
+    /// The name demucs runs it by: `htdemucs_ft`.
+    model: &'static str,
+    /// The files of it not already there.
+    files: Vec<&'static booth_cli::fetch::Download>,
+    /// Where they go: where demucs will look.
+    into: PathBuf,
+    /// The tracks whose separation waits on the answer.
+    tracks: Vec<u32>,
+}
+
 impl App {
-    /// Start fetching a model into the models cache, unless one is already
-    /// coming down.
-    fn fetch(&mut self, download: &'static booth_cli::fetch::Download) {
-        if self.fetching.is_some() {
+    /// Start fetching these files into `into`, unless one of them is already
+    /// coming down, and open the Downloads window to show it coming.
+    fn fetch(
+        &mut self,
+        files: Vec<&'static booth_cli::fetch::Download>,
+        into: PathBuf,
+        name: String,
+        for_what: FetchedFor,
+    ) {
+        if files.is_empty()
+            || self.fetching.iter().any(|now| files.iter().any(|file| now.holds(file)))
+        {
             return;
         }
+        let at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let have = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (which, counter, stopped, wake) =
+            (at.clone(), have.clone(), stop.clone(), self.wake.clone());
+        let (list, dir) = (files.clone(), into.clone());
+        std::thread::spawn(move || {
+            let mut landed = Err("there was nothing to fetch".to_string());
+            for (n, file) in list.into_iter().enumerate() {
+                which.store(n, std::sync::atomic::Ordering::Relaxed);
+                counter.store(0, std::sync::atomic::Ordering::Relaxed);
+                let mut said = u64::MAX;
+                landed = booth_cli::fetch::fetch(
+                    file,
+                    &dir,
+                    &mut |now, of| {
+                        counter.store(now, std::sync::atomic::Ordering::Relaxed);
+                        // A repaint a percent, not one a read.
+                        let percent = now * 100 / of.max(1);
+                        if percent != said {
+                            said = percent;
+                            wake();
+                        }
+                    },
+                    &|| stopped.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .map_err(|e| format!("{e:#}"));
+                if landed.is_err() {
+                    break;
+                }
+            }
+            let _ = tx.send(landed);
+            wake();
+        });
+        let size = booth_cli::fetch::size(files.iter().map(|file| file.bytes).sum());
+        crate::info!("downloading {name} ({size}) into {}", into.display());
+        for file in &files {
+            crate::debug!("  {} from {}", file.file, file.url);
+        }
+        self.fetching.push(Fetching { name, files, into, for_what, at, have, stop, done });
+        self.downloads_open = true;
+    }
+
+    /// Fetch one of the models Settings offers, into the models cache.
+    fn fetch_model(&mut self, download: &'static booth_cli::fetch::Download) {
         let Some(dir) = booth_cli::fetch::models_dir() else {
             self.note("there is no home folder to keep the models in", theme::alert());
             return;
         };
-        let have = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (tx, done) = std::sync::mpsc::channel();
-        let (counter, stopped, wake) = (have.clone(), stop.clone(), self.wake.clone());
-        std::thread::spawn(move || {
-            let mut said = u64::MAX;
-            let result = booth_cli::fetch::fetch(
-                download,
-                &dir,
-                &mut |now, of| {
-                    counter.store(now, std::sync::atomic::Ordering::Relaxed);
-                    // A repaint a percent, not one a read.
-                    let percent = now * 100 / of.max(1);
-                    if percent != said {
-                        said = percent;
-                        wake();
-                    }
-                },
-                &|| stopped.load(std::sync::atomic::Ordering::Relaxed),
-            );
-            let _ = tx.send(result.map_err(|e| format!("{e:#}")));
-            wake();
-        });
-        crate::info!(
-            "downloading {} ({}) from {}",
-            download.name,
-            booth_cli::fetch::size(download.bytes),
-            download.url
-        );
-        self.fetching = Some(Fetching { download, have, stop, done });
+        let for_what = match download == &booth_cli::fetch::GENRE_MODEL {
+            true => FetchedFor::Genre,
+            false => FetchedFor::Recogniser,
+        };
+        self.fetch(vec![download], dir, download.name.to_string(), for_what);
     }
 
-    /// Fold in a download that has finished, if one has.
+    /// Fold in the downloads that have finished, if any have.
     ///
     /// A model that came down is put to use there and then, because fetching
-    /// it was the asking: the genre model switches hearing the genre on, and a
-    /// recogniser's weights become the ones the words are read with.
+    /// it was the asking: the genre model switches hearing the genre on, a
+    /// recogniser's weights become the ones the words are read with, and
+    /// demucs's model lets the separations waiting on it start.
     fn collect_fetched(&mut self) {
-        let Some(fetching) = &self.fetching else { return };
-        let download = fetching.download;
-        let result = match fetching.done.try_recv() {
-            Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("the download stopped without saying why".to_string())
-            }
-        };
-        self.fetching = None;
+        let mut finished = Vec::new();
+        let mut at = 0;
+        while at < self.fetching.len() {
+            let result = match self.fetching[at].done.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    at += 1;
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("the download stopped without saying why".to_string())
+                }
+            };
+            finished.push((self.fetching.remove(at), result));
+        }
+        for (fetching, result) in finished {
+            self.fetched(fetching, result);
+        }
+    }
+
+    fn fetched(&mut self, fetching: Fetching, result: Result<PathBuf, String>) {
+        let Fetching { name, for_what, .. } = fetching;
         let path = match result {
             Ok(path) => path,
-            Err(why) if why.starts_with("stopped fetching") => {
-                self.note(why, theme::dim());
-                return;
-            }
             Err(why) => {
-                self.note(format!("could not download {}: {why}", download.name), theme::alert());
+                let stopped = why.starts_with("stopped fetching");
+                if let FetchedFor::Separating(tracks) = &for_what {
+                    self.let_go_of_cues(tracks);
+                }
+                let said = match (stopped, &for_what) {
+                    (true, FetchedFor::Separating(tracks)) if !tracks.is_empty() => {
+                        format!("{why}; nothing was separated")
+                    }
+                    (true, _) => why,
+                    (false, _) => format!("could not download {name}: {why}"),
+                };
+                let color = if stopped { theme::dim() } else { theme::alert() };
+                self.note(said.clone(), color);
+                self.downloaded.push(Downloaded { said, color });
                 return;
             }
         };
-        if download == &booth_cli::fetch::GENRE_MODEL {
-            self.config.genre.enabled = true;
-            self.note(
+        let said = match &for_what {
+            FetchedFor::Genre => {
+                self.config.genre.enabled = true;
                 "the genre model is in, and every track analysed from now on is heard for its \
-                 genre: Analyse the ones already in to hear theirs",
-                theme::go(),
-            );
-        } else {
-            self.config.whisper.model = path.display().to_string();
+                 genre: Analyse the ones already in to hear theirs"
+                    .to_string()
+            }
+            FetchedFor::Recogniser => {
+                self.config.whisper.model = path.display().to_string();
+                format!("{name} is in, and the words are read with it")
+            }
+            FetchedFor::Separating(tracks) if tracks.is_empty() => {
+                format!("{name} is in, where demucs looks for it")
+            }
+            FetchedFor::Separating(tracks) => {
+                format!("{name} is in, and {} separated now", plural_be(tracks.len(), "track"))
+            }
+        };
+        self.note(said.clone(), theme::go());
+        self.downloaded.push(Downloaded { said, color: theme::go() });
+        match for_what {
+            FetchedFor::Genre | FetchedFor::Recogniser => {
+                if let Err(e) = self.config.save(&self.config_path) {
+                    self.note(format!("could not save the settings: {e:#}"), theme::alert());
+                }
+            }
+            FetchedFor::Separating(tracks) => {
+                if !tracks.is_empty() {
+                    self.separate_tracks(&tracks);
+                }
+            }
+        }
+    }
+
+    /// Where demucs keeps its weights, where there is a demucs to keep them
+    /// for and the weights for this quality are known.
+    ///
+    /// Returns the model's name, the files of it that are not there yet, and
+    /// where they go; `None` where there is nothing to ask about.
+    fn weights_wanted(
+        &self,
+    ) -> Option<(&'static str, Vec<&'static booth_cli::fetch::Download>, PathBuf)> {
+        if self.config.separator != crate::config::Separator::Demucs {
+            return None;
+        }
+        let into = self.demucs_weights.clone()?;
+        let model = self.config.stem_quality.to_cli().model();
+        let files = booth_cli::fetch::demucs_weights(model)?;
+        let missing = booth_cli::fetch::missing(files, &into);
+        (!missing.is_empty()).then_some((model, missing, into))
+    }
+
+    /// Whether a separation of these has to wait for demucs's weights, and
+    /// if so, see that it does.
+    ///
+    /// It waits where demucs would otherwise fetch them itself. Where they are
+    /// already coming down the tracks join the ones waiting on them; where
+    /// they are not, the question is put, once for however many separations
+    /// are asked for while it is on screen.
+    fn weights_first(&mut self, ids: &[u32]) -> bool {
+        let Some((model, missing, into)) = self.weights_wanted() else { return false };
+        let coming = self.fetching.iter_mut().find(|now| {
+            matches!(now.for_what, FetchedFor::Separating(_))
+                && missing.iter().all(|file| now.holds(file))
+        });
+        if let Some(coming) = coming {
+            if let FetchedFor::Separating(tracks) = &mut coming.for_what {
+                let new: Vec<u32> = ids.iter().copied().filter(|id| !tracks.contains(id)).collect();
+                tracks.extend(new);
+            }
             self.note(
-                format!("{} is in, and the words are read with it", download.name),
-                theme::go(),
+                format!(
+                    "{} waiting on demucs's model, which is coming down",
+                    plural_be(ids.len(), "track")
+                ),
+                theme::dim(),
             );
+            return true;
         }
-        if let Err(e) = self.config.save(&self.config_path) {
-            self.note(format!("could not save the settings: {e:#}"), theme::alert());
+        match &mut self.weights_ahead {
+            Some(ahead) => {
+                let new: Vec<u32> =
+                    ids.iter().copied().filter(|id| !ahead.tracks.contains(id)).collect();
+                ahead.tracks.extend(new);
+            }
+            None => {
+                self.weights_ahead =
+                    Some(WeightsAhead { model, files: missing, into, tracks: ids.to_vec() });
+            }
         }
+        true
+    }
+
+    /// Forget that these were to be cued once their stems landed: the stems
+    /// are not coming.
+    fn let_go_of_cues(&mut self, tracks: &[u32]) {
+        for id in tracks {
+            self.want_cues.remove(id);
+        }
+    }
+}
+
+impl App {
+    /// The Downloads window: a window of its own beside the main one, which
+    /// nothing waits on.
+    ///
+    /// A separate window rather than a sheet, because a download is minutes
+    /// to half an hour and a sheet in front of the library is a library that
+    /// cannot be used for that long. Shutting it stops nothing; the bar says
+    /// how far the downloads have got and opens it again. Where the platform
+    /// gives no second window — and in the tests — egui draws it inside the
+    /// main one instead, as a window that can be moved aside.
+    fn downloads_window(&mut self, ctx: &egui::Context) {
+        if !self.downloads_open {
+            return;
+        }
+        let mut close = false;
+        let mut stop: Vec<usize> = Vec::new();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("downloads"),
+            egui::ViewportBuilder::default()
+                .with_title("Downloads")
+                .with_inner_size([480.0, 280.0])
+                .with_min_inner_size([360.0, 160.0]),
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    let mut open = true;
+                    egui::Window::new("Downloads")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .default_width(480.0)
+                        .frame(sheet_frame())
+                        .show(ctx, |ui| self.downloads_ui(ui, &mut stop, &mut close));
+                    close |= !open;
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::booth()).inner_margin(16.0))
+                        .show(ctx, |ui| self.downloads_ui(ui, &mut stop, &mut close));
+                    close |= ctx.input(|i| i.viewport().close_requested());
+                }
+            },
+        );
+        for at in stop {
+            if let Some(now) = self.fetching.get(at) {
+                now.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if close {
+            self.downloads_open = false;
+            // What has finished has been seen; what is still coming is shown
+            // again when the window is.
+            self.downloaded.clear();
+        }
+    }
+
+    /// What the Downloads window shows: each batch coming down, how far, and
+    /// what follows it; then how the finished ones went.
+    fn downloads_ui(&self, ui: &mut egui::Ui, stop: &mut Vec<usize>, close: &mut bool) {
+        if self.fetching.is_empty() && self.downloaded.is_empty() {
+            ui.label(RichText::new("Nothing is coming down.").color(theme::dim()));
+        }
+        for (at, now) in self.fetching.iter().enumerate() {
+            ui.label(RichText::new(&now.name).color(theme::text()).strong());
+            let (so_far, total) = (now.so_far(), now.total());
+            ui.add(
+                egui::ProgressBar::new(so_far as f32 / total.max(1) as f32)
+                    .desired_width(ui.available_width())
+                    .text(format!(
+                        "{} of {} \u{2014} {}%",
+                        booth_cli::fetch::size(so_far),
+                        booth_cli::fetch::size(total),
+                        now.percent()
+                    )),
+            );
+            let file = match now.files.len() {
+                1 => String::new(),
+                n => format!(
+                    "File {} of {n}. ",
+                    (now.at.load(std::sync::atomic::Ordering::Relaxed) + 1).min(n)
+                ),
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{file}From {}, into {}.",
+                    now.from(),
+                    home_tilde(&now.into)
+                ))
+                .color(theme::dim())
+                .size(theme::SMALL),
+            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(now.for_what.then()).color(theme::amber()).size(theme::SMALL),
+                );
+                if ui
+                    .small_button("Stop")
+                    .on_hover_text(
+                        "Stops at once. What has come down is kept, and carried on next time.",
+                    )
+                    .clicked()
+                {
+                    stop.push(at);
+                }
+            });
+            ui.add_space(10.0);
+        }
+        for done in &self.downloaded {
+            ui.label(RichText::new(&done.said).color(done.color).size(theme::SMALL));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Close")
+                .on_hover_text(
+                    "Shuts the window and stops nothing. The bar says how far the downloads \
+                     have got, and opens this again.",
+                )
+                .clicked()
+            {
+                *close = true;
+            }
+        });
+    }
+}
+
+/// A path as somebody would type it: the home folder as `~`.
+fn home_tilde(path: &std::path::Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if !home.as_os_str().is_empty() => match path.strip_prefix(&home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        },
+        _ => path.display().to_string(),
     }
 }
 
 /// A download offered in Settings: a button saying what and how big, or how
 /// far it has got and a way to stop it. Returns what was asked for: to start
-/// this download, or to stop the one in progress.
+/// this download, or to stop the one it is part of.
 fn fetch_row(
     ui: &mut egui::Ui,
     download: &'static booth_cli::fetch::Download,
     label: &str,
-    fetching: Option<&Fetching>,
+    fetching: &[Fetching],
 ) -> (bool, bool) {
     let (mut start, mut stop) = (false, false);
-    ui.horizontal_wrapped(|ui| match fetching {
-        Some(now) if now.download == download => {
+    ui.horizontal_wrapped(|ui| match fetching.iter().find(|now| now.holds(download)) {
+        Some(now) => {
             ui.label(
                 RichText::new(format!(
                     "Downloading {} \u{2014} {}% of {}",
-                    download.name,
+                    now.name,
                     now.percent(),
-                    booth_cli::fetch::size(download.bytes)
+                    booth_cli::fetch::size(now.total())
                 ))
                 .size(theme::SMALL),
             );
@@ -4951,16 +5337,16 @@ fn fetch_row(
                 )
                 .clicked();
         }
-        other => {
+        None => {
             let size = booth_cli::fetch::size(download.bytes);
             start = ui
-                .add_enabled(other.is_none(), egui::Button::new(format!("{label} ({size})")))
+                .button(format!("{label} ({size})"))
                 .on_hover_text(format!(
                     "From {}, checked against the digest it is published with, into \
-                     ~/.cache/booth/models/.",
+                     ~/.cache/booth/models/. It comes down in a window of its own, and \
+                     everything else here carries on meanwhile.",
                     download.url
                 ))
-                .on_disabled_hover_text("One download at a time: another is coming down.")
                 .clicked();
         }
     });
@@ -5075,6 +5461,9 @@ impl eframe::App for App {
         if self.stems_ahead.is_some() {
             self.stems_sheet(ctx);
         }
+        if self.weights_ahead.is_some() {
+            self.weights_sheet(ctx);
+        }
         if !self.wondering.is_empty() {
             self.wondering_sheet(ctx);
         }
@@ -5098,6 +5487,7 @@ impl eframe::App for App {
             self.verify_sheet(ctx);
         }
         self.log_window(ctx);
+        self.downloads_window(ctx);
 
         // Everything the panels asked for happens here, after they have all
         // drawn, so no panel ever reads a collection halfway through a change.
@@ -5508,6 +5898,10 @@ impl App {
         if self.stems_ahead.take().is_some() {
             return true;
         }
+        if self.weights_ahead.is_some() {
+            self.decline_weights();
+            return true;
+        }
         if !self.asking.is_empty() {
             self.asking.clear();
             return true;
@@ -5908,6 +6302,27 @@ impl App {
                             )
                         };
                         ui.label(RichText::new(shown).font(theme::mono(11.5)).color(color));
+                    }
+                }
+                // Downloads have a window of their own, which can be shut while
+                // they carry on: this is where they are seen from then, and how
+                // the window is got back.
+                if !self.fetching.is_empty() {
+                    let so_far: u64 = self.fetching.iter().map(Fetching::so_far).sum();
+                    let total: u64 = self.fetching.iter().map(Fetching::total).sum();
+                    let percent = (so_far * 100 / total.max(1)).min(100);
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new(format!("\u{2193} downloading {percent}%"))
+                                .font(theme::mono(11.5))
+                                .color(theme::amber()),
+                        ))
+                        .on_hover_text(
+                            "Shows the downloads, how far each has got, and what follows it.",
+                        )
+                        .clicked()
+                    {
+                        self.downloads_open = true;
                     }
                 }
             });
@@ -11899,7 +12314,7 @@ impl App {
         // A download asked for, or the one in progress asked to stop: acted on
         // once the sheet is drawn, as the folder pickers are.
         let mut fetch: Option<&'static booth_cli::fetch::Download> = None;
-        let mut stop_fetch = false;
+        let mut stop_fetch: Option<&'static booth_cli::fetch::Download> = None;
         // Asked once a time the sheet is opened, not every frame.
         if self.inputs.is_none() {
             self.inputs = Some(crate::recorder::inputs());
@@ -12369,20 +12784,21 @@ impl App {
                     }
                     let genre_there =
                         self.config.genre.model().is_some_and(|path| path.is_file());
-                    let downloading_genre = self.fetching.as_ref().is_some_and(|now| {
-                        now.download == &booth_cli::fetch::GENRE_MODEL
-                    });
+                    let downloading_genre =
+                        self.fetching.iter().any(|now| now.holds(&booth_cli::fetch::GENRE_MODEL));
                     if !genre_there || downloading_genre {
                         let (start, stop) = fetch_row(
                             ui,
                             &booth_cli::fetch::GENRE_MODEL,
                             "Download the genre model",
-                            self.fetching.as_ref(),
+                            &self.fetching,
                         );
                         if start {
                             fetch = Some(&booth_cli::fetch::GENRE_MODEL);
                         }
-                        stop_fetch |= stop;
+                        if stop {
+                            stop_fetch = Some(&booth_cli::fetch::GENRE_MODEL);
+                        }
                     }
 
                     ui.add_space(14.0);
@@ -12505,17 +12921,15 @@ impl App {
                         let there = models
                             .as_ref()
                             .is_some_and(|dir| dir.join(download.file).is_file());
-                        let coming = self
-                            .fetching
-                            .as_ref()
-                            .is_some_and(|now| now.download == download);
+                        let coming = self.fetching.iter().any(|now| now.holds(download));
                         if cpp && (!there || coming) {
-                            let (start, stop) =
-                                fetch_row(ui, download, label, self.fetching.as_ref());
+                            let (start, stop) = fetch_row(ui, download, label, &self.fetching);
                             if start {
                                 fetch = Some(download);
                             }
-                            stop_fetch |= stop;
+                            if stop {
+                                stop_fetch = Some(download);
+                            }
                         }
                     }
                     ui.add_space(6.0);
@@ -12866,10 +13280,10 @@ impl App {
             self.want_pick = Some(Picking::RecordingsFolder);
         }
         if let Some(download) = fetch {
-            self.fetch(download);
+            self.fetch_model(download);
         }
-        if stop_fetch {
-            if let Some(now) = &self.fetching {
+        if let Some(download) = stop_fetch {
+            for now in self.fetching.iter().filter(|now| now.holds(download)) {
                 now.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -13444,6 +13858,146 @@ impl App {
         if go || not_now || !open {
             self.stems_ahead = None;
         }
+    }
+
+    /// demucs's model, before anything is fetched or separated.
+    ///
+    /// What is worth knowing before saying yes: how big, from whom, and where
+    /// it goes; and that a smaller model would do at the other quality.
+    fn weights_sheet(&mut self, ctx: &egui::Context) {
+        let Some(ahead) = &self.weights_ahead else { return };
+        let (model, files, into, tracks) =
+            (ahead.model, ahead.files.clone(), ahead.into.clone(), ahead.tracks.clone());
+        let bytes: u64 = files.iter().map(|file| file.bytes).sum();
+        let size = booth_cli::fetch::size(bytes);
+        let named: Vec<String> = tracks
+            .iter()
+            .filter_map(|id| self.library.get(*id))
+            .map(|track| format!("{} \u{2014} {}", track.artist, track.display_title()))
+            .collect();
+
+        let mut open = true;
+        let mut go = false;
+        let mut not_now = false;
+        egui::Window::new("demucs's model first")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(600.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .max_height(sheet_height(ctx))
+            .frame(sheet_frame())
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Separating with demucs needs its model, and this machine does not \
+                         have it yet. demucs would fetch it on the first separation without \
+                         asking; Booth fetches it instead, once, and checks each file \
+                         against its digest before demucs is let near it.",
+                    )
+                    .color(theme::text())
+                    .size(theme::SMALL),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{model}: {}, {size}, from Meta's server, dl.fbaipublicfiles.com.",
+                        plural(files.len(), "file")
+                    ))
+                    .color(theme::amber())
+                    .size(theme::SMALL),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Into {}, which is where demucs looks: fetched once for every \
+                         program on this machine that runs it.",
+                        home_tilde(&into)
+                    ))
+                    .color(theme::dim())
+                    .size(theme::SMALL),
+                );
+                if let Some(smaller) =
+                    booth_cli::fetch::demucs_weights("htdemucs").filter(|_| model == "htdemucs_ft")
+                {
+                    let size = booth_cli::fetch::size(smaller.iter().map(|f| f.bytes).sum());
+                    ui.label(
+                        RichText::new(format!(
+                            "Standard quality, in Settings, separates with htdemucs instead: \
+                             {size}, and faster, if less cleanly."
+                        ))
+                        .color(theme::dim())
+                        .size(theme::SMALL),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Waiting on it: {}.",
+                        plural(tracks.len(), "separation")
+                    ))
+                    .color(theme::text())
+                    .size(theme::SMALL),
+                );
+                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    for name in &named {
+                        ui.label(RichText::new(name).color(theme::dim()).size(theme::SMALL));
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(theme::label_text(&format!("Download {size}")))
+                                    .size(11.0)
+                                    .color(theme::booth())
+                                    .strong(),
+                            )
+                            .fill(theme::amber()),
+                        )
+                        .on_hover_text(
+                            "Comes down in a window of its own while everything else here \
+                             carries on, and the separations start once it is in.",
+                        )
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui
+                        .button("Not now")
+                        .on_hover_text("Nothing is downloaded and nothing is separated.")
+                        .clicked()
+                    {
+                        not_now = true;
+                    }
+                });
+            });
+
+        if go {
+            self.weights_ahead = None;
+            self.fetch(
+                files,
+                into,
+                format!("demucs's {model} model"),
+                FetchedFor::Separating(tracks),
+            );
+        } else if not_now || !open {
+            self.decline_weights();
+        }
+    }
+
+    /// No to demucs's model: nothing fetched, and nothing separated.
+    fn decline_weights(&mut self) {
+        let Some(ahead) = self.weights_ahead.take() else { return };
+        self.let_go_of_cues(&ahead.tracks);
+        self.note(
+            format!(
+                "nothing separated: demucs's {} model was not fetched, and demucs needs it",
+                ahead.model
+            ),
+            theme::dim(),
+        );
     }
 
     /// Words a server offered that nobody has agreed to yet.
@@ -16192,24 +16746,76 @@ mod tests {
         }
 
         /// A download that has already finished with `result`.
-        fn fetched(
-            download: &'static booth_cli::fetch::Download,
+        fn finished(
+            files: Vec<&'static booth_cli::fetch::Download>,
+            for_what: FetchedFor,
             result: Result<PathBuf, String>,
         ) -> Fetching {
             let (tx, done) = std::sync::mpsc::channel();
             tx.send(result).unwrap();
-            Fetching { download, have: Arc::default(), stop: Arc::default(), done }
+            Fetching {
+                name: files[0].name.to_string(),
+                files,
+                into: PathBuf::from("/m"),
+                for_what,
+                at: Arc::default(),
+                have: Arc::default(),
+                stop: Arc::default(),
+                done,
+            }
+        }
+
+        /// One of the models Settings offers, finished with `result`.
+        fn fetched(
+            download: &'static booth_cli::fetch::Download,
+            result: Result<PathBuf, String>,
+        ) -> Fetching {
+            let for_what = match download == &booth_cli::fetch::GENRE_MODEL {
+                true => FetchedFor::Genre,
+                false => FetchedFor::Recogniser,
+            };
+            finished(vec![download], for_what, result)
+        }
+
+        /// demucs's high-quality model, all four files.
+        fn ft() -> Vec<&'static booth_cli::fetch::Download> {
+            booth_cli::fetch::demucs_weights("htdemucs_ft").unwrap().iter().collect()
+        }
+
+        /// An app separating with demucs at high quality, whose weights are
+        /// kept in a folder of its own that starts empty, with one track.
+        fn separating(name: &str) -> (App, u32) {
+            let mut app = app(name);
+            app.config.separator = crate::config::Separator::Demucs;
+            app.config.stem_quality = crate::config::Quality::High;
+            app.config.warn_before_stems = false;
+            let weights = app.library_path.with_file_name("torch-checkpoints");
+            std::fs::create_dir_all(&weights).unwrap();
+            app.demucs_weights = Some(weights);
+            let path = app.library_path.with_file_name("song.flac");
+            std::fs::write(&path, b"not really a flac").unwrap();
+            let id = app.library.add(&path);
+            app.rebuild();
+            (app, id)
+        }
+
+        /// Put demucs's high-quality model where it is looked for.
+        fn weights_in_place(app: &App) {
+            let dir = app.demucs_weights.as_ref().unwrap();
+            for file in ft() {
+                std::fs::write(dir.join(file.file), b"weights").unwrap();
+            }
         }
 
         #[test]
         fn a_model_that_comes_down_is_put_to_use_and_saved() {
             let mut app = app("fetched");
-            app.fetching = Some(fetched(&booth_cli::fetch::GENRE_MODEL, Ok("/m/g.onnx".into())));
+            app.fetching.push(fetched(&booth_cli::fetch::GENRE_MODEL, Ok("/m/g.onnx".into())));
             app.collect_fetched();
-            assert!(app.fetching.is_none());
+            assert!(app.fetching.is_empty());
             assert!(app.config.genre.enabled, "fetching the genre model was asking for it");
             let turbo = &booth_cli::fetch::WHISPER_MODELS[0];
-            app.fetching = Some(fetched(turbo, Ok("/m/ggml-large-v3-turbo.bin".into())));
+            app.fetching.push(fetched(turbo, Ok("/m/ggml-large-v3-turbo.bin".into())));
             app.collect_fetched();
             assert_eq!(app.config.whisper.model, "/m/ggml-large-v3-turbo.bin");
             let saved = Config::load(&app.config_path);
@@ -16232,8 +16838,12 @@ mod tests {
             // Under way, it says how far, and offers to stop rather than to
             // start: clicking the button above would fetch for real.
             let (_tx, done) = std::sync::mpsc::channel();
-            harness.state_mut().fetching = Some(Fetching {
-                download: &booth_cli::fetch::GENRE_MODEL,
+            harness.state_mut().fetching.push(Fetching {
+                name: "the genre model".into(),
+                files: vec![&booth_cli::fetch::GENRE_MODEL],
+                into: PathBuf::from("/m"),
+                for_what: FetchedFor::Genre,
+                at: Arc::default(),
                 have: Arc::new(std::sync::atomic::AtomicU64::new(9_013_859)),
                 stop: Arc::default(),
                 done,
@@ -16243,7 +16853,7 @@ mod tests {
             harness.get_by_label_contains("Downloading the genre model \u{2014} 50% of 18 MB");
             harness.get_by_label("Stop").click_accesskit();
             harness.run();
-            let stopping = harness.state().fetching.as_ref().unwrap();
+            let stopping = &harness.state().fetching[0];
             assert!(stopping.stop.load(std::sync::atomic::Ordering::Relaxed));
         }
 
@@ -16251,12 +16861,208 @@ mod tests {
         fn a_download_that_fails_or_is_stopped_changes_no_setting() {
             let mut app = app("fetch-failed");
             let genre = &booth_cli::fetch::GENRE_MODEL;
-            app.fetching = Some(fetched(genre, Err("could not reach the server".into())));
+            app.fetching.push(fetched(genre, Err("could not reach the server".into())));
             app.collect_fetched();
-            app.fetching = Some(fetched(genre, Err("stopped fetching the genre model".into())));
+            app.fetching.push(fetched(genre, Err("stopped fetching the genre model".into())));
             app.collect_fetched();
-            assert!(app.fetching.is_none());
+            assert!(app.fetching.is_empty());
             assert!(!app.config.genre.enabled);
+        }
+
+        #[test]
+        fn separating_with_demucs_asks_before_fetching_its_model_and_starts_nothing_until_then() {
+            // The fault: demucs fetched 337 MB the first time it was run,
+            // without asking, behind a progress bar that then jumped about.
+            let (mut app, id) = separating("weights-asked");
+            app.separate_tracks(&[id]);
+            let ahead = app.weights_ahead.as_ref().expect("separated without asking");
+            assert_eq!(
+                (ahead.model, ahead.files.len(), ahead.tracks.clone()),
+                ("htdemucs_ft", 4, vec![id])
+            );
+            assert!(!app.running() && app.separating.is_empty(), "something started");
+            assert!(app.fetching.is_empty(), "something is coming down already");
+
+            // A second separation asked for meanwhile joins the question
+            // rather than asking it again.
+            let other = {
+                let path = app.library_path.with_file_name("other.flac");
+                std::fs::write(&path, b"not really a flac").unwrap();
+                app.library.add(&path)
+            };
+            app.separate_tracks(&[other, id]);
+            assert_eq!(app.weights_ahead.as_ref().unwrap().tracks, vec![id, other]);
+        }
+
+        #[test]
+        fn with_the_model_already_there_a_separation_starts_without_asking() {
+            let (mut app, id) = separating("weights-there");
+            weights_in_place(&app);
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none(), "asked about a model already there");
+            assert!(app.separating.contains(&id), "the separation did not start");
+        }
+
+        #[test]
+        fn standard_quality_asks_only_for_the_one_file_it_separates_with() {
+            let (mut app, id) = separating("weights-standard");
+            app.config.stem_quality = crate::config::Quality::Standard;
+            app.separate_tracks(&[id]);
+            let ahead = app.weights_ahead.as_ref().unwrap();
+            assert_eq!((ahead.model, ahead.files.len()), ("htdemucs", 1));
+        }
+
+        #[test]
+        fn with_no_demucs_to_run_nothing_is_asked_and_the_separation_says_so_as_before() {
+            let (mut app, id) = separating("weights-no-demucs");
+            app.demucs_weights = None;
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none());
+            assert!(app.separating.contains(&id));
+        }
+
+        #[test]
+        fn saying_no_to_the_model_fetches_nothing_separates_nothing_and_cues_nothing_later() {
+            let (mut app, id) = separating("weights-declined");
+            app.separate_for(&[id], true);
+            assert!(app.want_cues.contains(&id));
+            assert!(app.close_top_sheet(), "Escape did not answer the question");
+            assert!(app.weights_ahead.is_none() && app.fetching.is_empty());
+            assert!(!app.running() && app.separating.is_empty());
+            assert!(app.want_cues.is_empty(), "a later separation would re-cue it unasked");
+        }
+
+        #[test]
+        fn demucs_s_model_coming_in_starts_the_separations_waiting_on_it() {
+            let (mut app, id) = separating("weights-landed");
+            // Coming down, from Settings, with nothing waiting on it yet.
+            let (tx, done) = std::sync::mpsc::channel();
+            let mut coming = finished(ft(), FetchedFor::Separating(vec![]), Ok(PathBuf::new()));
+            coming.done = done;
+            app.fetching.push(coming);
+            // Asked for meanwhile: no question, it waits.
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none(), "asked about a model already coming down");
+            assert_eq!(app.fetching[0].for_what, FetchedFor::Separating(vec![id]));
+            assert!(app.separating.is_empty());
+
+            // In: the files are where demucs looks, and the separation starts.
+            weights_in_place(&app);
+            tx.send(Ok("/m/04573f0d-f3cf25b2.th".into())).unwrap();
+            app.collect_fetched();
+            assert!(app.fetching.is_empty());
+            assert!(app.separating.contains(&id), "the waiting separation did not start");
+            assert!(
+                app.downloaded[0].said.contains("1 track is separated now"),
+                "{}",
+                app.downloaded[0].said
+            );
+        }
+
+        #[test]
+        fn a_model_that_does_not_come_down_separates_nothing_and_lets_go_of_the_cues() {
+            let (mut app, id) = separating("weights-failed");
+            app.want_cues.insert(id);
+            app.fetching.push(finished(
+                ft(),
+                FetchedFor::Separating(vec![id]),
+                Err("stopped fetching demucs's htdemucs_ft model, 2 of 4; it carries on".into()),
+            ));
+            app.collect_fetched();
+            assert!(app.separating.is_empty() && app.want_cues.is_empty());
+            assert!(
+                app.downloaded[0].said.ends_with("nothing was separated"),
+                "{}",
+                app.downloaded[0].said
+            );
+        }
+
+        #[test]
+        fn the_question_says_how_big_from_whom_and_where_and_not_now_is_no() {
+            let (mut app, id) = separating("weights-sheet");
+            app.separate_tracks(&[id]);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.weights_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label_contains("htdemucs_ft: 4 files, 337 MB, from Meta's server");
+            harness.get_by_label_contains("torch-checkpoints, which is where demucs looks");
+            harness.get_by_label_contains("separates with htdemucs instead: 84 MB");
+            harness.get_by_label_contains("Waiting on it: 1 separation.");
+            // Downloading for real would go to the network; the button is
+            // there, and saying no is checked instead.
+            harness.get_by_label(&theme::label_text("Download 337 MB"));
+            harness.get_by_label("Not now").click_accesskit();
+            harness.run();
+            assert!(harness.state().weights_ahead.is_none());
+            assert!(harness.state().fetching.is_empty());
+        }
+
+        #[test]
+        fn the_downloads_window_says_how_far_and_what_follows_and_can_stop_and_close() {
+            let (mut app, id) = separating("downloads-window");
+            let (_tx, done) = std::sync::mpsc::channel();
+            app.fetching.push(Fetching {
+                name: "demucs's htdemucs_ft model".into(),
+                files: ft(),
+                into: PathBuf::from("/m/torch/hub/checkpoints"),
+                for_what: FetchedFor::Separating(vec![id, id + 1]),
+                // A file and a half down.
+                at: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                have: Arc::new(std::sync::atomic::AtomicU64::new(42_070_635)),
+                stop: Arc::default(),
+                done,
+            });
+            app.downloaded
+                .push(Downloaded { said: "the genre model is in".into(), color: theme::go() });
+            app.downloads_open = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 700.0))
+                .build_state(|ctx, app: &mut App| app.downloads_window(ctx), app);
+            harness.run();
+            harness.get_by_label("demucs's htdemucs_ft model");
+            harness.get_by_label_contains("126 MB of 337 MB \u{2014} 37%");
+            harness
+                .get_by_label_contains("File 2 of 4. From dl.fbaipublicfiles.com, into /m/torch");
+            harness.get_by_label("Then 2 tracks are separated.");
+            harness.get_by_label("the genre model is in");
+
+            harness.get_by_label("Stop").click_accesskit();
+            harness.run();
+            assert!(harness.state().fetching[0].stop.load(std::sync::atomic::Ordering::Relaxed));
+
+            // Shut, it stops nothing: the download is still there to finish.
+            harness.get_by_label("Close").click_accesskit();
+            harness.run();
+            assert!(!harness.state().downloads_open);
+            assert_eq!(harness.state().fetching.len(), 1);
+            assert!(harness.state().downloaded.is_empty(), "what was seen is cleared");
+        }
+
+        #[test]
+        fn the_bar_says_how_far_the_downloads_have_got_and_opens_their_window() {
+            let mut app = app("downloads-bar");
+            let (_tx, done) = std::sync::mpsc::channel();
+            app.fetching.push(Fetching {
+                name: "the genre model".into(),
+                files: vec![&booth_cli::fetch::GENRE_MODEL],
+                into: PathBuf::from("/m"),
+                for_what: FetchedFor::Genre,
+                at: Arc::default(),
+                have: Arc::new(std::sync::atomic::AtomicU64::new(9_013_859)),
+                stop: Arc::default(),
+                done,
+            });
+            let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 80.0)).build_state(
+                |ctx, app: &mut App| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.command_bar(ui));
+                },
+                app,
+            );
+            harness.run();
+            harness.get_by_label("\u{2193} downloading 50%").click_accesskit();
+            harness.run();
+            assert!(harness.state().downloads_open);
         }
 
         #[test]

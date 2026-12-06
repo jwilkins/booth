@@ -78,6 +78,131 @@ pub const WHISPER_MODELS: [Download; 2] = [
     },
 ];
 
+/// The weights demucs separates with, by the name it is run with: `htdemucs`
+/// for **standard** quality, and `htdemucs_ft`, a bag of four, for **high**.
+///
+/// demucs fetches these itself the first time a model is used, which is a
+/// download nobody agreed to and whose progress arrives as bars Booth's
+/// separation progress parser misreads. So Booth fetches them first, once
+/// somebody has said yes, and puts them where demucs looks — see
+/// [`torch_checkpoints_dir`] — after which demucs finds them and fetches
+/// nothing.
+///
+/// The files are the ones demucs 4.1.0's `remote/files.txt` lists for those
+/// names, from the root its `pretrained.py` gives. Sizes as
+/// dl.fbaipublicfiles.com served them on 6 December 2026, and SHA-256 as the
+/// files served that day hashed. demucs publishes no digest beyond the eight
+/// hex digits after the dash in each name, which torch checks a download
+/// against; each of these starts with them.
+pub const DEMUCS_WEIGHTS: [(&str, &[Download]); 2] = [
+    (
+        "htdemucs",
+        &[Download {
+            name: "demucs's htdemucs model",
+            url: "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th",
+            file: "955717e8-8726e21a.th",
+            bytes: 84_141_911,
+            sha256: "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4",
+        }],
+    ),
+    (
+        "htdemucs_ft",
+        &[
+            Download {
+                name: "demucs's htdemucs_ft model, 1 of 4",
+                url:
+                    "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/f7e0c4bc-ba3fe64a.th",
+                file: "f7e0c4bc-ba3fe64a.th",
+                bytes: 84_141_271,
+                sha256: "ba3fe64ae8ef66ac9a4857222ce48efbdc5eb3ad375cb79dd13debee5aaa4066",
+            },
+            Download {
+                name: "demucs's htdemucs_ft model, 2 of 4",
+                url:
+                    "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/d12395a8-e57c48e6.th",
+                file: "d12395a8-e57c48e6.th",
+                bytes: 84_141_271,
+                sha256: "e57c48e6b0e38af4f7118d7bd08c49f0a0c0edf7d09143bdd902ea0d237303e6",
+            },
+            Download {
+                name: "demucs's htdemucs_ft model, 3 of 4",
+                url:
+                    "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/92cfc3b6-ef3bcb9c.th",
+                file: "92cfc3b6-ef3bcb9c.th",
+                bytes: 84_141_271,
+                sha256: "ef3bcb9c8b40d14ae5d51b6db2587339cc12c6b77c0be151ce6d69002e087bf2",
+            },
+            Download {
+                name: "demucs's htdemucs_ft model, 4 of 4",
+                url:
+                    "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th",
+                file: "04573f0d-f3cf25b2.th",
+                bytes: 84_141_271,
+                sha256: "f3cf25b222c4eed7cd49dd8b2c9597d50c18bd154090f7b919cfa5f93cf22c49",
+            },
+        ],
+    ),
+];
+
+/// The files demucs needs to separate with `model`, or `None` for a model
+/// this does not know, which demucs is left to fetch for itself as before.
+pub fn demucs_weights(model: &str) -> Option<&'static [Download]> {
+    DEMUCS_WEIGHTS.iter().find(|(name, _)| *name == model).map(|(_, files)| *files)
+}
+
+/// Which of `files` are not in `dir` yet.
+///
+/// By name alone, because that is all torch asks before it decides to fetch:
+/// a file it finds under the right name is loaded without being checked, so
+/// a file there is a file demucs will not download. Hashing four of them
+/// before every separation would cost a second to learn nothing more.
+pub fn missing<'a>(files: &'a [Download], dir: &Path) -> Vec<&'a Download> {
+    files.iter().filter(|file| !dir.join(file.file).is_file()).collect()
+}
+
+/// Where torch keeps the weights it fetches, and so where demucs looks for
+/// its own: `$TORCH_HOME/hub/checkpoints`, with `TORCH_HOME` defaulting to
+/// `$XDG_CACHE_HOME/torch`, and that to `~/.cache/torch`.
+///
+/// The rule `torch.hub.get_dir` follows in torch 2.5.1, which is what the
+/// bundled demucs runs on, read from its `hub.py`. demucs is started with
+/// Booth's own environment, so what this reads is what demucs will. An empty
+/// variable is taken as unset here, where torch would read it as a relative
+/// path; nobody means that.
+pub fn torch_checkpoints_dir() -> Option<PathBuf> {
+    torch_checkpoints_in(
+        std::env::var_os("TORCH_HOME"),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn torch_checkpoints_in(
+    torch_home: Option<std::ffi::OsString>,
+    xdg_cache: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let set = |value: Option<std::ffi::OsString>| value.filter(|value| !value.is_empty());
+    let home = set(home).map(PathBuf::from);
+    // torch runs the whole path through `expanduser`, so a `~` in either
+    // variable is the home directory.
+    let expand = |value: std::ffi::OsString| -> Option<PathBuf> {
+        let path = PathBuf::from(value);
+        match path.strip_prefix("~") {
+            Ok(rest) => home.as_ref().map(|home| home.join(rest)),
+            Err(_) => Some(path),
+        }
+    };
+    let torch = match set(torch_home) {
+        Some(dir) => expand(dir)?,
+        None => match set(xdg_cache) {
+            Some(cache) => expand(cache)?.join("torch"),
+            None => home.as_ref()?.join(".cache").join("torch"),
+        },
+    };
+    Some(torch.join("hub").join("checkpoints"))
+}
+
 /// Where fetched models go: `~/.cache/booth/models/`, honouring
 /// `XDG_CACHE_HOME`.
 ///
@@ -383,5 +508,58 @@ mod tests {
         assert_eq!(size(18_027_718), "18 MB");
         assert_eq!(size(147_964_211), "148 MB");
         assert_eq!(size(1_624_555_275), "1.6 GB");
+    }
+
+    #[test]
+    fn demucs_weights_are_known_for_both_qualities_and_named_as_torch_caches_them() {
+        // The names the two qualities run demucs with: see `cli::StemQuality`.
+        assert_eq!(demucs_weights("htdemucs").unwrap().len(), 1);
+        assert_eq!(demucs_weights("htdemucs_ft").unwrap().len(), 4);
+        assert!(demucs_weights("mdx_extra").is_none());
+        for (_, files) in DEMUCS_WEIGHTS {
+            for file in files {
+                // torch caches a file under the last part of its URL, and
+                // checks it against the hex after the dash.
+                assert!(file.url.ends_with(&format!("/{}", file.file)), "{}", file.url);
+                let prefix = file.file.split(['-', '.']).nth(1).unwrap();
+                assert!(file.sha256.starts_with(prefix), "{}", file.file);
+                assert_eq!(file.sha256.len(), 64);
+            }
+        }
+    }
+
+    #[test]
+    fn a_weight_file_already_where_torch_looks_is_not_missing() {
+        let dir = scratch("torch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ft = demucs_weights("htdemucs_ft").unwrap();
+        std::fs::write(dir.join(ft[1].file), b"whatever torch left").unwrap();
+        // A part file is not the file: torch looks for the name itself.
+        std::fs::write(dir.join(format!("{}.part", ft[2].file)), b"half").unwrap();
+        let missing: Vec<&str> = missing(ft, &dir).iter().map(|file| file.file).collect();
+        assert_eq!(missing, [ft[0].file, ft[2].file, ft[3].file]);
+    }
+
+    #[test]
+    fn torch_looks_in_torch_home_then_the_xdg_cache_then_the_home_cache() {
+        let os = |value: &str| Some(std::ffi::OsString::from(value));
+        let at = |path: &str| Some(PathBuf::from(path));
+        assert_eq!(torch_checkpoints_in(os("/t"), os("/x"), os("/h")), at("/t/hub/checkpoints"));
+        assert_eq!(torch_checkpoints_in(None, os("/x"), os("/h")), at("/x/torch/hub/checkpoints"));
+        assert_eq!(
+            torch_checkpoints_in(None, None, os("/h")),
+            at("/h/.cache/torch/hub/checkpoints")
+        );
+        // Empty is unset, and a tilde is the home directory, as torch's
+        // expanduser makes it.
+        assert_eq!(
+            torch_checkpoints_in(os(""), os(""), os("/h")),
+            at("/h/.cache/torch/hub/checkpoints")
+        );
+        assert_eq!(
+            torch_checkpoints_in(os("~/torch"), None, os("/h")),
+            at("/h/torch/hub/checkpoints")
+        );
+        assert_eq!(torch_checkpoints_in(None, None, None), None);
     }
 }

@@ -289,6 +289,25 @@ fn the_genre_model_comes_down_and_hashes_to_what_it_is_published_with() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// demucs's standard model comes down from Meta's server under the name torch
+/// caches it by, and hashes to the digest it was catalogued with: the file
+/// demucs 4.1.0 asks for when run with `-n htdemucs`. Measured on 6 December
+/// 2026, together with the four files of `htdemucs_ft`, which the same
+/// server holds beside it.
+#[test]
+#[ignore = "hits dl.fbaipublicfiles.com and fetches 84 MB"]
+fn demucs_s_standard_model_comes_down_and_hashes_to_what_it_was_catalogued_with() {
+    use booth_cli::fetch;
+    let model = &fetch::demucs_weights("htdemucs").unwrap()[0];
+    let dir = std::env::temp_dir().join(format!("booth-live-demucs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let got = fetch::fetch(model, &dir, &mut |_, _| {}, &|| false).unwrap();
+    assert_eq!(got.file_name().unwrap(), "955717e8-8726e21a.th");
+    assert_eq!(std::fs::metadata(&got).unwrap().len(), model.bytes);
+    assert!(fetch::missing(fetch::demucs_weights("htdemucs").unwrap(), &dir).is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A recogniser model half fetched is carried on across Hugging Face's
 /// redirect to its file store, and comes out whole: the `Range` survives the
 /// redirect, and the store honours it. Measured on 4 December 2026, with the
