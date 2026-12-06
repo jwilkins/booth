@@ -16,9 +16,10 @@ the end, under [Numbers](#numbers), with the name each one has in the code.
 times the file gives each line. It never renders stems and never runs the
 recogniser, so it takes a second a track.
 
-1. Where the track already has written words with times on them (from a lyric
-   file, a lyrics server or typed in, and timed either by their file or by an
-   earlier Precise pass), those are used as they are.
+1. Where the track already has written words (from a lyric file, a lyrics
+   server or typed in), those are used as they are, with the times they have:
+   their file's, an earlier Precise pass's, or none. Words with no times place
+   nothing, and Booth says so, and that Precise can time them.
 2. Otherwise Booth looks for a lyric file: first one beside the track (the same
    name with `.lrc`, then `.txt`, and not one Booth wrote itself), then a
    lyrics server, asked by artist, title and length.
@@ -36,24 +37,32 @@ recogniser, so it takes a second a track.
 1.2 **Precise Cues from Words** times every line by when its words are sung, as
 the recogniser hears them.
 
-1. Booth looks for a lyric file the same way (1.1.2).
+1. Written words the track already has (1.1.1) are kept, timed or not. Where it
+   has none, Booth looks for a lyric file the same way (1.1.2).
 2. The vocal stem is rendered where there isn't one, and the recogniser is run
    over it with a time for every word. This happens every time, even where the
    track's words are already known.
-3. Where a lyric file was found, its words are kept, and each line is timed by
-   the recogniser's word times: a line starts when the first of its words that
-   was heard is sung.
+3. Where there are written words, they are kept, and each line is timed by the
+   recogniser's word times: a line starts when the first of its words that was
+   heard is sung.
 4. Where the recogniser agrees with too few of the file's words to time them
    (fewer than 3, or less than a third of them), what it heard is taken
    instead.
-5. Where no lyric file was found, the recogniser's own words are taken.
+5. Where there are no written words and no lyric file was found, the
+   recogniser's own words are taken.
 
 1.3 Both then cue the same way, by the rest of these rules. The only difference
 between them is where each line's time comes from.
 
 1.4 A track that is an instrumental (its name says so, or a lyrics server or
 the recogniser found no words on it) is cued from its arrangement alone.
-Precise listens to it again only when asked to with shift.
+Precise listens to it again only when asked to with shift, and then doesn't
+ask a lyrics server first: what one says about it is already known.
+
+1.5 The batch strip's **Quick cues** button counts the tracks showing that
+haven't been cued from their words by either command; **Precise cues** counts
+the ones the recogniser hasn't been over. With shift, each counts every track
+showing.
 
 ## 2. What a track gets
 
@@ -358,7 +367,19 @@ word is an ad-lib (4.1), and "yeah" marked forty times hides the lines.
 11.14 **Quick on a track whose words were timed by an earlier Precise pass?**
 It uses them, and doesn't re-read the file. Re-reading would replace word times
 with line times. Quick never replaces a person's words with anything; it only
-replaces the recogniser's.
+replaces the recogniser's. The same holds for written words with no times:
+they are used, and placing nothing is said rather than fixed by fetching
+other words over them.
+
+11.17 **Precise on a track that already has written words but no lyric file
+beside it?** Those words are kept and timed. "Where no lyric file was found,
+the recogniser's own words are taken" was read as being about tracks with no
+written words at all, because the other reading throws away typed-in words
+every time Precise runs.
+
+11.18 **What do the two buttons on the batch strip count?** Quick: tracks not
+yet cued from their words. Precise: tracks the recogniser hasn't been over.
+Either way a re-run is shift, as on every other button there.
 
 11.15 **Quick where a vocal stem exists?** It still takes the file's times as
 they are. It's the command that never listens; Precise is the one that

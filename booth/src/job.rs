@@ -87,8 +87,6 @@ pub enum Job {
     /// Ask a lyrics server for words, rather than listening for them: the
     /// servers in order, as `crate::config::Lyrics::servers` gives them.
     LookUpWords { tracks: Vec<Askable>, servers: Vec<String> },
-    /// Move words already read onto the onsets measured off their stem.
-    Realign { tracks: Vec<Realigning> },
     /// Decode one track into memory so it can be auditioned.
     Decode {
         id: u32,
@@ -223,7 +221,6 @@ impl Job {
             Job::Separate { .. } => "stems",
             Job::Transcribe { .. } => "reading the words",
             Job::LookUpWords { .. } => "looking up the words",
-            Job::Realign { .. } => "placing the words",
             Job::Draw { .. } => "drawing",
             Job::Sync { .. } => "writing",
             Job::History(..) => "reading what was played",
@@ -271,7 +268,7 @@ pub struct Drawable {
 /// syllables, which is why it is not given that either. The stem's loudness
 /// says where the singing is, and those stretches of the record are what it
 /// reads — see `booth_cli::transcribe::cut`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transcribable {
     pub id: u32,
     /// The record itself.
@@ -294,28 +291,30 @@ pub struct Askable {
     /// What has already been heard off the stem, which may be nothing. A
     /// remix keeps the hook, so even a few lines are evidence.
     pub heard: Vec<crate::library::Lyric>,
-    /// The recogniser pass to run if the server does not settle it: the record
-    /// and its vocal stem.
-    ///
-    /// Carried here rather than looked up when the answer arrives, because it
-    /// is the difference between the two ways a lookup is asked for and the
-    /// window cannot tell them apart afterwards: a lookup inside the pass that
-    /// cues from the words is standing in for a recogniser pass and owes one
-    /// where it fails, and a lookup somebody asked for on its own owes
-    /// nothing. `None` either way for a track with no stem yet — the
-    /// separation already queued carries that one.
-    pub then_read: Option<Transcribable>,
+    /// What the lookup is part of, which is what happens once it is answered.
+    pub then: Then,
 }
 
-/// Words already read, to be put back where the singing is.
+/// What a lyrics lookup is part of.
 ///
-/// The words do not change; the times do. Worth its own job rather than a
-/// re-transcription because reading a stem is minutes and decoding one is a
-/// second or two, and what was wrong was never the words.
-pub struct Realigning {
-    pub id: u32,
-    pub vocals: PathBuf,
-    pub lyrics: Vec<crate::library::Lyric>,
+/// Carried with the request rather than looked up when the answer arrives,
+/// because the window cannot tell the three apart afterwards, and each owes
+/// something different once the server has answered — hit or miss.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Then {
+    /// Asked for on its own, or inside Precise Cues from Words on a track
+    /// whose stem is still to be rendered, where the separation carries what
+    /// follows. Words that come back are taken and cued from; a miss is
+    /// counted and nothing more.
+    Nothing,
+    /// Quick Cues from Lyrics File: the track is cued once the answer is in,
+    /// from the server's words where they are taken and from whatever words it
+    /// already has where they are not. See docs/cue-rules.md 1.1.
+    Cue,
+    /// Precise Cues from Words: this stem goes to the recogniser whatever the
+    /// server says, because the words' times are what Precise is for. See
+    /// docs/cue-rules.md 1.2.
+    Read(Transcribable),
 }
 
 /// A track whose file should be copied into the library.
@@ -466,8 +465,8 @@ pub enum Update {
         id: u32,
         found: Box<booth_cli::tag::lyrics::Found>,
         verdict: booth_cli::tag::lyrics::Verdict,
-        /// Handed back as it was given: see [`Askable::then_read`].
-        then_read: Option<Transcribable>,
+        /// Handed back as it was given: see [`Askable::then`].
+        then: Then,
     },
     /// A vocal stem has been through the recogniser. Empty lines are a real
     /// answer: it means nothing was sung, or nothing could be made out.
@@ -1359,7 +1358,6 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         }
         Job::Transcribe { tracks, whisper } => transcribe(&tracks, &whisper, reporter),
         Job::LookUpWords { tracks, servers } => look_up_words(&tracks, &servers, reporter),
-        Job::Realign { tracks } => realign(tracks, reporter),
         Job::Draw(rows) => draw(&rows, reporter),
         Job::Sync { args, files, history } => {
             // The file list was settled when the plan was drawn up, so the
@@ -2177,7 +2175,7 @@ fn look_up_words(tracks: &[Askable], servers: &[String], reporter: &Channel) -> 
             id: track.id,
             found: Box::default(),
             verdict: lyrics::Verdict::No,
-            then_read: track.then_read.clone(),
+            then: track.then.clone(),
         });
         batch.finished_one();
         (reporter.wake)();
@@ -2251,69 +2249,8 @@ fn look_up_words(tracks: &[Askable], servers: &[String], reporter: &Channel) -> 
             id: track.id,
             found: Box::new(found),
             verdict,
-            then_read: track.then_read.clone(),
+            then: track.then.clone(),
         });
-        batch.finished_one();
-        (reporter.wake)();
-    }
-    Ok(())
-}
-
-/// Put words already read where the singing actually is.
-///
-/// The stem is decoded and its phrase onsets measured, and each line is moved
-/// to the one it belongs to. Nothing is re-listened to: the words were right,
-/// and only Whisper's idea of when they were sung was not. See
-/// `booth_cli::transcribe::align` for what it got wrong and by how much.
-///
-/// Reports through the same update a transcription does, so a realigned track
-/// is cued afterwards exactly as a freshly read one is.
-fn realign(tracks: Vec<Realigning>, reporter: &Channel) -> anyhow::Result<()> {
-    let batch = Batch {
-        inner: reporter,
-        done: std::sync::atomic::AtomicUsize::new(0),
-        total: tracks.len(),
-    };
-    for track in tracks {
-        if reporter.cancelled() {
-            break;
-        }
-        batch.starting();
-        let name = track.vocals.file_name().unwrap_or_default().to_string_lossy().into_owned();
-
-        match booth_cli::audio::decode::decode_file(&track.vocals) {
-            Ok(audio) => {
-                let spans = booth_cli::transcribe::align::voiced_spans(&audio);
-                let mut transcript = crate::library::transcript(&track.lyrics);
-                let before: Vec<u32> = transcript.lines.iter().map(|l| l.start_ms).collect();
-                booth_cli::transcribe::align::to_the_voice(&mut transcript, &spans);
-                let moved = transcript
-                    .lines
-                    .iter()
-                    .zip(&before)
-                    .filter(|(line, was)| line.start_ms != **was)
-                    .count();
-                crate::info!(
-                    "{name}: {} of singing found, {} moved onto it",
-                    crate::library::plural(spans.len(), "stretch"),
-                    crate::library::plural(moved, "line")
-                );
-                let lyrics = crate::library::lyrics_from(&transcript);
-                // Realigning moves the times and never the words, so what the
-                // recogniser said about itself is unchanged and is not resent.
-                let _ = reporter.tx.send(Update::Transcribed {
-                    id: track.id,
-                    lyrics,
-                    confidence: None,
-                    language: None,
-                    sounds: booth_cli::transcribe::align::sounds(&audio),
-                    words: Vec::new(),
-                });
-            }
-            // Not a failure worth stopping for: the stem has moved or will not
-            // decode, and the words that are already there are still the words.
-            Err(e) => crate::warn!("could not read {name} to place its words: {e:#}"),
-        }
         batch.finished_one();
         (reporter.wake)();
     }
