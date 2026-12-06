@@ -17830,8 +17830,8 @@ mod tests {
                 // within a couple of seconds of it and the stretch has none
                 // by definition, so those two say no words. The hook is A,
                 // and so first, though it is last in the record. There is no
-                // break, and the hook's one airing in the drop is four bars
-                // from D, so B and C say why they are empty.
+                // break, so B says why it is empty. No second line comes
+                // round, so C takes the instrumental stretch (rule 6.6).
                 let (mut app, id) = sung(
                     "cue-points",
                     &[
@@ -17849,7 +17849,7 @@ mod tests {
                     [
                         "A:  hook         - 02:40.00 -  81/1 - \u{201c}hold me closer now\u{201d}",
                         "B:  \u{2014}            - no break",
-                        "C:  \u{2014}            - no second line comes round",
+                        "C:  instrumental - 01:44.00 -  53/1",
                         "D:  drop         - 00:32.00 -  17/1",
                         "E:  vocal        - 00:20.00 -  11/1 - \u{201c}walking through the city at night\u{201d}",
                     ],
@@ -18039,7 +18039,7 @@ mod tests {
                 // arrangement analysis put its own drop. The hook sung at
                 // 1:40 is outside it and is A; sung at 2:40, twenty bars
                 // into it, it is a marker, and C, with no second line on the
-                // record, is empty.
+                // record, takes the instrumental stretch after it (rule 6.6).
                 let (mut app, id) = sung(
                     "hook-in-a-drop",
                     &[
@@ -18054,7 +18054,7 @@ mod tests {
                     |n: u8| cues.iter().find(|cue| cue.letter == n).map(|cue| cue.time_ms);
                 assert_eq!(lettered(4), Some(120_000), "{cues:?}");
                 assert_eq!(lettered(1), Some(100_000), "{cues:?}");
-                assert_eq!(lettered(3), None, "{cues:?}");
+                assert_eq!(lettered(3), Some(168_000), "{cues:?}");
                 assert!(
                     cues.iter().any(|cue| cue.letter == 0
                         && (159_000..161_000).contains(&cue.time_ms)
