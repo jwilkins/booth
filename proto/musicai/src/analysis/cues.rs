@@ -71,34 +71,33 @@ impl Slot {
     pub const ALL: [Slot; 4] = [Slot::Hook, Slot::MainBreak, Slot::SecondLine, Slot::MainDrop];
 }
 
-/// What the other four buttons, E to H, are for, in the order they are filled.
+/// What the other four buttons, E to H, are for, in the order they are filled:
+/// rule 8.1 of `docs/cue-rules.md`.
 ///
 /// A fixed order rather than a ranking, because what a DJ remixing a record
-/// live reaches for is a set: a way in, a way out, the build before the drop,
-/// and another line the room sings. Ranking the arrangement against the
-/// words produced sets that were all of one or all of the other. A role
-/// nothing on the record fills is skipped, and the button goes to the rest by
-/// worth — a drop other than the main one before a second break.
+/// live reaches for is a set: the build before the drop, room for another
+/// record's vocal, and another line the room sings. Ranking the arrangement
+/// against the words produced sets that were all of one or all of the other.
+/// A role nothing on the record fills is skipped, and the button goes to the
+/// rest by worth — a drop other than the main one before a second break.
+///
+/// A way in and a way out, the intro and the outro, were the first two, and
+/// are not roles any more: a button reserved for each was two of the four
+/// spent on the ends of the record. They still take a button left over, by
+/// what they are worth.
 #[derive(Clone, Copy, Debug)]
 enum Role {
-    /// A way in: the intro, or the build before the first drop.
-    MixIn,
-    /// A way out: the outro.
-    MixOut,
     /// A build before a drop, to ride into it live.
     PreDrop,
     /// Eight bars or more with nothing sung: room for another record's vocal.
     Instrumental,
-    /// Another line the room sings, after the hook and the second line, which
-    /// have A and C.
-    Refrain,
+    /// The next most repeated line: the highest-ranked one no other button
+    /// has. See rule 7.4.
+    NextLine,
 }
 
-/// The roles, in the order they are filled. See [`Role`]. One more than there
-/// are buttons for them: a record with every one of them to offer fills the
-/// four before the last is reached, and most records are missing several.
-const ORDER: [Role; HOT_CUES - Slot::ALL.len() + 1] =
-    [Role::MixIn, Role::MixOut, Role::PreDrop, Role::Instrumental, Role::Refrain];
+/// The roles, in the order they are filled. See [`Role`].
+const ORDER: [Role; 3] = [Role::PreDrop, Role::Instrumental, Role::NextLine];
 /// How long the voice has to keep going before its arrival counts, in seconds.
 /// Shorter than this is a vocal stab, not an entry.
 const MIN_VOCAL_SECONDS: f64 = 1.0;
@@ -233,11 +232,24 @@ pub struct Candidate {
     /// Whether this is the record's main drop or its main break: see
     /// [`mark_the_main_ones`].
     pub main: bool,
+    /// Which of the record's repeated lines this is an airing of, by where it
+    /// stands among them, the hook first: see
+    /// [`crate::transcribe::Moment::rank`]. Carried onto a section that takes
+    /// the moment in, with its words.
+    pub line: Option<usize>,
 }
 
 impl Candidate {
     pub fn new(time_ms: u32, reason: Reason) -> Self {
-        Self { time_ms, reason, label: None, bars: None, memory_only: false, main: false }
+        Self {
+            time_ms,
+            reason,
+            label: None,
+            bars: None,
+            memory_only: false,
+            main: false,
+            line: None,
+        }
     }
 
     pub fn named(time_ms: u32, reason: Reason, label: &str) -> Self {
@@ -249,7 +261,14 @@ impl Candidate {
             bars: None,
             memory_only: false,
             main: false,
+            line: None,
         }
+    }
+
+    /// The same moment, as an airing of the repeated line ranked `rank`.
+    pub fn of_line(mut self, rank: usize) -> Self {
+        self.line = Some(rank);
+        self
     }
 
     /// The same moment, marked as one that never takes a button.
@@ -284,7 +303,8 @@ pub fn from_moment(moment: &crate::transcribe::Moment) -> Candidate {
         MomentKind::Refrain => Reason::Refrain,
         MomentKind::Line => Reason::Line,
     };
-    let candidate = Candidate::named(moment.time_ms, reason, &moment.text);
+    let candidate =
+        Candidate { line: moment.rank, ..Candidate::named(moment.time_ms, reason, &moment.text) };
     match moment.kind {
         MomentKind::Return | MomentKind::Comeback => candidate.memory_only(),
         _ => candidate,
@@ -305,6 +325,25 @@ const TOGETHER_MS: u32 = 500;
 /// button, because it plays into the later and the later does not play into
 /// it.
 pub const APART_BARS: usize = 2;
+
+/// Whether a button at `button_ms` plays into a line starting at `line_ms`:
+/// the line starts between a beat before it — a line sung from a pickup — and
+/// [`APART_BARS`] after it, which is the distance at which two buttons are one
+/// place. Rule 7.2 of `docs/cue-rules.md`.
+///
+/// Without a grid there are no beats to measure by, and only a line within
+/// [`TOGETHER_MS`] — the same moment — is played into.
+pub fn points_to(grid: &[u32], button_ms: u32, line_ms: u32) -> bool {
+    use super::place::{beats_between, BEATS_PER_BAR};
+    if grid.is_empty() {
+        return button_ms.abs_diff(line_ms) < TOGETHER_MS;
+    }
+    match line_ms >= button_ms {
+        true => beats_between(grid, button_ms, line_ms)
+            .is_some_and(|beats| beats < (APART_BARS * BEATS_PER_BAR) as f32),
+        false => beats_between(grid, line_ms, button_ms).is_some_and(|beats| beats <= 1.0),
+    }
+}
 
 /// Suggest cue points for a track.
 ///
@@ -554,51 +593,6 @@ pub fn assemble_with_reasons(
 
     use crate::transcribe::inside;
 
-    // The hook's line, to know its button by where a drop has taken it in and
-    // carries its words, or where a longer line with the hook inside it has
-    // taken the hook's button — see below.
-    let hook_line = candidates
-        .iter()
-        .find(|candidate| candidate.reason == Reason::Hook && !candidate.memory_only)
-        .and_then(|candidate| candidate.label.clone());
-    let is_hook = |candidate: &Candidate| {
-        candidate.reason == Reason::Hook
-            || hook_line.as_deref().is_some_and(|hook| {
-                candidate.label.as_deref().is_some_and(|said| said == hook || inside(hook, said))
-            })
-    };
-    // The second line's, likewise, to know its button where a section it
-    // lands on has taken it in and carries its words.
-    let second_line = candidates
-        .iter()
-        .find(|candidate| candidate.reason == Reason::SecondLine && !candidate.memory_only)
-        .and_then(|candidate| candidate.label.clone());
-    let is_second_line = |candidate: &Candidate| {
-        candidate.reason == Reason::SecondLine
-            || second_line.is_some() && candidate.label == second_line
-    };
-    // Which of the fixed four a moment is for, if any. The hook before the
-    // main drop: where the two landed on one moment, it is the hook's button,
-    // the hook taking precedence over everything. And a second line with the
-    // hook inside it is the hook's: pressed, it plays the hook.
-    let slot = |candidate: &Candidate| -> Option<Slot> {
-        if is_hook(candidate) {
-            return Some(Slot::Hook);
-        }
-        match (candidate.main, candidate.reason) {
-            (true, Reason::Section(Kind::Down)) => Some(Slot::MainBreak),
-            (true, Reason::Section(Kind::Chorus)) => Some(Slot::MainDrop),
-            _ if is_second_line(candidate) => Some(Slot::SecondLine),
-            _ => None,
-        }
-    };
-    // A button the words put there, which says a line, as against a section
-    // that a line was folded into.
-    let says_a_line = |candidate: &Candidate| {
-        !candidate.reason.is_section()
-            && candidate.label.as_deref().is_some_and(|said| !said.trim().is_empty())
-    };
-
     // Nothing said which drop and which break are the main ones — nothing
     // measured how much the record plays — so the first of each.
     let mut candidates = candidates;
@@ -613,6 +607,49 @@ pub fn assemble_with_reasons(
             candidate.memory_only = true;
         }
     }
+
+    // Which line goes on which button: rules 6 and 7 of `docs/cue-rules.md`.
+    let lines = lines_for_buttons(&mut candidates, grid);
+    let a_line = lines.first().copied();
+    let c_line = lines.get(1).copied();
+    let next_line = lines.get(2).copied();
+    // A's line's words, to know a longer line with them inside it, which
+    // takes A — see below.
+    let a_words = a_line.and_then(|rank| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.line == Some(rank) && !candidate.memory_only)
+            .and_then(|candidate| candidate.label.clone())
+    });
+    // Which of the fixed four a moment is for, if any. The main break and the
+    // main drop are B and D whatever lands on them: a line that does is
+    // theirs, and A goes to the next one down. A line with A's line inside it
+    // is A's: pressed, it plays both.
+    let slot = |candidate: &Candidate| -> Option<Slot> {
+        match (candidate.main, candidate.reason) {
+            (true, Reason::Section(Kind::Down)) => return Some(Slot::MainBreak),
+            (true, Reason::Section(Kind::Chorus)) => return Some(Slot::MainDrop),
+            _ => {}
+        }
+        let of = |rank: Option<usize>| rank.is_some() && candidate.line == rank;
+        let with_a_inside = a_words.as_deref().is_some_and(|hook| {
+            candidate.label.as_deref().is_some_and(|said| said != hook && inside(hook, said))
+        });
+        if of(a_line) || with_a_inside {
+            Some(Slot::Hook)
+        } else if of(c_line) {
+            Some(Slot::SecondLine)
+        } else {
+            None
+        }
+    };
+    // A button the words put there, which says a line, as against a section
+    // that a line was folded into.
+    let says_a_line = |candidate: &Candidate| {
+        !candidate.reason.is_section()
+            && candidate.label.as_deref().is_some_and(|said| !said.trim().is_empty())
+    };
+
     let mut kept = fold(rank(candidates));
 
     // Every moment worth cueing becomes a memory cue, whether or not it also
@@ -654,7 +691,7 @@ pub fn assemble_with_reasons(
     let precedence = |i: usize| slots[i].map_or(u8::MAX, Slot::precedence);
     let mut barred = vec![false; kept.len()];
     let chosen = loop {
-        let chosen = to_the_buttons(&kept, &slots, &barred);
+        let chosen = to_the_buttons(&kept, &slots, &barred, next_line);
         // A line inside another line on the eight: "praise you" and "I have to
         // praise you like I should". Pressed, the longer plays the shorter, so
         // the shorter's button goes to something else, as asked — the hook's
@@ -707,6 +744,74 @@ pub fn assemble_with_reasons(
     (cues, reasons)
 }
 
+/// Which of the record's repeated lines are left for A, C and the line role in
+/// E to H, best first, once the main break and the main drop have the ones
+/// they land on: rules 6 and 7 of `docs/cue-rules.md`.
+///
+/// A line the main break or the main drop lands on — one of its airings, any
+/// of them, starting between a beat before the button and two bars after it:
+/// see [`points_to`] — is that button's. The button says its words, and every
+/// airing of the line becomes a marker, because cues are worth too much to
+/// spend two on one line. The first line to start, where more than one does:
+/// that is what pressing it plays into.
+///
+/// It was the other way round: a main drop that the hook's button landed on
+/// became the hook's button, A, and D was left empty — the one button a DJ
+/// reaches for without looking, on the one record where it was the drop and
+/// the hook at once.
+///
+/// What is left is relabelled for what it is for, so that it is coloured,
+/// ranked and accounted for as the hook, the second line and the refrains: A's
+/// line is the hook's button whichever line of the record it is.
+fn lines_for_buttons(candidates: &mut [Candidate], grid: &[u32]) -> Vec<usize> {
+    let mains: Vec<usize> = (0..candidates.len())
+        .filter(|&i| {
+            candidates[i].main
+                && matches!(candidates[i].reason, Reason::Section(Kind::Down | Kind::Chorus))
+        })
+        .collect();
+    let mut theirs: Vec<usize> = Vec::new();
+    for main in mains {
+        let at = candidates[main].time_ms;
+        let landed = candidates
+            .iter()
+            .filter(|candidate| candidate.line.is_some() && points_to(grid, at, candidate.time_ms))
+            .min_by_key(|candidate| (candidate.time_ms, candidate.line))
+            .map(|candidate| (candidate.line, candidate.label.clone()));
+        if let Some((Some(rank), words)) = landed {
+            theirs.push(rank);
+            let main = &mut candidates[main];
+            main.label = words.or(main.label.take());
+            main.line = Some(rank);
+        }
+    }
+    for candidate in candidates.iter_mut() {
+        if !candidate.main && candidate.line.is_some_and(|rank| theirs.contains(&rank)) {
+            candidate.memory_only = true;
+        }
+    }
+    let mut left: Vec<usize> = candidates
+        .iter()
+        .filter(|candidate| !candidate.memory_only)
+        .filter_map(|candidate| candidate.line)
+        .filter(|rank| !theirs.contains(rank))
+        .collect();
+    left.sort_unstable();
+    left.dedup();
+    for candidate in candidates.iter_mut() {
+        let Some(rank) = candidate.line else { continue };
+        if candidate.memory_only || candidate.reason.is_section() {
+            continue;
+        }
+        candidate.reason = match left.iter().position(|&line| line == rank) {
+            Some(0) => Reason::Hook,
+            Some(1) => Reason::SecondLine,
+            _ => Reason::Refrain,
+        };
+    }
+    left
+}
+
 /// Which of the candidates get the eight buttons, in time order.
 ///
 /// The fixed four first, each the earliest moment for it — see [`Slot`].
@@ -730,6 +835,7 @@ fn to_the_buttons(
     kept: &[(Candidate, u32)],
     slots: &[Option<Slot>],
     barred: &[bool],
+    next_line: Option<usize>,
 ) -> Vec<usize> {
     let mut taken = barred.to_vec();
     let mut chosen: Vec<usize> = Vec::new();
@@ -761,27 +867,17 @@ fn to_the_buttons(
     let earliest = |taken: &[bool], wanted: &dyn Fn(&Candidate) -> bool| {
         kept.iter().enumerate().position(|(i, (candidate, _))| !taken[i] && wanted(candidate))
     };
-    let latest = |taken: &[bool], wanted: &dyn Fn(&Candidate) -> bool| {
-        kept.iter().enumerate().rposition(|(i, (candidate, _))| !taken[i] && wanted(candidate))
-    };
     let is = |reason: Reason| move |candidate: &Candidate| candidate.reason == reason;
-    let first_drop = kept
-        .iter()
-        .find(|(candidate, _)| candidate.reason == Reason::Section(Kind::Chorus))
-        .map(|(candidate, _)| candidate.time_ms);
     for role in ORDER {
         if others.len() == room {
             break;
         }
         let pick = match role {
-            Role::MixIn => earliest(&taken, &|candidate: &Candidate| {
-                matches!(candidate.reason, Reason::Section(Kind::Intro | Kind::Up))
-                    && first_drop.is_none_or(|drop| candidate.time_ms < drop)
-            }),
-            Role::MixOut => latest(&taken, &is(Reason::Section(Kind::Outro))),
             Role::PreDrop => earliest(&taken, &is(Reason::Section(Kind::Up))),
             Role::Instrumental => earliest(&taken, &is(Reason::Instrumental)),
-            Role::Refrain => earliest(&taken, &is(Reason::Refrain)),
+            Role::NextLine => earliest(&taken, &|candidate: &Candidate| {
+                next_line.is_some() && candidate.line == next_line
+            }),
         };
         if let Some(i) = pick {
             taken[i] = true;
@@ -985,16 +1081,22 @@ fn fold(ranked: Vec<(Candidate, u32)>) -> Vec<(Candidate, u32)> {
             true => last.lends_words() && !candidate.memory_only,
             false => candidate.lends_words() && !last.memory_only,
         };
+        // The line goes with its words, so that a section that took in the
+        // airing a line's button was for is that line's button.
         match beaten {
             true => {
                 let words = last.label.take().filter(|_| lend);
+                let line = last.line.filter(|_| lend);
                 *last = candidate;
                 *last_priority = priority;
                 last.label = last.label.take().or(words);
+                last.line = last.line.or(line);
             }
             false => {
+                let line = candidate.line.filter(|_| lend);
                 let words = candidate.label.filter(|_| lend);
                 last.label = last.label.take().or(words);
+                last.line = last.line.or(line);
             }
         }
     }
@@ -1324,11 +1426,15 @@ mod tests {
         assert_eq!((letter(1), letter(3)), (None, None), "{hot:?}");
         assert_eq!(letter(2).as_deref(), Some("break"), "{hot:?}");
         assert_eq!(letter(4).as_deref(), Some("drop"), "{hot:?}");
-        // D, and of E to H the way in, the way out, the build before a drop
-        // and the second drop: four buttons are not room for a third.
+        // D, and of E to H the build before a drop, which is a role, and
+        // then by worth the other two drops and a break, lettered in time
+        // order. The intro and the outro have no roles of their own (rule
+        // 8.1), and the outro is worth less than all of those: the intro is
+        // under Start.
+        let said = |n: u8| letter(n).unwrap_or_default();
         assert_eq!(
-            hot.iter().filter(|c| c.comment.as_deref() == Some("drop")).count(),
-            2,
+            (5..=8).map(said).collect::<Vec<_>>(),
+            ["build", "break", "drop", "drop"],
             "{hot:?}"
         );
         // And E to H are in time order.
@@ -1597,11 +1703,14 @@ mod tests {
         let named = |what: &str| hot.iter().filter(|c| c.comment.as_deref() == Some(what)).count();
 
         assert_eq!(named("hold me closer now"), 1, "the hook took more than one slot: {hot:?}");
-        // And the arrangement got the rest, saying what it is: a drop that
-        // happened to land on a hook return still reads "drop", because that
-        // is what a DJ is reaching for when they are not reaching for the
-        // words.
-        assert_eq!(named("drop"), 2, "{hot:?}");
+        // The first drop, which is D, lands where the hook is sung, so the
+        // hook is D's and says so; with no other line on the record, A is
+        // empty rather than a second button on the same words (rule 7.3).
+        let on = |n: u8| hot.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
+        assert_eq!(on(4).as_deref(), Some("hold me closer now"), "{hot:?}");
+        assert_eq!(on(1), None, "{hot:?}");
+        // And the arrangement got the rest, saying what it is.
+        assert_eq!(named("drop"), 1, "{hot:?}");
         assert_eq!(named("break"), 2, "{hot:?}");
     }
 
@@ -1611,7 +1720,7 @@ mod tests {
         // slots; the hook takes one of them whatever else is going on.
         let mut candidates: Vec<Candidate> =
             (0..10).map(|i| Candidate::new(i * 20_000, Reason::Section(Kind::Chorus))).collect();
-        candidates.push(Candidate::named(95_000, Reason::Hook, "hold me closer now"));
+        candidates.push(Candidate::named(95_000, Reason::Hook, "hold me closer now").of_line(0));
 
         let cues = assemble(0, None, &[], candidates);
         let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
@@ -1626,17 +1735,19 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_that_is_also_the_hook_is_one_cue_that_says_the_words() {
+    fn a_drop_that_is_also_the_hook_is_one_cue_on_d_that_says_the_words() {
         let candidates = vec![
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
-            Candidate::named(60_200, Reason::Hook, "hold me closer now"),
+            Candidate::named(60_200, Reason::Hook, "hold me closer now").of_line(0),
         ];
         let cues = assemble(0, None, &[], candidates);
 
         let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
         assert_eq!(hot.len(), 1, "two markers half a second apart: {hot:?}");
         // The section keeps the moment — it is on the grid — and the words
-        // come with it.
+        // come with it. It is D, the main drop, and A, with no other line to
+        // give it, is empty: rules 6.5 and 7.3.
+        assert_eq!(hot[0].hot_cue, 4);
         assert_eq!(hot[0].time_ms, 60_000);
         assert_eq!(hot[0].comment.as_deref(), Some("hold me closer now"));
         assert_eq!(hot[0].color, Some(Reason::Section(Kind::Chorus).color()));
@@ -1737,20 +1848,122 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_keeps_its_button_against_the_main_drop_a_bar_before_it_and_d_is_left_empty() {
-        // The hook over everything, the main drop included: D a bar before A
-        // is a second button for one place. D is left empty rather than given
-        // to another drop, so that D is the main drop or nothing on every
-        // record.
+    fn a_main_drop_a_bar_before_the_hook_keeps_d_and_says_the_hook() {
+        // Pressed, D plays into the hook a bar later, so the hook is D's: D
+        // says its words and no other button is spent on them. It was the
+        // other way round — the hook took A and D was left empty — which left
+        // the one button pressed without looking doing nothing on exactly the
+        // record where it was the drop and the hook at once. With no other
+        // line on the record, A is empty: rules 7.2 and 7.3.
         let cues = assemble(0, None, &beats(600), the_hook_a_bar_after_the_drop());
         let hot: Vec<(u8, u32)> =
             cues.iter().filter(|cue| cue.is_hot()).map(|cue| (cue.hot_cue, cue.time_ms)).collect();
         assert_eq!(
             hot,
-            vec![(5, 50_000), (1, 62_000), (2, 100_000), (6, 150_000), (7, 160_000), (8, 240_000)],
+            vec![(5, 50_000), (4, 60_000), (2, 100_000), (6, 160_000), (7, 200_000), (8, 220_000)],
             "{cues:?}"
         );
-        assert!(cues.iter().any(|cue| !cue.is_hot() && cue.time_ms == 60_000), "{cues:?}");
+        let d = cues.iter().find(|cue| cue.hot_cue == 4).unwrap();
+        assert_eq!(d.comment.as_deref(), Some("hold me closer now"));
+        // Its airings are markers, the one D plays into included.
+        assert!(cues.iter().any(|cue| !cue.is_hot() && cue.time_ms == 62_000), "{cues:?}");
+    }
+
+    #[test]
+    fn where_d_has_the_hook_a_is_the_next_most_repeated_line_and_c_the_one_after() {
+        // Rule 7.4, the user's example: if the drop points to the hook, the
+        // hook button takes the next most common line.
+        let words = crate::transcribe::Transcript {
+            lines: vec![
+                line(20_000, "take me home tonight"),
+                line(30_000, "into the night we go"),
+                line(40_000, "one more time"),
+                line(62_000, "hold me closer now"),
+                line(90_000, "take me home tonight"),
+                line(110_000, "into the night we go"),
+                line(120_000, "one more time"),
+                line(140_000, "hold me closer now"),
+                line(170_000, "take me home tonight"),
+                line(180_000, "hold me closer now"),
+                line(230_000, "hold me closer now"),
+            ],
+            ..Default::default()
+        };
+        let mut candidates = vec![
+            Candidate::new(0, Reason::Section(Kind::Intro)),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(100_000, Reason::Section(Kind::Down)),
+        ];
+        candidates.extend(words.moments().iter().map(from_moment));
+        let (cues, reasons) = assemble_with_reasons(0, None, &beats(600), candidates);
+        let on = |n: u8| cues.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
+        assert_eq!(on(4).as_deref(), Some("hold me closer now"), "{cues:?}");
+        assert_eq!(on(1).as_deref(), Some("take me home tonight"), "{cues:?}");
+        assert_eq!(on(3).as_deref(), Some("into the night we go"), "{cues:?}");
+        // And the line role in E to H the one after that.
+        let rest: Vec<String> =
+            cues.iter().filter(|c| c.hot_cue > 4).filter_map(|c| c.comment.clone()).collect();
+        assert!(rest.contains(&"one more time".to_string()), "{cues:?}");
+        // Each line on one button.
+        for line in ["hold me closer now", "take me home tonight", "into the night we go"] {
+            let buttons = cues.iter().filter(|c| c.is_hot() && c.comment.as_deref() == Some(line));
+            assert_eq!(buttons.count(), 1, "{line}: {cues:?}");
+        }
+        // A is accounted for as the hook's button, whichever line it is.
+        let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
+        let a = hot.iter().position(|c| c.hot_cue == 1).unwrap();
+        assert_eq!(reasons[a], Reason::Hook);
+    }
+
+    #[test]
+    fn the_main_break_landing_on_a_line_keeps_b_and_says_the_line() {
+        let words = crate::transcribe::Transcript {
+            lines: vec![
+                line(40_000, "hold me closer now"),
+                line(100_000, "hold me closer now"),
+                line(160_000, "hold me closer now"),
+            ],
+            ..Default::default()
+        };
+        let mut candidates = vec![
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate { bars: Some(16), ..Candidate::new(100_000, Reason::Section(Kind::Down)) },
+        ];
+        candidates.extend(words.moments().iter().map(from_moment));
+        let cues = assemble(0, None, &beats(600), candidates);
+        let on = |n: u8| cues.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
+        assert_eq!(on(2).as_deref(), Some("hold me closer now"), "{cues:?}");
+        assert_eq!(on(1), None, "the hook is B's, and there is no other line: {cues:?}");
+    }
+
+    #[test]
+    fn a_line_starting_more_than_two_bars_after_the_drop_is_not_the_drops() {
+        // Two bars is where two buttons stop being one place, so a line
+        // further in than that is somewhere else, and keeps A.
+        let words = crate::transcribe::Transcript {
+            lines: vec![line(66_000, "hold me closer now"), line(140_000, "hold me closer now")],
+            ..Default::default()
+        };
+        let mut candidates = vec![Candidate::new(60_000, Reason::Section(Kind::Chorus))];
+        candidates.extend(words.moments().iter().map(from_moment));
+        let cues = assemble(0, None, &beats(600), candidates);
+        let on = |n: u8| cues.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
+        assert_eq!(on(4).as_deref(), Some("drop"), "{cues:?}");
+        assert_eq!(on(1).as_deref(), Some("hold me closer now"), "{cues:?}");
+    }
+
+    #[test]
+    fn a_button_plays_into_a_line_from_a_beat_before_it_to_two_bars_after() {
+        let grid = beats(600);
+        // 500 ms a beat, so two bars is 4 s.
+        assert!(points_to(&grid, 60_000, 60_000));
+        assert!(points_to(&grid, 60_000, 63_500));
+        assert!(!points_to(&grid, 60_000, 64_000));
+        assert!(points_to(&grid, 60_000, 59_500), "a pickup a beat before");
+        assert!(!points_to(&grid, 60_000, 59_000));
+        // With no grid, only the same moment.
+        assert!(points_to(&[], 60_000, 60_400));
+        assert!(!points_to(&[], 60_000, 61_000));
     }
 
     /// Bars at these levels, `count` of each, for [`super::super::energy::shape`].
@@ -1970,8 +2183,9 @@ mod tests {
         let mut candidates = vec![
             Candidate::new(10_000, Reason::Section(Kind::Chorus)),
             Candidate::new(70_000, Reason::Section(Kind::Up)),
+            Candidate::named(30_000, Reason::Hook, "hold me closer now").of_line(0),
         ];
-        candidates.push(Candidate::named(70_200, Reason::SecondLine, "take me home"));
+        candidates.push(Candidate::named(70_200, Reason::SecondLine, "take me home").of_line(1));
         let hot: Vec<(u8, u32, String)> = assemble(0, None, &[], candidates)
             .iter()
             .filter(|cue| cue.is_hot())
@@ -1981,19 +2195,21 @@ mod tests {
     }
 
     #[test]
-    fn the_second_line_gives_way_to_the_break_a_bar_before_it() {
-        // The four in their order — A, D, B, C — when two are too close.
-        let mut candidates = vec![
+    fn the_second_line_gives_way_to_the_break_a_bar_after_it() {
+        // The four in their order — A, D, B, C — when two are too close. A
+        // bar before the break rather than after it, where the break would
+        // play into the line and the line would be the break's.
+        let candidates = vec![
             Candidate::new(10_000, Reason::Section(Kind::Chorus)),
             Candidate::new(50_000, Reason::Section(Kind::Down)),
+            Candidate::named(30_000, Reason::Hook, "hold me closer now").of_line(0),
+            Candidate::named(48_000, Reason::SecondLine, "take me home").of_line(1),
         ];
-        candidates.push(Candidate::named(52_000, Reason::SecondLine, "take me home"));
-        let hot: Vec<u8> = assemble(0, None, &beats(600), candidates)
-            .iter()
-            .filter(|cue| cue.is_hot())
-            .map(|cue| cue.hot_cue)
-            .collect();
-        assert_eq!(hot, [4, 2], "C is left empty");
+        let cues = assemble(0, None, &beats(600), candidates);
+        let hot: Vec<u8> = cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.hot_cue).collect();
+        assert_eq!(hot, [4, 1, 2], "C is left empty: {cues:?}");
+        let b = cues.iter().find(|cue| cue.hot_cue == 2).unwrap();
+        assert_eq!(b.comment.as_deref(), Some("break"), "the line is not the break's");
     }
 
     #[test]
@@ -2108,11 +2324,13 @@ mod tests {
     }
 
     #[test]
-    fn an_instrumental_stretch_takes_its_button_before_a_third_line() {
+    fn the_instrumental_stretch_and_the_next_line_both_have_buttons_now_the_ends_have_no_roles() {
         // The same record with eight bars of nothing sung at 200 s, and a
         // third line that comes round, after the hook on A and the second line
-        // on C: the stretch comes before the refrain in the order the rest are
-        // filled, so the refrain is what gives way.
+        // on C. A way in and a way out took two of E to H before either was
+        // reached, and the third line gave way. Now the build, the stretch
+        // and the line have theirs, and the fourth goes by worth to the drop
+        // at 180 s rather than to the outro (rules 8.1 and 8.2).
         let mut lines = vec![
             line(64_000, "hold me closer now"),
             line(70_000, "take me home"),
@@ -2142,8 +2360,7 @@ mod tests {
 
         let cues = assemble(0, None, &[], candidates);
         let hot: Vec<u32> = cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.time_ms).collect();
-        assert_eq!(hot, vec![30_000, 60_000, 64_000, 70_000, 120_000, 150_000, 200_000, 240_000]);
-        assert!(!hot.contains(&100_000), "the third line kept its button: {hot:?}");
+        assert_eq!(hot, vec![30_000, 60_000, 64_000, 70_000, 100_000, 120_000, 180_000, 200_000]);
         assert!(
             marks(&cues).iter().any(|mark| mark == "Instrumental \u{b7} 16 bars"),
             "{:?}",

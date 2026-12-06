@@ -3464,15 +3464,18 @@ impl App {
             })
             .unwrap_or_default();
         cues::mark_the_main_ones(&mut candidates, &beats, &shape);
-        let main_drop = candidates
-            .iter()
-            .find(|candidate| candidate.main && candidate.reason == Reason::Section(Kind::Chorus))
-            .map(|candidate| candidate.time_ms);
+        let main = |kind: Kind| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.main && candidate.reason == Reason::Section(kind))
+                .map(|candidate| candidate.time_ms)
+        };
+        let (main_drop, main_break) = (main(Kind::Chorus), main(Kind::Down));
         let drops = drop_spans(track, &beats, &shape);
 
         let words = crate::library::words_of(track);
         let sounds = track.sounds.clone();
-        let hook = Hook { drops: &drops, main_drop };
+        let hook = Hook { drops: &drops, main_drop, main_break };
         let (moments, chosen) =
             cued_airings(words.moments(), &words, &beats, &sounds, &sections, &hook);
         for moment in &moments {
@@ -15191,28 +15194,34 @@ fn drop_spans(
         .collect()
 }
 
-/// What deciding the hook's two buttons needs to know about the record.
+/// What deciding the lines' buttons needs to know about the record.
 struct Hook<'a> {
     /// Where the drops are — see [`drop_spans`].
     drops: &'a [(u32, u32)],
     /// Where the main drop starts: button D.
     main_drop: Option<u32>,
+    /// Where the main break starts: button B.
+    main_break: Option<u32>,
 }
 
-/// Give each line's button to the airing that places best.
+/// Give each line's button to the airing that places best: rule 10.4 of
+/// `docs/cue-rules.md`.
 ///
-/// `moments()` puts the hook and the refrains where they first land and makes
-/// every later airing a return, a marker. The button goes instead to the
-/// airing `place::best_airing` picks, and the first airing takes that airing's
-/// place as the return — the two swap times, so the markers are where they
-/// were and only the button moves.
+/// `moments()` puts each repeated line where it first lands and makes every
+/// later airing a return, a marker. The button goes instead to the airing
+/// `place::best_airing` picks, and the first airing takes that airing's place
+/// as the return — the two swap times, so the markers are where they were and
+/// only the button moves.
 ///
-/// The hook's button, A, goes to the airing that places best outside a drop:
-/// the hook as the room sings it over the verse or the build, where the drop
-/// is D's. A hook sung only in drops has A on its first airing not within two
-/// bars of D, so that the two are two places. The second line's, C, and the
-/// other lines', go to whichever of all their airings places best. The hook
-/// sung in a drop is a marker, as every airing but a line's best is.
+/// A line the main break or the main drop lands on is that button's — see
+/// `cues::points_to` — and has no button of its own to place. Of the rest, the
+/// highest-ranked is A's, whichever line of the record that is, and A goes to
+/// the airing that places best outside a drop: the line as the room sings it
+/// over the verse or the build, where the drop is D's. A line sung only in
+/// drops has A on its first airing not within two bars of B or D, so that the
+/// two are two places. Every other line's button goes to whichever of its
+/// airings places best, passing over any within two bars of B or D, which the
+/// crowding rule would take the button from.
 fn cued_airings(
     mut moments: Vec<booth_cli::transcribe::Moment>,
     words: &booth_cli::transcribe::Transcript,
@@ -15225,14 +15234,49 @@ fn cued_airings(
     use booth_cli::analysis::place::{self, beats_between, BEATS_PER_BAR};
     use booth_cli::transcribe::MomentKind;
     let in_a_drop = |at: u32| hook.drops.iter().any(|&(from, to)| (from..to).contains(&at));
-    let bars_from_d = |at: u32| match hook.main_drop {
-        Some(d) => beats_between(grid, d.min(at), d.max(at))
-            .map(|beats| beats / BEATS_PER_BAR as f32)
-            .unwrap_or(f32::MAX),
-        None => f32::MAX,
+    let mains: Vec<u32> = [hook.main_break, hook.main_drop].into_iter().flatten().collect();
+    let clear_of_the_mains = |at: u32| {
+        mains.iter().all(|&main| {
+            beats_between(grid, main.min(at), main.max(at))
+                .is_none_or(|beats| beats >= (cues::APART_BARS * BEATS_PER_BAR) as f32)
+        })
     };
+    // Ranked from where each airing's singing starts, so that an airing whose
+    // lyric time is late is judged where it is sung.
+    let begun = |at: &u32| heard_start(*at, words, sung);
+    let rank_of = |first: u32| {
+        moments
+            .iter()
+            .find(|moment| {
+                moment.time_ms == first
+                    && matches!(
+                        moment.kind,
+                        MomentKind::Hook | MomentKind::SecondLine | MomentKind::Refrain
+                    )
+            })
+            .and_then(|moment| moment.rank)
+    };
+    let repeated = words.repeated();
+    // The lines B and D land on, and so the line A is for: the best of the
+    // rest. Worked out before any button moves, from every airing.
+    let theirs: Vec<usize> = repeated
+        .iter()
+        .filter(|refrain| {
+            refrain.at.iter().any(|at| {
+                let at = begun(at);
+                mains.iter().any(|&main| cues::points_to(grid, main, at))
+            })
+        })
+        .filter_map(|refrain| rank_of(*refrain.at.first()?))
+        .collect();
+    let a_line = repeated
+        .iter()
+        .filter_map(|refrain| rank_of(*refrain.at.first()?))
+        .filter(|rank| !theirs.contains(rank))
+        .min();
+
     let mut chosen = Vec::new();
-    for refrain in words.repeated() {
+    for refrain in &repeated {
         let Some(&first) = refrain.at.first() else { continue };
         let button = moments.iter().position(|moment| {
             moment.time_ms == first
@@ -15242,25 +15286,22 @@ fn cued_airings(
                 )
         });
         let Some(button) = button else { continue };
-        let is_hook = moments[button].kind == MomentKind::Hook;
+        let rank = moments[button].rank;
+        if rank.is_some_and(|rank| theirs.contains(&rank)) {
+            continue;
+        }
+        let is_a = rank.is_some() && rank == a_line;
         let text = moments[button].text.clone();
-        // Ranked from where each airing's singing starts, so that an airing
-        // whose lyric time is late is judged where it is sung.
-        let begun = |at: &u32| heard_start(*at, words, sung);
-        let outside: Vec<u32> =
-            refrain.at.iter().copied().filter(|at| !in_a_drop(begun(at))).collect();
-        let running: Vec<u32> = match (is_hook, outside.is_empty()) {
-            (true, false) => outside,
-            // Only ever sung in a drop: the first airing clear of D.
-            (true, true) => refrain
-                .at
-                .iter()
-                .copied()
-                .find(|at| bars_from_d(begun(at)) >= cues::APART_BARS as f32)
-                .or(Some(first))
-                .into_iter()
-                .collect(),
-            (false, _) => refrain.at.clone(),
+        let clear: Vec<u32> =
+            refrain.at.iter().copied().filter(|at| clear_of_the_mains(begun(at))).collect();
+        let outside: Vec<u32> = clear.iter().copied().filter(|at| !in_a_drop(begun(at))).collect();
+        let running: Vec<u32> = match (is_a, outside.is_empty(), clear.is_empty()) {
+            (true, false, _) => outside,
+            // Only ever sung in a drop: the first airing clear of B and D.
+            (true, true, false) => vec![clear[0]],
+            (true, true, true) => vec![first],
+            (false, _, false) => clear,
+            (false, _, true) => refrain.at.clone(),
         };
         let begins: Vec<u32> = running.iter().map(begun).collect();
         let Some((which, placed)) = place::best_airing(&begins, grid, sung, sections) else {
@@ -17612,7 +17653,7 @@ mod tests {
                         "B:  \u{2014}            - no break",
                         "C:  \u{2014}            - no second line comes round",
                         "D:  drop         - 00:32.00 -  17/1",
-                        "E:  line         - 00:20.00 -  11/1 - \u{201c}walking through the city at night\u{201d}",
+                        "E:  vocal        - 00:20.00 -  11/1 - \u{201c}walking through the city at night\u{201d}",
                     ],
                     "{said:#?}"
                 );
@@ -18095,11 +18136,13 @@ mod tests {
                 // It takes a spare button, because a track that repeats
                 // nothing has nothing better to put there — but not the
                 // hook's colour, which on a waveform is a promise that the
-                // room is about to sing.
+                // room is about to sing. The line under test is the second:
+                // the first is where the voice comes in, which has a colour
+                // of its own (docs/cue-rules.md 3.4).
                 use booth_cli::analysis::cues::Reason;
                 let (mut app, id) = sung(
                     "once",
-                    &[(20_000, "walking through the city at night"), (60_000, "and then home")],
+                    &[(20_000, "and then home"), (60_000, "walking through the city at night")],
                 );
                 app.auto_cue(id);
 
