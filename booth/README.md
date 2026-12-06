@@ -1099,9 +1099,10 @@ arrangement analysis found — intro, build, break, drop, outro.
 
 **A to D mean the same on every record.** A hand that has learnt where the
 drop is on one record reaches for the same pad on the next, so the first four
-letters are kept for four things a DJ remixing live reaches for, and each is
+letters are kept for four things a DJ remixing live reaches for. B and D are
 left empty on a record that has none of it rather than given to something else,
-which would put the hand on the wrong moment:
+which would put the hand on the wrong moment. A and C, the two lines, are
+filled from E to H's roles on a record without the lines for them — see below:
 
 - **A, the hook**, sung outside a drop — the line the room sings, where the
   least is playing under it, so that it can be laid over another record. The
@@ -1121,8 +1122,19 @@ which would put the hand on the wrong moment:
   other button has, on whichever of its airings places best: the second line
   the room sings, to lay over another record as the hook is. Ties go as they do
   for the hook, to the longer line and then the earlier. It used to be the hook
-  again, sung in a drop, which put one line under two of the four. A record
-  with one line that comes round has C empty.
+  again, sung in a drop, which put one line under two of the four.
+
+**A or C with no line for it takes a build, then an instrumental stretch.** On
+a record with no line left for A or C, the first two of E to H's roles that are
+not lines stand in, A first: a build before a drop, then an instrumental
+stretch of eight bars or more. Each fills one letter at most, so a record with
+a build and no stretch has the build on A and C empty; a record with one line
+that comes round has it on A and the build on C. A stand-in keeps its own name
+and colour — A says "build", not a line — and gives way to any of the four
+proper within two bars of it, because a build a bar before the main drop is
+the drop's place. The intro and the outro never stand in. The other way was to
+keep A and C empty, so that A was the hook or nothing on every record; that was
+asked, and lost (docs/cue-rules.md 11.19).
 - **D, the main drop**, the biggest: the drop that climbs furthest out of the
   stretch before it, of those that play harder than the record does on
   average, in the part of the record its genre puts the main drop in — before
@@ -1140,7 +1152,8 @@ intro, the outro — and the lines sung once go last, spread over the record.
 The way in and the way out, which used to be roles of their own, are in that
 worth order now rather than ahead of it: with the main drop and break on B and
 D, the intro and outro were the buttons least reached for. An instrumental,
-with no hook, leaves A and C empty and gives E to H to its sections.
+with no hook, gives A and C to a build and a stretch where it has them, and E
+to H to its other sections.
 
 **The main drop and the main break are found by how much each bar plays**, not
 by what the arrangement analysis called its sections. The arrangement can miss
@@ -1264,9 +1277,9 @@ from then on, so it is the one on A.
 
 **The hook always has a button**: A, or B or D where one of them plays into it.
 Against the hook, it is the other that goes, so a verse line or a drop a bar
-before the hook is a marker and the hook is cued. A record with no hook leaves
-A empty. Nor is the hook left off on a record that opens on it, as a hot cue
-where the memory cue already is otherwise would be.
+before the hook is a marker and the hook is cued. Nor is the hook left off on a
+record that opens on it, as a hot cue where the memory cue already is otherwise
+would be.
 
 **A track that repeats nothing still comes back cued.** A rap, a live take, a
 record with one verse and no chorus has no hook and no refrains, and its lines
@@ -1476,10 +1489,9 @@ listed even when they are empty, with what they would have been for:
 ```
 A:  hook         - 02:40.00 -  81/1 - “hold me closer now”
 B:  —            - no break
-C:  —            - no second line comes round
+C:  instrumental - 01:44.00 -  53/1
 D:  drop         - 00:32.00 -  17/1
 E:  vocal        - 00:20.00 -  11/1 - “walking through the city at night”
-F:  instrumental - 01:44.00 -  53/1
 ```
 
 What each button is for, where it is on the clock, the bar and beat it is on —
