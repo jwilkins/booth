@@ -195,9 +195,17 @@ hook, it's the next line down.
 6.5 B and D always go to the main break and the main drop. A line that lands on
 one of them doesn't take its letter (section 7).
 
-6.6 A letter with nothing for it stays empty, and its button is never given to
-something else. A record with no repeated line has nothing on A or C. See the
-open question under 12.1.
+6.6 **A or C with no line for it** takes the first two of E to H's roles that
+aren't lines (8.1), in their order, A first: a build before a drop, then an
+instrumental stretch. Each role fills one letter at most, as it would in E to
+H, so a record with a build and no stretch has the build on A and nothing on
+C. A record with one repeated line has it on A, and C takes the build. The
+intro and the outro never stand in, having stopped being roles (8.1). A moment
+that stands in keeps its own name and colour: A says "Build", not a line.
+*(asked: 11.19)*
+
+6.7 B or D with nothing for it stays empty, and its button is never given to
+something else, so that B is the break or nothing on every record.
 
 ## 7. One line, one cue
 
@@ -259,7 +267,8 @@ D, by 7.3) reads "Drop".
 9.2 **No two buttons within 2 bars of each other.** Of the two:
 
 1. one of A to D beats one of E to H;
-2. between two of A to D, the order is A, then D, then B, then C;
+2. between two of A to D, the order is A, then D, then B, then C, and a build
+   or stretch standing in on A or C (6.6) loses to any of the four proper;
 3. between two of E to H, the earlier wins.
 
 9.3 The loser becomes a marker. If the loser was one of A to D, its letter
@@ -389,16 +398,18 @@ measures.
 first line, with the line's words, and worth 95 for E to H where the first line
 isn't one of the repeated lines that already have a place.
 
+11.19 **"E–H (and A/C if empty) remove rules 1 & 2": what does "A/C if empty"
+mean?** *(asked: "Fill empty A/C from build/stretch")* That A and C, where the
+record has no line for them, are filled from E to H's roles, without the way in
+and the way out (6.6). This was open as 12.1. The other reading, that A and C
+stay empty so that A is the hook or nothing on every record, lost. Only the
+non-line roles stand in, because the line role has nothing to give where A or
+C has no line. A stand-in gives way to the four proper when two are within 2
+bars (9.2), since a build a bar before the main drop is the drop's place.
+
 ## 12. Open questions
 
-These aren't built. The rules above still say what Booth does.
-
-12.1 **"E–H (and A/C if empty) remove rules 1 & 2."** It's clear for E to H:
-the way in and the way out are gone (8.1). It's not clear what "and A/C if
-empty" asks for. If it means A and C should be filled from E to H's roles where
-the record has no line for them, that reverses 6.6, which keeps them empty so
-that A is the hook or nothing on every record. 6.6 is unchanged until that's
-confirmed.
+None at the moment. 12.1 was settled as 11.19.
 
 ## Numbers
 

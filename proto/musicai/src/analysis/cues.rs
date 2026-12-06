@@ -23,9 +23,13 @@ const HOT_CUES: usize = 8;
 /// are pressed without being looked for: A the hook, B the main break, C the
 /// second line the room sings, D the main drop.
 ///
-/// Each is held for what it is for, and left empty on a record that has none:
-/// a hook on C one night and on A the next is a button that has to be read
-/// before it is pressed, which is the thing fixing them is for.
+/// Each is held for what it is for: a hook on C one night and on A the next is
+/// a button that has to be read before it is pressed, which is the thing
+/// fixing them is for. B and D are left empty on a record that has no break or
+/// drop. A and C, on a record with no line for them, go to a build and an
+/// instrumental stretch instead (rule 6.6): a record with no words still has
+/// eight buttons' worth of use in it, and that was chosen over a blank A that
+/// meant the same thing everywhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     /// The line the room sings, where it is sung outside a drop.
@@ -677,7 +681,30 @@ pub fn assemble_with_reasons(
         kept.remove(at);
     }
     kept.retain(|(candidate, _)| !candidate.memory_only);
-    let slots: Vec<Option<Slot>> = kept.iter().map(|(candidate, _)| slot(candidate)).collect();
+    let mut slots: Vec<Option<Slot>> = kept.iter().map(|(candidate, _)| slot(candidate)).collect();
+
+    // A and C with no line for them take the first two of E to H's roles that
+    // aren't lines, a build and then an instrumental stretch, A first: rule
+    // 6.6. Asked ("fill empty A/C from build/stretch"), over keeping them
+    // empty so that A was the hook or nothing on every record. Never the intro
+    // or the outro, which stopped being roles under 8.1. One moment per role,
+    // as in E to H, so a record with builds and no stretch leaves C empty
+    // rather than spend two of the eight on builds.
+    let empty: Vec<Slot> = [Slot::Hook, Slot::SecondLine]
+        .into_iter()
+        .filter(|&letter| !slots.contains(&Some(letter)))
+        .collect();
+    let mut empty = empty.into_iter();
+    let mut stand_in = vec![false; kept.len()];
+    for wanted in [Reason::Section(Kind::Up), Reason::Instrumental] {
+        let Some(i) = (0..kept.len()).find(|&i| slots[i].is_none() && kept[i].0.reason == wanted)
+        else {
+            continue;
+        };
+        let Some(letter) = empty.next() else { break };
+        slots[i] = Some(letter);
+        stand_in[i] = true;
+    }
 
     // No two buttons within two bars: of the two, the one that matters less
     // is left a marker — the fixed four in their order, A, D, B, C, and any
@@ -688,7 +715,17 @@ pub fn assemble_with_reasons(
     // and the eight are chosen again each time one is left out, because what
     // fills the button it frees can be crowded in its turn. One of the four
     // that loses leaves its letter empty.
-    let precedence = |i: usize| slots[i].map_or(u8::MAX, Slot::precedence);
+    // A stand-in on A or C gives way to the four proper, all of which say
+    // something about the record it doesn't: a build two bars before the main
+    // drop is the drop's button, not the drop the build's. It keeps its place
+    // over the rest, being on a letter.
+    let precedence = |i: usize| {
+        if stand_in[i] {
+            Slot::ALL.len() as u8
+        } else {
+            slots[i].map_or(u8::MAX, Slot::precedence)
+        }
+    };
     let mut barred = vec![false; kept.len()];
     let chosen = loop {
         let chosen = to_the_buttons(&kept, &slots, &barred, next_line);
@@ -825,8 +862,9 @@ fn lines_for_buttons(candidates: &mut [Candidate], grid: &[u32]) -> Vec<usize> {
 ///
 /// What is left blank is what nothing was found for, which is the honest
 /// answer — an empty button says "nothing here" and a made-up one says the
-/// wrong thing in a booth. The fixed four stay empty rather than go to the
-/// rest, so that B is the break or nothing on every record.
+/// wrong thing in a booth. B and D stay empty rather than go to the rest, so
+/// that B is the break or nothing on every record. A and C, with no line for
+/// them, have already been given a build or a stretch in `slots`: rule 6.6.
 ///
 /// Takes the list in time order, as [`fold`] leaves it, so that the earliest
 /// moment of a kind is the first match, and hands back the indices of the
@@ -1419,22 +1457,23 @@ mod tests {
         );
 
         let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
-        // No words, so no hook on A and no second line on C: six, not eight,
-        // so that B and D are what they are on every other record.
-        assert_eq!(hot.len(), 6, "{hot:?}");
+        // No words, so no line for A or C: A takes the first build (6.6), and
+        // with no instrumental stretch C is empty. Seven, not eight, so that
+        // B and D are what they are on every other record.
+        assert_eq!(hot.len(), 7, "{hot:?}");
         let letter = |n: u8| hot.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
-        assert_eq!((letter(1), letter(3)), (None, None), "{hot:?}");
+        assert_eq!((letter(1).as_deref(), letter(3)), (Some("build"), None), "{hot:?}");
         assert_eq!(letter(2).as_deref(), Some("break"), "{hot:?}");
         assert_eq!(letter(4).as_deref(), Some("drop"), "{hot:?}");
-        // D, and of E to H the build before a drop, which is a role, and
-        // then by worth the other two drops and a break, lettered in time
+        // D, and of E to H the next build before a drop, which is a role,
+        // and then by worth the other two drops and a break, lettered in time
         // order. The intro and the outro have no roles of their own (rule
         // 8.1), and the outro is worth less than all of those: the intro is
         // under Start.
         let said = |n: u8| letter(n).unwrap_or_default();
         assert_eq!(
             (5..=8).map(said).collect::<Vec<_>>(),
-            ["build", "break", "drop", "drop"],
+            ["break", "build", "drop", "drop"],
             "{hot:?}"
         );
         // And E to H are in time order.
@@ -1704,11 +1743,12 @@ mod tests {
 
         assert_eq!(named("hold me closer now"), 1, "the hook took more than one slot: {hot:?}");
         // The first drop, which is D, lands where the hook is sung, so the
-        // hook is D's and says so; with no other line on the record, A is
-        // empty rather than a second button on the same words (rule 7.3).
+        // hook is D's and says so; with no other line on the record, A takes
+        // the build rather than a second button on the same words (rules 7.3
+        // and 6.6).
         let on = |n: u8| hot.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
         assert_eq!(on(4).as_deref(), Some("hold me closer now"), "{hot:?}");
-        assert_eq!(on(1), None, "{hot:?}");
+        assert_eq!(on(1).as_deref(), Some("build"), "{hot:?}");
         // And the arrangement got the rest, saying what it is.
         assert_eq!(named("drop"), 1, "{hot:?}");
         assert_eq!(named("break"), 2, "{hot:?}");
@@ -1826,8 +1866,10 @@ mod tests {
         // Between two of the rest, E to H: a build and a drop a bar after it.
         // Pressed, the build is at the drop in a bar, so a button on the drop
         // as well is a second button for one place. The drop stays a marker,
-        // and its button goes to the break next in line.
+        // and its button goes to the break next in line. The first build is
+        // there to stand in on A (6.6), so that the pair is E to H's.
         let candidates = vec![
+            Candidate::new(30_000, Reason::Section(Kind::Up)),
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(100_000, Reason::Section(Kind::Down)),
             Candidate::new(140_000, Reason::Section(Kind::Up)),
@@ -1841,7 +1883,15 @@ mod tests {
             cues.iter().filter(|cue| cue.is_hot()).map(|cue| (cue.hot_cue, cue.time_ms)).collect();
         assert_eq!(
             hot,
-            vec![(4, 60_000), (2, 100_000), (5, 140_000), (6, 200_000), (7, 220_000), (8, 240_000)],
+            vec![
+                (1, 30_000),
+                (4, 60_000),
+                (2, 100_000),
+                (5, 140_000),
+                (6, 200_000),
+                (7, 220_000),
+                (8, 240_000)
+            ],
             "{cues:?}"
         );
         assert!(cues.iter().any(|cue| !cue.is_hot() && cue.time_ms == 142_000), "{cues:?}");
@@ -1854,13 +1904,22 @@ mod tests {
         // other way round — the hook took A and D was left empty — which left
         // the one button pressed without looking doing nothing on exactly the
         // record where it was the drop and the hook at once. With no other
-        // line on the record, A is empty: rules 7.2 and 7.3.
+        // line on the record, A takes the build instead: rules 7.2, 7.3 and
+        // 6.6.
         let cues = assemble(0, None, &beats(600), the_hook_a_bar_after_the_drop());
         let hot: Vec<(u8, u32)> =
             cues.iter().filter(|cue| cue.is_hot()).map(|cue| (cue.hot_cue, cue.time_ms)).collect();
         assert_eq!(
             hot,
-            vec![(5, 50_000), (4, 60_000), (2, 100_000), (6, 160_000), (7, 200_000), (8, 220_000)],
+            vec![
+                (1, 50_000),
+                (4, 60_000),
+                (2, 100_000),
+                (5, 150_000),
+                (6, 160_000),
+                (7, 200_000),
+                (8, 220_000)
+            ],
             "{cues:?}"
         );
         let d = cues.iter().find(|cue| cue.hot_cue == 4).unwrap();
@@ -2490,10 +2549,11 @@ mod tests {
     }
 
     #[test]
-    fn an_instrumental_leaves_the_hooks_letters_empty_and_the_arrangement_has_the_rest() {
-        // A and C are the hook's and an instrumental has none, so they are
-        // empty: B is the break and D the drop on this record as on every
-        // other, and the arrangement has the four after them.
+    fn an_instrumental_puts_its_first_build_on_a_and_leaves_c_empty_with_no_stretch_to_give_it() {
+        // No line for A or C, so A takes the first build (6.6). There's no
+        // instrumental stretch for C — every section is "sung" as far as the
+        // words can tell, there being none — and a second build is E to H's,
+        // so C is empty. B is the break and D the drop, as on every record.
         let kinds = [
             Kind::Intro,
             Kind::Up,
@@ -2513,7 +2573,59 @@ mod tests {
 
         let cues = assemble(0, None, &[], candidates);
         let letters: Vec<u8> = cues.iter().filter(|c| c.is_hot()).map(|c| c.hot_cue).collect();
-        assert_eq!(letters, [5, 6, 4, 2, 7, 8], "{cues:?}");
+        assert_eq!(letters, [5, 1, 4, 2, 6, 7, 8], "{cues:?}");
+        assert_eq!(on(1, &cues), [31_000]);
+        assert!(on(3, &cues).is_empty(), "{cues:?}");
+    }
+
+    #[test]
+    fn a_record_with_no_line_puts_the_build_on_a_and_the_instrumental_stretch_on_c() {
+        let candidates = vec![
+            Candidate::new(30_000, Reason::Section(Kind::Up)),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(90_000, Reason::Instrumental),
+            Candidate::new(120_000, Reason::Section(Kind::Down)),
+            Candidate::new(150_000, Reason::Section(Kind::Chorus)),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(on(1, &cues), [30_000], "{cues:?}");
+        assert_eq!(on(3, &cues), [90_000], "{cues:?}");
+        assert_eq!(on(1, &cues).len() + on(3, &cues).len(), 2);
+    }
+
+    #[test]
+    fn a_record_with_one_line_keeps_it_on_a_and_gives_c_the_build() {
+        let words = crate::transcribe::Transcript {
+            lines: vec![line(64_000, "hold me closer now"), line(184_000, "hold me closer now")],
+            ..Default::default()
+        };
+        let mut candidates = vec![
+            Candidate::new(30_000, Reason::Section(Kind::Up)),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(100_000, Reason::Instrumental),
+        ];
+        candidates.extend(words.moments().iter().map(from_moment));
+        let cues = assemble(0, None, &[], candidates);
+        let comment = |n: u8| cues.iter().find(|c| c.hot_cue == n).and_then(|c| c.comment.clone());
+        assert_eq!(on(3, &cues), [30_000], "{cues:?}");
+        assert_eq!(on(1, &cues).len(), 1, "{cues:?}");
+        assert_ne!(comment(1).as_deref(), Some("build"), "{cues:?}");
+    }
+
+    #[test]
+    fn a_build_standing_in_on_a_gives_way_to_the_main_drop_a_bar_after_it() {
+        // 500 ms a beat, so the build is one bar before the drop: one place,
+        // and the drop keeps its button. A is left empty, not given the
+        // stretch, which is C's.
+        let candidates = vec![
+            Candidate::new(58_000, Reason::Section(Kind::Up)),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(100_000, Reason::Instrumental),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(on(4, &cues), [60_000], "{cues:?}");
+        assert!(on(1, &cues).is_empty(), "{cues:?}");
+        assert_eq!(on(3, &cues), [100_000], "{cues:?}");
     }
 
     #[test]
