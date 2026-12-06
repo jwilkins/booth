@@ -341,9 +341,12 @@ pub fn suggest(
     // The memory cue is where the track begins as far as a player is
     // concerned, and a player counts in bars from it.
     let start = first_downbeat(beat_times, bar_phase);
-    // The last beat the grid names, which is the last bar a player will let you
-    // park on rather than wherever the file happens to stop.
-    let end = beat_times.last().copied();
+    // Where the sound stops — see `energy::sound_ends` — and failing a picture
+    // to read that off, the end of the record as far as the features run.
+    let end = super::energy::sound_ends(bands).or_else(|| {
+        let frames = features.flux.len() as f64;
+        (features.frame_rate > 0.0).then(|| (frames / features.frame_rate * 1000.0) as u32)
+    });
     assemble(start, end, beat_times, candidates)
 }
 
@@ -822,19 +825,20 @@ fn section_word(kind: Kind) -> &'static str {
     }
 }
 
-/// A named memory cue for every moment, in time order.
+/// A named memory cue for every moment, in time order: rule 2 of
+/// `docs/cue-rules.md`.
 ///
 /// The names are what a DJ would write on the markers themselves: Start, then
-/// each section numbered within its own kind — Build 1, Drop 1, Break 1, Drop 2
-/// — and End on the last bar. Numbering within the kind rather than across all
-/// of them is the whole point: six markers all called "drop" say nothing that
-/// looking at the waveform does not.
+/// each section numbered within its own kind and with its length — "Build 1 ·
+/// 16 bars", "Drop 1 · 32 bars" — and End where the sound stops. Numbering
+/// within the kind rather than across all of them is the whole point: six
+/// markers all called "drop" say nothing that looking at the waveform does
+/// not.
 ///
-/// A sung line gets a verse number and its words, every time it lands: "V1 Get
-/// Down" wherever that line comes round. The number says which line of the
-/// record this is without having to read it, and the words say which line it
-/// is at a glance — a CDJ-3000X shows the whole comment, so there is no reason
-/// to make somebody remember what V1 was.
+/// A sung line is its words, every time it lands: "Get down, I'm getting
+/// down". It was "V1 Get down", the number saying which line of the record it
+/// was; but the words say that, and a player shows the comment whole, so the
+/// number was four characters of the screen spent on something already there.
 ///
 /// `kept` is the folded, time-ordered list [`assemble`] works from.
 fn memory_cues(start_ms: u32, end_ms: Option<u32>, kept: &[(Candidate, u32)]) -> Vec<Cue> {
@@ -878,25 +882,17 @@ fn memory_cues(start_ms: u32, end_ms: Option<u32>, kept: &[(Candidate, u32)]) ->
                 None => "Instrumental".to_string(),
             },
             _ => match candidate.label.as_deref() {
+                // Written the way it was first written, every time: a line the
+                // recogniser heard two ways is one line, and two spellings of
+                // it in the list read as two.
                 Some(text) => {
-                    // Numbered by the line it is, not by how many have been
-                    // seen: a line that comes round four times is V1 all four
-                    // times, and the one after it is V2 rather than V5.
-                    let at = match lines
-                        .iter()
-                        .position(|seen| crate::transcribe::same_line(seen, text))
-                    {
-                        Some(at) => at,
+                    match lines.iter().find(|seen| crate::transcribe::same_line(seen, text)) {
+                        Some(seen) => seen.clone(),
                         None => {
                             lines.push(text.to_string());
-                            lines.len() - 1
+                            text.to_string()
                         }
-                    };
-                    // The words every time, not only the first. A player with
-                    // room for them is a player that should show them, and
-                    // "V1" on its own asks somebody in a booth to remember
-                    // what V1 was.
-                    format!("V{} {}", at + 1, lines[at])
+                    }
                 }
                 // A voice the mix found and the words did not. Numbered on its
                 // own, because calling it V1 would claim it is a line that has
@@ -912,14 +908,15 @@ fn memory_cues(start_ms: u32, end_ms: Option<u32>, kept: &[(Candidate, u32)]) ->
         }
     }
 
-    // The last bar, so that running out of record is a marker rather than a
-    // surprise. Only when it is clear of everything else: a marker half a
-    // second after the outro cue is two markers on one moment.
-    if let Some(end) = end_ms {
-        let clear = out.iter().all(|cue| cue.time_ms + TOGETHER_MS <= end);
-        if clear {
-            out.push(Cue::memory(end).with_comment("End"));
-        }
+    // Where the sound stops, so that running out of record is a marker
+    // rather than a surprise. Always, over any marker half a second before it:
+    // that would be two markers on one moment, and of the two this is the one
+    // a DJ looks for. Not on top of Start, which a track with nothing in it
+    // would put it on.
+    if let Some(end) = end_ms.filter(|end| end.saturating_sub(start_ms) >= TOGETHER_MS) {
+        let mut first = true;
+        out.retain(|cue| std::mem::take(&mut first) || cue.time_ms + TOGETHER_MS <= end);
+        out.push(Cue::memory(end).with_comment("End"));
     }
     out
 }
@@ -1283,7 +1280,8 @@ mod tests {
         let f = features::extract(&audio);
         let structure = Structure { sections: vec![section(0, 10, Kind::Intro, -20.0)] };
         let cues = suggest(&f, &[], None, &beats(80), &structure, 0, Arranged::UNKNOWN);
-        for cue in &cues {
+        // All but End, which is where the sound stops whatever the grid says.
+        for cue in cues.iter().filter(|cue| cue.comment.as_deref() != Some("End")) {
             assert_eq!(cue.time_ms % BEAT_MS, 0, "a cue at {} ms is off the grid", cue.time_ms);
         }
     }
@@ -1448,11 +1446,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sung_line_is_named_wherever_it_lands_and_keeps_its_number() {
+    fn a_sung_line_is_named_by_its_words_wherever_it_lands() {
         // What a player shows while a track is loaded is the comment on the
-        // marker, and a CDJ-3000X shows the whole of it. So every landing says
-        // which line it is and what the line was, and the number stays with
-        // the line rather than counting the landings.
+        // marker, and a CDJ-3000X shows the whole of it. So every landing
+        // says the line's words, and nothing else: rule 2.3.2.
         let words = crate::transcribe::Transcript {
             lines: vec![
                 line(30_000, "get down"),
@@ -1469,17 +1466,14 @@ mod tests {
         let marks = marks(&assemble(0, None, &[], candidates));
         assert_eq!(marks[0], "Start");
         assert_eq!(
-            marks.iter().filter(|mark| *mark == "V1 get down").count(),
+            marks.iter().filter(|mark| *mark == "get down").count(),
             3,
-            "every landing of the line should say which line it is: {marks:?}"
+            "every landing of the line should say its words: {marks:?}"
         );
+        assert_eq!(marks.iter().filter(|mark| *mark == "everybody in the room").count(), 2);
         assert!(
-            !marks.iter().any(|mark| *mark == "V1"),
-            "a number with no words asks somebody in a booth to remember: {marks:?}"
-        );
-        assert!(
-            marks.iter().any(|mark| mark.starts_with("V2 ")),
-            "the other line is another verse: {marks:?}"
+            !marks.iter().any(|mark| mark.starts_with('V')),
+            "a line's marker is its words and nothing else: {marks:?}"
         );
     }
 
@@ -1496,9 +1490,9 @@ mod tests {
         candidates.extend(words.moments().iter().map(from_moment));
 
         let marks = marks(&assemble(0, None, &[], candidates));
-        assert!(
-            marks.iter().all(|mark| !mark.starts_with('V')
-                || mark == "V1 everybody in the room put your hands up"),
+        assert_eq!(
+            marks.iter().filter(|mark| *mark == "everybody in the room put your hands up").count(),
+            2,
             "{marks:?}"
         );
     }
@@ -1519,8 +1513,8 @@ mod tests {
         candidates.extend(words.moments().iter().map(from_moment));
 
         let marks = marks(&assemble(0, None, &[], candidates));
-        let verses: Vec<&String> = marks.iter().filter(|mark| mark.starts_with('V')).collect();
-        assert!(verses.len() >= 2, "{marks:?}");
+        let verses: Vec<&String> = marks.iter().filter(|mark| mark.contains("closer")).collect();
+        assert_eq!(verses.len(), 3, "{marks:?}");
         assert!(
             verses.iter().all(|mark| *mark == verses[0]),
             "one line should read one way: {verses:?}"
@@ -1528,11 +1522,21 @@ mod tests {
     }
 
     #[test]
-    fn the_end_marker_is_only_written_where_nothing_else_is() {
-        // A marker half a second after the outro cue is two markers on one
-        // moment, which is one to step over every time.
+    fn the_end_marker_is_written_over_a_marker_less_than_half_a_second_before_it() {
+        // Two markers on one moment is one to step over every time, and of
+        // the two, End is the one a DJ looks for.
         let candidates = vec![Candidate::new(200_000, Reason::Section(Kind::Outro))];
-        assert_eq!(marks(&assemble(0, Some(200_100), &[], candidates)), ["Start", "Outro 1"]);
+        assert_eq!(marks(&assemble(0, Some(200_100), &[], candidates)), ["Start", "End"]);
+        let candidates = vec![Candidate::new(200_000, Reason::Section(Kind::Outro))];
+        assert_eq!(
+            marks(&assemble(0, Some(201_000), &[], candidates)),
+            ["Start", "Outro 1", "End"]
+        );
+    }
+
+    #[test]
+    fn the_end_marker_is_not_written_on_top_of_start() {
+        assert_eq!(marks(&assemble(1_000, Some(1_200), &[], Vec::new())), ["Start"]);
     }
 
     #[test]

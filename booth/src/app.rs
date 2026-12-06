@@ -3507,9 +3507,14 @@ impl App {
         let name = format!("{} \u{2014} {}", track.artist, track.display_title());
         let lines = track.lyrics.len();
 
-        // The last bar the grid names, so "End" lands somewhere a player will
-        // park rather than wherever the file stops.
-        let end = beats.last().copied();
+        // Where the sound stops, read off the picture — see
+        // `energy::sound_ends` — and with no picture, where the file does.
+        let end = bands.and_then(booth_cli::analysis::energy::sound_ends).or_else(|| {
+            self.library
+                .get(id)
+                .map(|track| (track.duration_secs * 1000.0) as u32)
+                .filter(|end| *end > 0)
+        });
         let (assembled, reasons) = cues::assemble_with_reasons(start, end, &beats, candidates);
         let placed = crate::job::cue_marks(&assembled);
         let hot = placed.iter().filter(|cue| cue.letter != 0).count();
@@ -9220,8 +9225,7 @@ impl App {
 
         let Some(track) = self.library.get_mut(id) else { return };
         let Some(cue) = track.cues.get(at) else { return };
-        let renamed =
-            renamed_for_the_words(cue, &track.cues, snapped, &track.lyrics, &track.sounds);
+        let renamed = renamed_for_the_words(cue, snapped, &track.lyrics, &track.sounds);
         let Some(cue) = track.cues.get_mut(at) else { return };
         cue.move_to(snapped);
         if let Some(label) = renamed {
@@ -15670,73 +15674,56 @@ fn drag_cues(cues: &mut [crate::library::CueMark], from: u32, to: u32, within: u
 /// What a cue named for what is sung is called once it has moved to `at_ms`,
 /// if that is different.
 ///
-/// A cue placed from the words is named for them — the line itself on a hot
-/// cue, `V2` and the line on a memory cue — and the name is about a moment.
-/// Dragged onto another line, or along to another word of its own, it was
-/// naming words it no longer plays into. So it takes the words it lands on:
-/// the whole line, from in front of it or on its first word, or the rest of the
-/// line from the word it is now on, which is what pressing it plays.
+/// A cue placed from the words is named for them — the line itself, on a hot
+/// cue and a memory cue alike — and the name is about a moment. Dragged onto
+/// another line, or along to another word of its own, it was naming words it
+/// no longer plays into. So it takes the words it lands on: the whole line,
+/// from in front of it or on its first word, or the rest of the line from the
+/// word it is now on, which is what pressing it plays.
 ///
 /// A cue not named for words keeps its name: "Drop 1" is the arrangement's or
-/// somebody's own. So does one moved to where nothing is sung, whose words are
-/// still the nearest thing to what it is for.
+/// somebody's own, and so are Start, End and "Vocal 2", which a line can end
+/// on the same word as. So does one moved to where nothing is sung, whose
+/// words are still the nearest thing to what it is for.
 fn renamed_for_the_words(
     cue: &crate::library::CueMark,
-    cues: &[crate::library::CueMark],
     at_ms: u32,
     lyrics: &[crate::library::Lyric],
     sounds: &[(u32, u32)],
 ) -> Option<String> {
-    let memory = cue.letter == 0;
-    let (number, said) = match memory {
-        true => verse_numbered(&cue.label)?,
-        false => (0, cue.label.trim()),
-    };
-    // What a hot cue is for, where it is not for a line: "drop", "hook". A
-    // line can end on the same word — "let the beat drop" — and the cue is
+    let label = cue.label.trim();
+    // A memory cue named before markers were the words alone, "V2 Get Down",
+    // is named for the words after the number.
+    let said = verse_numbered(label).map_or(label, |(_, said)| said);
+    // What a cue is for, where it is not for a line: "drop", "hook", "Start".
+    // A line can end on the same word — "let the beat drop" — and the cue is
     // still the arrangement's.
-    if !memory && (marks_a_section(said) || REASONS.contains(&said)) {
+    if marks_a_section(said) || REASONS.contains(&said) || not_a_line(said) {
         return None;
     }
     // Named for the words if what it says is a line, or the end of one, which
     // is what a cue moved along a line before is called.
-    let was = lyrics.iter().find(|line| ends_with_words(&line.text, said))?;
+    lyrics.iter().find(|line| ends_with_words(&line.text, said))?;
     let (line, from) = words_at(lyrics, sounds, at_ms)?;
     let now = line.text.split_whitespace().skip(from).collect::<Vec<_>>().join(" ");
-    if plain_words(&now) == plain_words(said) {
-        return None;
-    }
-    if !memory {
-        return Some(now);
-    }
-    // The verse number says which of the record's lines this is: kept on the
-    // same line, the one another marker already gives the new line, or the
-    // next one free.
-    let number = match plain_words(&was.text) == plain_words(&line.text) {
-        true => number,
-        false => cues
-            .iter()
-            .filter(|other| other.letter == 0)
-            .filter_map(|other| verse_numbered(&other.label))
-            .find(|(_, other)| ends_with_words(&line.text, other))
-            .map(|(number, _)| number)
-            .unwrap_or_else(|| {
-                1 + cues
-                    .iter()
-                    .filter_map(|other| verse_numbered(&other.label).map(|(number, _)| number))
-                    .max()
-                    .unwrap_or(0)
-            }),
-    };
-    Some(format!("V{number} {now}"))
+    (plain_words(&now) != plain_words(label)).then_some(now)
 }
 
 /// What the analysis calls a hot cue that is not for a line, besides the
 /// sections: see `booth_cli::analysis::cues::Reason::label`.
 const REASONS: [&str; 5] = ["vocal", "hook", "refrain", "line", "instrumental"];
 
+/// Whether a memory cue's name is one the analysis gives a moment that is not
+/// a line: see `booth_cli::analysis::cues::memory_cues`.
+fn not_a_line(label: &str) -> bool {
+    let named = label.split(" \u{b7} ").next().unwrap_or(label);
+    matches!(named, "Start" | "End" | "Instrumental")
+        || named.strip_prefix("Vocal ").is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
 /// A memory cue's name split into its verse number and its words, `V2 Get
-/// Down` into 2 and "Get Down", or `None` for any other name.
+/// Down` into 2 and "Get Down", or `None` for any other name. Markers were
+/// named like that before they were the words alone.
 fn verse_numbered(label: &str) -> Option<(usize, &str)> {
     let (number, said) = label.trim().split_once(' ')?;
     let number = number.strip_prefix('V')?.parse().ok()?;
@@ -17383,16 +17370,16 @@ mod tests {
                 // was there already says nothing; a new one is named once.
                 let words =
                     heard(&[(40_000, "hold me closer now"), (100_000, "hold me closer now")]);
-                let before = [cue(0, 0, "Start"), cue(0, 40_000, "V1 hold me closer now")];
+                let before = [cue(0, 0, "Start"), cue(0, 40_000, "hold me closer now")];
                 let after = [
                     cue(0, 0, "Start"),
-                    cue(0, 40_000, "V1 hold me closer now"),
-                    cue(0, 100_000, "V1 hold me closer now"),
+                    cue(0, 40_000, "hold me closer now"),
+                    cue(0, 100_000, "hold me closer now"),
                     cue(1, 40_000, "hold me closer now"),
                 ];
                 let said = what_the_words_decided(&words, &before, &after, &[], &[], &[]);
                 assert!(
-                    said.iter().any(|line| line == "\u{2022} 1:40.00 V1 hold me closer now"),
+                    said.iter().any(|line| line == "\u{2022} 1:40.00 hold me closer now"),
                     "{said:#?}"
                 );
                 assert!(
@@ -18074,8 +18061,8 @@ mod tests {
 
             #[test]
             fn every_landing_of_a_line_is_marked_with_the_whole_of_it() {
-                // A CDJ-3000X shows the whole comment, so there is no reason
-                // to make somebody in a booth remember what V1 was.
+                // A CDJ-3000X shows the whole comment, and the words are all
+                // a marker on a line says: rule 2.3.2 of docs/cue-rules.md.
                 let (mut app, id) = sung(
                     "verses",
                     &[
@@ -18096,11 +18083,11 @@ mod tests {
                     .collect();
 
                 assert_eq!(
-                    marks.iter().filter(|mark| *mark == "V1 everybody in the room").count(),
+                    marks.iter().filter(|mark| *mark == "everybody in the room").count(),
                     3,
                     "{marks:?}"
                 );
-                assert!(!marks.iter().any(|mark| *mark == "V1"), "{marks:?}");
+                assert!(!marks.iter().any(|mark| mark.starts_with('V')), "{marks:?}");
             }
 
             #[test]
@@ -18154,6 +18141,24 @@ mod tests {
                 assert_eq!(marks.first(), Some(&"Start"));
                 assert!(marks.contains(&"Drop 1 \u{b7} 16 bars"), "{marks:?}");
                 assert_eq!(marks.last(), Some(&"End"), "{marks:?}");
+            }
+
+            #[test]
+            fn the_end_marker_is_where_the_sound_stops_and_without_a_picture_where_the_file_does() {
+                // Playing at a steady level for the first 200 s of the 300 the
+                // file runs, and silent after: rule 2.2 of docs/cue-rules.md.
+                let (mut app, id) = sung("end", &[]);
+                let mut bands = vec![[60u8, 100, 100]; 200 * 150];
+                bands.resize(300 * 150, [0, 0, 0]);
+                app.auto_cue_from(id, Some(bands.as_flattened()), None);
+                let end = |app: &App| {
+                    let cues = &app.library.get(id).unwrap().cues;
+                    cues.iter().find(|cue| cue.letter == 0 && cue.label == "End").map(|c| c.time_ms)
+                };
+                assert_eq!(end(&app), Some(200_000));
+
+                app.auto_cue_from(id, None, None);
+                assert_eq!(end(&app), Some(300_000));
             }
 
             #[test]
@@ -18250,30 +18255,32 @@ mod tests {
             }
 
             #[test]
-            fn a_marker_dragged_onto_a_line_another_marker_names_takes_that_ones_verse_number() {
+            fn a_marker_dragged_onto_another_line_is_named_by_that_lines_words() {
                 let (mut app, id) = sung(
-                    "verse numbers",
+                    "markers",
                     &[
                         (40_000, "hold me closer now"),
                         (60_000, "nothing here but us"),
-                        (80_000, "hold me closer now"),
                         (100_000, "one more time tonight"),
                     ],
                 );
-                let track = app.library.get_mut(id).unwrap();
-                track.cues.push(CueMark {
-                    letter: 0,
-                    time_ms: 40_000,
-                    label: "V1 hold me closer now".into(),
-                    color: [0; 3],
-                    loop_end_ms: None,
-                });
-                let label = dragged(&mut app, id, 0, 60_000, "V2 nothing here but us", 80_000);
-                assert_eq!(label, "V1 hold me closer now");
+                let label = dragged(&mut app, id, 0, 60_000, "nothing here but us", 100_000);
+                assert_eq!(label, "one more time tonight");
 
-                // Onto a line no marker names, the next number free.
-                let label = dragged(&mut app, id, 0, 60_000, "V2 nothing here but us", 100_000);
-                assert_eq!(label, "V3 one more time tonight");
+                // One named the way markers were before, with a verse number,
+                // comes out named the way they are now.
+                let label = dragged(&mut app, id, 0, 60_000, "V2 nothing here but us", 40_000);
+                assert_eq!(label, "hold me closer now");
+            }
+
+            #[test]
+            fn start_end_and_a_vocal_the_mix_found_keep_their_names_on_a_line_ending_the_same() {
+                let (mut app, id) = sung("names", &[(40_000, "right from the start")]);
+                assert_eq!(dragged(&mut app, id, 0, 30_000, "Start", 40_000), "Start");
+                let (mut app, id) = sung("names", &[(40_000, "this is the end")]);
+                assert_eq!(dragged(&mut app, id, 0, 30_000, "End", 40_000), "End");
+                let (mut app, id) = sung("names", &[(40_000, "a vocal 1")]);
+                assert_eq!(dragged(&mut app, id, 0, 30_000, "Vocal 1", 40_000), "Vocal 1");
             }
 
             #[test]
