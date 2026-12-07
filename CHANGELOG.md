@@ -11,6 +11,108 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.2 — not yet tagged
+
+The cue rules written down as a numbered spec the code follows, demucs's model
+fetched only after asking, and downloads in a window of their own.
+
+**Cues**
+
+- How Booth places cues is now `docs/cue-rules.md`, numbered so a change can
+  name the rule it changes, and the code follows it. Working it out settled
+  sixteen places where the old rules could be read two ways.
+- **Start** is a memory cue on the first downbeat, and **End** one where the
+  sound stops — the last moment any of the waveform's three bands is louder
+  than 30 dB under its own loudest — rather than the grid's last beat, which is
+  wrong on a long tail or a run-out.
+- A line has one button. E to H take the build, the instrumental stretch and
+  the next most repeated line; the way in and the way out are markers. An empty
+  A or C is filled by a build, then an instrumental stretch.
+- Two commands cue from the words: **Quick Cues from Lyrics File**, at the
+  times a lyric file gives, in about a second a track; and **Precise Cues from
+  Words**, which times every line by when the recogniser hears it sung.
+
+**Downloads**
+
+- Booth asks before fetching demucs's model — 84 MB for standard quality, four
+  files of 84 MB for high — saying how big, from where and to where, and
+  fetches it itself rather than leaving demucs to do it unannounced.
+- Every download shows its progress in a window of its own, beside the job
+  queue rather than in it, so a separation's model no longer waits behind a
+  1.6 GB recogniser download.
+
+**Building it**
+
+- The Pages workflow is on the Node 24 releases of its actions.
+
+## 0.2.1 — 5 December 2026
+
+Booth that works out of the box — the models fetched from inside it, whisper.cpp
+and demucs carried in the app, an AcoustID key of its own — plus recording a
+set, My Settings, a drive's history read back, and more formats converted.
+
+The manifests stayed at 0.1.1 through this release, so a log or a User-Agent
+from a 0.2.1 build says 0.1.1.
+
+**Out of the box**
+
+- Settings downloads the genre model (18 MB) and the recogniser's weights
+  (large-v3-turbo, 1.6 GB, or base.en, 148 MB) from where their authors publish
+  them, each checked against its published SHA-256, resuming where a cut-off
+  download stopped. `booth-cli fetch genre|turbo|base` does the same.
+- The recogniser and its model are found with nothing set, and Settings says
+  which program and which weights will run.
+- Booth.app carries whisper.cpp's `whisper-cli`, and on Apple silicon demucs
+  with its own pinned Python and PyTorch, so stems need nothing installed.
+- Booth carries its own AcoustID key; one in Settings or `ACOUSTID_API_KEY`
+  still comes first.
+
+**Recording a set**
+
+- **REC** in the dock records the input chosen in Settings — a DJM's USB send
+  is several pairs, so the pair is chosen — into a 24-bit WAV whose header is
+  rewritten every two seconds, so a crash loses at most the last two. A set
+  carries on into a second part before a WAV's 4 GB limit, and Booth says when
+  the send was in the red or was all silence, which is what macOS gives an app
+  refused the microphone.
+
+**Drives**
+
+- **My Settings**: all 46 player settings, grouped as rekordbox groups them,
+  editable, taken from a stick, and written on sync only where a drive has none
+  of its own. `booth-cli settings <drive>` prints what a drive sets.
+- A CDJ-3000's history is read out of `export.pdb`, and a drive's history the
+  moment it is plugged in; a night read again replaces its earlier reading, and
+  a different night of the same name goes beside it.
+- Ogg, Opus, WMA and audio above 96 kHz are converted and carried onto drives,
+  keeping their tags.
+- The READMEs name the CDJ-1500X among the players a drive has been played on.
+
+**Cues and the words**
+
+- D goes on the biggest drop in the part of the record its genre says.
+- C is the second most repeated line, not the hook again, and a line that
+  sings the title is the hook.
+- A lyrics server that keeps failing is given up on for the run and a mirror
+  asked instead; `Retry-After` is honoured; a refusal says why rather than
+  blaming rate limits; and a 404 in a lookup's own address is no longer taken
+  for the server answering 404.
+- The name check's rows can be ticked and typed into, and names typed there
+  skip the question tagging would ask.
+
+**The library**
+
+- A playlist opens in the order it was put together, shown as a column, and
+  keeps a sort until its # is pressed again.
+- The batch window is `booth-batch`, not `booth-gui`.
+
+**Building it**
+
+- The macOS app is built on macOS 15, signs nested code before the app's own
+  executable, and compiles the bundled Python so nothing rewrites the sealed
+  bundle; the workflow checks the seal before and after anything runs.
+- `TODO.md` lists what the repository leaves for later.
+
 ## 0.1.1 — 29 October 2026
 
 The tempo's octave taken from what kind of record it is, hot cues that mean the

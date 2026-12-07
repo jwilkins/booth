@@ -139,7 +139,7 @@ It is not in the bundle: run it with `cargo run -p booth-batch`.
 
 ```sh
 scripts/package-macos.sh
-# dist/Booth.app and dist/booth-0.1.1.dmg
+# dist/Booth.app and dist/booth-0.2.2.dmg
 ```
 
 It builds each binary twice and `lipo`s the pairs together, so the result runs natively on either
