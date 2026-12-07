@@ -13,8 +13,28 @@ commits as their new names.
 
 ## 0.2.2 — not yet tagged
 
-The cue rules written down as a numbered spec the code follows, demucs's model
-fetched only after asking, and downloads in a window of their own.
+A rekordbox library imported from the computer it is on, the cue rules written
+down as a numbered spec the code follows, demucs's model fetched only after
+asking, and downloads in a window of their own.
+
+**Importing from rekordbox**
+
+- Where rekordbox is installed, **Add music** becomes a menu with **Import from
+  rekordbox…**: everything, the tracks alone, or a tick each for track info,
+  beat grids, keys, cues and loops, phrases and playlists. Booth finds the
+  library where rekordbox's agent wrote it down, then in the usual place;
+  without one, the button is the plain button it was.
+- Grids come across beat for beat from the analysis files beside `master.db`,
+  so a grid bent by hand stays bent, and the phrases with them. What came from
+  rekordbox is kept when Booth analyses the track for its waveform, loudness
+  and energy; **Re-analyse** (shift) replaces it.
+- Hot cues D to H land on D to H. rekordbox numbers them 5 to 9, skipping 4,
+  and the import put D on E through G on H and dropped H — measured on a real
+  rekordbox 7 library of 8,704 tracks, where no cue is numbered 4. Every memory
+  cue comes across, where only the first did.
+- Streaming and cloud entries — Beatport, TIDAL, SoundCloud, Apple Music,
+  rekordbox's own cloud copies, 1,950 of that library's rows — and the
+  sampler's own sounds are left out rather than added as missing files.
 
 **Cues**
 
