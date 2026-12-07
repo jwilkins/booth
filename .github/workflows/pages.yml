@@ -42,9 +42,14 @@ jobs:
           # anything whose name begins with an underscore.
           touch site/.nojekyll
 
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      # The first releases of each that run on Node 24, which the runners are
+      # moving to: what came before ran on Node 20, and every run said so.
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+          # v5 leaves out files whose names start with a dot unless asked, and
+          # .nojekyll above is one. Asked, the artifact is what v3 uploaded.
+          include-hidden-files: true
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
