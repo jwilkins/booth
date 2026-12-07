@@ -793,7 +793,7 @@ pub struct Track {
     /// means on its own, and the difference is minutes: a track nobody has
     /// asked about is worth a separation and a pass through the recogniser,
     /// and one already known to be an instrumental is worth neither. Without
-    /// it, every press of Words paid for the same answer again.
+    /// it, every press of Precise Cues paid for the same answer again.
     #[serde(default)]
     pub instrumental: bool,
     /// How sure the recogniser was of the words, from 0 to 1.
@@ -847,8 +847,7 @@ pub struct Track {
     /// Under its own name rather than `sung`, which held the same measurement
     /// bridged across half-second gaps and so had no breaths in it. A track
     /// measured that way, or not at all, has this empty, and takes it the next
-    /// time it is cued, by the same decode that placed its words — see
-    /// `App::words_plan`.
+    /// time Precise Cues from Words listens to it.
     #[serde(default)]
     pub sounds: Vec<(u32, u32)>,
     pub loudness_lufs: Option<f64>,

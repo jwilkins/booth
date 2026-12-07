@@ -387,6 +387,78 @@ pub fn bars(bands: &[u8], grid: &[u32]) -> Vec<f32> {
     measured(bands, grid).into_iter().map(|(energy, _)| energy).collect()
 }
 
+/// How far under its loudest a band has to fall before it has stopped, in
+/// decibels: see [`sound_ends`].
+///
+/// Thirty. About as fine as the picture can tell apart: a band byte tops out
+/// near a hundred, so thirty decibels down is three, and below that a byte is
+/// rounding and run-out noise. And quiet enough that a fade has finished for
+/// any purpose a DJ has — a record thirty decibels down under the next one
+/// playing is not heard.
+pub const QUIET_DB: f32 = 30.0;
+
+/// The fewest of a band's steps a sound has to reach to count as sound at all,
+/// whatever [`QUIET_DB`] works out at: two. One is rounding.
+const QUIETEST_STEP: f32 = 2.0;
+
+/// How many columns back a band is compared with to tell sound still arriving
+/// from the picture's own release after it stops: fifteen, a tenth of a
+/// second. See [`sound_ends`].
+const FRESH_COLUMNS: usize = 15;
+
+/// Where the sound stops, in milliseconds from the start, read off the
+/// three-band picture: the end of the last column in which any band is still
+/// being played louder than [`QUIET_DB`] under its own loudest. `None` for a
+/// picture with nothing in it.
+///
+/// Not the last column with anything in it, because the picture holds each
+/// band's peak with a release — see [`BAND_RELEASE`] — so after a hard stop it
+/// takes the best part of a second to fall to nothing, which would put the end
+/// that far into silence. Sound still arriving is told from that decay by
+/// comparing each column with the one [`FRESH_COLUMNS`] before it: the release
+/// alone brings a band down by a known factor over that span, and a band
+/// higher than that is being played. Over one column the two cannot be told
+/// apart below about thirty steps, where the release takes off less than the
+/// rounding does. Then back from there to the last column that held or rose,
+/// which is where the decay began.
+///
+/// [`BAND_RELEASE`]: crate::export::waveform::BAND_RELEASE
+pub fn sound_ends(bands: &[u8]) -> Option<u32> {
+    use crate::export::waveform::BAND_RELEASE;
+    let columns = bands.len() / 3;
+    let at = |column: usize, band: usize| f32::from(bands[column * 3 + band]);
+    let mut loudest = [0.0f32; 3];
+    for column in 0..columns {
+        for (band, top) in loudest.iter_mut().enumerate() {
+            *top = top.max(at(column, band));
+        }
+    }
+    let floor = 10f32.powf(-QUIET_DB / 20.0);
+    let quiet: [f32; 3] = std::array::from_fn(|band| (loudest[band] * floor).max(QUIETEST_STEP));
+    let span = FRESH_COLUMNS as i32;
+    let playing = |column: usize| {
+        (0..3).any(|band| {
+            let level = at(column, band);
+            level >= quiet[band]
+                && column.checked_sub(FRESH_COLUMNS).is_none_or(|before| {
+                    level >= BAND_RELEASE[band].powi(span) * at(before, band) + 1.0
+                })
+        })
+    };
+    let last = (0..columns).rev().find(|&column| playing(column))?;
+    // Back down the decay it is part of: while every band still sounding is
+    // falling, this column is the release of an earlier one.
+    let falling = |column: usize| {
+        (0..3).all(|band| at(column, band) < quiet[band] || at(column, band) < at(column - 1, band))
+    };
+    let earliest = last.saturating_sub(FRESH_COLUMNS).max(1);
+    let mut end = last;
+    while end > earliest && falling(end) {
+        end -= 1;
+    }
+    Some(((end + 1) * 1000 / COLUMNS_PER_SECOND) as u32)
+}
+
 /// How hard each bar's kick hits: how far, column by column, its low band
 /// climbs, the half of [`bars`] that is the drums. For telling a break that
 /// took the drums out from one that kept them: see [`DRUMS_OUT`].
@@ -675,6 +747,64 @@ fn drums_out(drums: &[f32]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three-band picture of a sound made of a bass note, a mid tone and
+    /// a high one, at `level(seconds)` of full scale, for `secs` seconds.
+    fn drawn(secs: f32, level: impl Fn(f32) -> f32) -> Vec<u8> {
+        let rate = 44_100u32;
+        let samples: Vec<f32> = (0..(secs * rate as f32) as usize)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let tau = std::f32::consts::TAU;
+                let tone =
+                    (tau * 60.0 * t).sin() + (tau * 1_000.0 * t).sin() + (tau * 6_000.0 * t).sin();
+                level(t) * tone / 3.0
+            })
+            .collect();
+        let audio = crate::audio::Audio::new(rate, vec![samples.clone(), samples]).unwrap();
+        crate::export::waveform::analyze(&audio).band_detail
+    }
+
+    #[test]
+    fn the_sound_ends_where_a_hard_stop_is_and_not_where_the_picture_has_decayed() {
+        let bands = drawn(14.0, |t| if t < 10.0 { 0.8 } else { 0.0 });
+        let end = sound_ends(&bands).unwrap();
+        assert!((10_000..=10_020).contains(&end), "{end} ms");
+        // The picture itself runs on into the silence, which is what is
+        // being read past.
+        let lit = (0..bands.len() / 3).rev().find(|c| bands[c * 3..c * 3 + 3] != [0, 0, 0]);
+        assert!(lit.unwrap() * 1000 / 150 > 10_200, "the release should outlast the sound");
+    }
+
+    #[test]
+    fn a_fade_ends_where_it_falls_thirty_decibels_under_the_loudest() {
+        // Down at a steady rate in decibels, as a fade on a desk is: 60 dB
+        // over the six seconds from 8, so 30 dB under at 11.
+        let bands = drawn(16.0, |t| match t {
+            t if t < 8.0 => 0.8,
+            t if t < 14.0 => 0.8 * 10f32.powf(-(t - 8.0) * 10.0 / 20.0),
+            _ => 0.0,
+        });
+        let end = sound_ends(&bands).unwrap();
+        assert!((10_700..=11_300).contains(&end), "{end} ms");
+    }
+
+    #[test]
+    fn noise_sixty_decibels_down_after_the_music_is_not_sound() {
+        let bands = drawn(14.0, |t| match t {
+            t if t < 10.0 => 0.8,
+            // A crackle under the run-out, at a thousandth of full scale.
+            _ => 0.001 * ((t * 7919.0).sin() * 1e4).fract(),
+        });
+        let end = sound_ends(&bands).unwrap();
+        assert!((10_000..=10_020).contains(&end), "{end} ms");
+    }
+
+    #[test]
+    fn a_picture_with_nothing_in_it_has_no_end() {
+        assert_eq!(sound_ends(&[0; 300]), None);
+        assert_eq!(sound_ends(&[]), None);
+    }
 
     /// Bars at these levels, `count` of each, in order.
     fn record(parts: &[(f32, usize)]) -> Vec<f32> {

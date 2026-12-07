@@ -487,7 +487,10 @@ struct ThreeBand {
 }
 
 /// How much of the last column's band peak carries into this one.
-const BAND_RELEASE: [f32; 3] = [0.97, 0.93, 0.90];
+///
+/// Known outside this file too, because it is what tells the picture's own
+/// decay from sound still arriving: see [`crate::analysis::energy::sound_ends`].
+pub(crate) const BAND_RELEASE: [f32; 3] = [0.97, 0.93, 0.90];
 /// The level the loudest column of each band is brought to, before
 /// [`BAND_SCALE`].
 const GAIN_TARGET: [f32; 3] = [78.0, 105.0, 115.0];

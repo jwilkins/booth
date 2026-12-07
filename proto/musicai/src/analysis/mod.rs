@@ -260,12 +260,18 @@ mod tests {
         let song = analysis.song_structure().unwrap();
         assert_eq!(song.phrases.len(), analysis.structure.sections.len());
 
-        // A memory cue and some hot cues, all on the grid, none past the end.
+        // A memory cue and some hot cues, the hot cues on the grid and none
+        // past its last beat, and End where the sound stops, which is not
+        // after the record does.
         assert!(!analysis.cues[0].is_hot());
         let hot = analysis.cues.iter().filter(|c| c.is_hot()).count();
         assert!((1..=8).contains(&hot), "{hot} hot cues");
         let last_beat = analysis.grid.beats.last().unwrap().time_ms;
-        assert!(analysis.cues.iter().all(|c| c.time_ms <= last_beat));
+        assert!(analysis.cues.iter().filter(|c| c.is_hot()).all(|c| c.time_ms <= last_beat));
+        let audio = track();
+        let length_ms = (audio.planes[0].len() as u64 * 1000 / u64::from(audio.sample_rate)) as u32;
+        let end = analysis.cues.iter().find(|c| c.comment.as_deref() == Some("End"));
+        assert!(end.is_some_and(|end| end.time_ms <= length_ms), "{:?}", analysis.cues);
     }
 
     #[test]

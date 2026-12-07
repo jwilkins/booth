@@ -126,12 +126,14 @@ impl Refrain {
 /// Something worth cueing that the words found.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MomentKind {
-    /// The first sung word in the track.
+    /// Where the singing starts: the first line, with its words where it is
+    /// one that was read.
     VocalIn,
-    /// Where the line the track repeats most first lands.
+    /// Where the hook first lands: the line that sings the title, or failing
+    /// one the line the track repeats most.
     Hook,
-    /// Where the line it repeats second most first lands: the second line the
-    /// room sings, which is button C.
+    /// Where the line ranked after it first lands: the second line the room
+    /// sings, which is button C — or A, where B or D has the hook.
     SecondLine,
     /// Where one of the other lines it keeps coming back to first lands.
     Refrain,
@@ -148,9 +150,9 @@ pub enum MomentKind {
     ///
     /// Told apart from the other returns so that the cue set can find it, and
     /// marked like them: a line gets one button, so that the eight cover eight
-    /// things rather than the hook twice. Where it lands on a drop the drop
-    /// is the button, and that is the one place the hook's line is under two.
-    /// One per record.
+    /// things rather than the hook twice. Where it lands on the main drop or
+    /// the main break, that button has the hook's line, and A takes the next
+    /// one down. One per record.
     Comeback,
     /// A line that is sung once and never comes back.
     ///
@@ -169,6 +171,13 @@ pub struct Moment {
     pub kind: MomentKind,
     /// The words, for a cue that can be read rather than guessed at.
     pub text: String,
+    /// Where the line stands among the ones the track comes back to, the hook
+    /// first — see [`Transcript::moments`] — on every airing of it, or `None`
+    /// for a line sung once and the voice the mix found.
+    ///
+    /// Carried so that the cues can give a button to the next line down where
+    /// the one above already has one: rule 7 of `docs/cue-rules.md`.
+    pub rank: Option<usize>,
 }
 
 /// How alike two lines have to be to count as the same line, on the Dice
@@ -224,13 +233,6 @@ const MIN_TIMES: usize = 2;
 /// did.
 const COMEBACK_MS: u32 = 20_000;
 
-/// How many of the track's repeated lines get a cue of their own.
-///
-/// One each, and not many. A player has eight hot cues and a record's
-/// arrangement wants most of them: the hook, a second line and a tag is already
-/// generous, and everything past that is a slot taken from a drop.
-const LINES: usize = 3;
-
 /// The longest comment worth putting on a cue.
 ///
 /// Was forty, on the assumption that a player had room for a few words. A
@@ -238,13 +240,6 @@ const LINES: usize = 3;
 /// the screen: it is there to stop a recogniser that has run a whole verse
 /// together from putting a paragraph on a marker.
 const COMMENT_CHARS: usize = 120;
-
-/// How many of its one-off lines a track offers the buttons.
-///
-/// Eight, which is a player's whole set: on a record with no chorus there is
-/// nothing else to fill them with, and what the cue assembly does not use is
-/// a marker in the list rather than a wasted button.
-const SPARE_LINES: usize = 8;
 
 impl Transcript {
     pub fn is_empty(&self) -> bool {
@@ -387,15 +382,25 @@ impl Transcript {
         self.lines.iter().find(|line| !words(&line.text).is_empty()).map(|line| line.start_ms)
     }
 
-    /// Everything in the words that is worth a cue, in time order.
+    /// Everything in the words that is worth a cue, in time order: every line,
+    /// every time it is sung — rule 3.3 of `docs/cue-rules.md`.
     ///
     /// One *hot* cue per line, not one per airing. A hook sung six times used
     /// to be six hot cues saying the same thing, which is a player that can
     /// jump to one moment of a record — and the drops and the breakdowns, the
     /// things a DJ reaches for between the words, had nowhere left to go. So
-    /// each of the track's repeated lines is worth a button once, where it
+    /// each of the track's repeated lines is offered a button once, where it
     /// first lands, and the returns come back as [`MomentKind::Return`], which
-    /// takes a memory cue and never a button.
+    /// takes a memory cue and never a button. Which line gets which button is
+    /// the cue assembly's to decide, from the ranks these carry.
+    ///
+    /// Every line the track comes back to, not the first three: where a drop
+    /// lands on the hook the next line down has its button, and the one after
+    /// that, so the ranking has to go on past where it used to stop. And every
+    /// line sung once, not eight spread over the record: each is a marker with
+    /// its words on it, which is what turns the list of markers into the words
+    /// of the record, and the assembly still gives them only the buttons
+    /// nothing better wanted.
     ///
     /// Nor are they quietly borrowed as names for whatever section they land
     /// on. That was tried, and it puts the same words on three differently
@@ -403,9 +408,10 @@ impl Transcript {
     /// should say "drop", because that is what a DJ is reaching for when they
     /// are not reaching for the words.
     ///
-    /// The hook wins any argument with the entry: on a track that opens on its
-    /// chorus they are the same moment, and calling it "the voice comes in"
-    /// when it is the hook throws away the more useful of the two names.
+    /// The voice coming in is the first line, and keeps its words. Where that
+    /// is the hook, the hook wins: on a track that opens on its chorus they
+    /// are the same moment, and calling it "the voice comes in" throws away
+    /// the more useful of the two names.
     pub fn moments(&self) -> Vec<Moment> {
         let mut moments = Vec::new();
 
@@ -418,7 +424,7 @@ impl Transcript {
         let repeated = self.hook_first();
         let once: Vec<Refrain> =
             self.refrains().into_iter().filter(|line| line.times() < MIN_TIMES).collect();
-        for (rank, line) in repeated.iter().take(LINES).enumerate() {
+        for (rank, line) in repeated.iter().enumerate() {
             let text = comment(&line.text);
             let kind = match rank {
                 0 => MomentKind::Hook,
@@ -426,14 +432,15 @@ impl Transcript {
                 _ => MomentKind::Refrain,
             };
             let Some((&first, again)) = line.at.split_first() else { continue };
-            moments.push(Moment { time_ms: first, kind, text: text.clone() });
+            let rank = Some(rank);
+            moments.push(Moment { time_ms: first, kind, text: text.clone(), rank });
             // Every time it comes round after that. The words are on the first
             // one, so these carry the same text for the cue set to recognise
             // them by, and they are returns — markers, never buttons. The one
             // where the hook comes back from its longest absence, a verse's
             // worth at least, is marked as the comeback: one, not one per
             // chorus, because every chorus start is a moment.
-            let comeback = (rank == 0)
+            let comeback = (kind == MomentKind::Hook)
                 .then(|| {
                     again
                         .iter()
@@ -454,52 +461,38 @@ impl Transcript {
                     true => MomentKind::Comeback,
                     false => MomentKind::Return,
                 };
-                moments.push(Moment { time_ms: at, kind, text: text.clone() });
-            }
-        }
-        // The lines the track comes back to beyond the few that get a button
-        // of their own are still lines: a marker where they first land, and
-        // spare-button material like anything sung once. Before this they
-        // fell between the two lists and were nowhere.
-        for line in repeated.iter().skip(LINES) {
-            if let Some(&at) = line.at.first() {
-                moments.push(Moment {
-                    time_ms: at,
-                    kind: MomentKind::Line,
-                    text: comment(&line.text),
-                });
+                moments.push(Moment { time_ms: at, kind, text: text.clone(), rank });
             }
         }
 
-        // Then the lines that never come back. They are offered rather than
-        // used: the cue assembly fills its spare buttons from these and leaves
-        // the rest as markers, so a track with a chorus is unaffected and one
-        // without stops coming back from the words empty-handed.
-        //
-        // Spread through the record's time rather than taken from the front
-        // or spread along the list, because four cues in the first ninety
-        // seconds map a verse and not a track — and a record whose one-off
-        // lines are all in its first verse, spread along the list, is still
-        // all first verse.
-        let timed: Vec<(u32, Refrain)> = once
-            .into_iter()
-            .filter_map(|line| {
-                let at = *line.at.first()?;
-                Some((at, line))
-            })
-            .collect();
-        for (at, line) in spread_in_time(timed, SPARE_LINES) {
-            moments.push(Moment { time_ms: at, kind: MomentKind::Line, text: comment(&line.text) });
+        // Then the lines that never come back, every one where it lands. They
+        // are offered rather than used: the cue assembly fills its spare
+        // buttons from these, spread over the record, and leaves the rest as
+        // markers, so a track with a chorus is unaffected and one without
+        // stops coming back from the words empty-handed.
+        for line in once {
+            if let Some(&at) = line.at.first() {
+                let text = comment(&line.text);
+                moments.push(Moment { time_ms: at, kind: MomentKind::Line, text, rank: None });
+            }
         }
 
         if let Some(at) = self.vocal_in() {
-            let claimed = moments.iter().any(|m| m.time_ms.abs_diff(at) < APART_MS);
-            if !claimed {
-                moments.push(Moment {
+            let first = moments
+                .iter_mut()
+                .filter(|moment| moment.time_ms.abs_diff(at) < APART_MS)
+                .min_by_key(|moment| moment.time_ms);
+            match first {
+                Some(first) if first.kind == MomentKind::Line => first.kind = MomentKind::VocalIn,
+                Some(_) => {}
+                // Nothing placed where the singing starts: a word on its own,
+                // or a line heard only where the line before's time is.
+                None => moments.push(Moment {
                     time_ms: at,
                     kind: MomentKind::VocalIn,
                     text: String::new(),
-                });
+                    rank: None,
+                }),
             }
         }
 
@@ -1385,10 +1378,10 @@ mod tests {
         let kinds: Vec<MomentKind> = moments.iter().map(|m| m.kind).collect();
         assert_eq!(
             kinds,
-            // The opening line is sung once, so it comes through as itself
-            // rather than as a nameless "the voice arrives" — which is the
-            // same moment with the words on it.
-            vec![MomentKind::Line, MomentKind::Hook, MomentKind::Return, MomentKind::Return],
+            // The opening line is sung once, and is where the voice comes
+            // in: one moment, with the words on it, rather than a nameless
+            // "the voice arrives" beside it.
+            vec![MomentKind::VocalIn, MomentKind::Hook, MomentKind::Return, MomentKind::Return],
             "the line is named once and comes back as returns"
         );
         assert_eq!(moments[0].time_ms, 10_000);
@@ -1535,10 +1528,11 @@ mod tests {
     }
 
     #[test]
-    fn a_fourth_repeated_line_is_still_a_line_and_not_nothing() {
-        // Three repeated lines get buttons of their own. The fourth used to
-        // fall between the lists — not a refrain, not sung once — and vanish:
-        // no marker, no spare-button offer. It is a line.
+    fn every_repeated_line_is_offered_once_with_its_rank_and_marked_every_time_it_comes_round() {
+        // Four lines sung twice each. Three used to have buttons of their own
+        // and the fourth was a line where it first landed, with no marker on
+        // its second airing. Where a drop has the hook, though, the next line
+        // down is A's and the ranking has to reach further: rule 7.4.
         let mut lines: Vec<(u32, &str)> = Vec::new();
         for (i, text) in [
             "hold me closer now",
@@ -1552,32 +1546,17 @@ mod tests {
             lines.push((20_000 + i as u32 * 10_000, text));
             lines.push((120_000 + i as u32 * 10_000, text));
         }
-        let transcript = said(&lines);
-        let moments = transcript.moments();
-        // Which of the four is fourth is the ranking's business — equal
-        // counts go to the longer line — so what is asserted is that three
-        // have buttons of their own and the fourth is a line, where it first
-        // lands, rather than nowhere.
-        let kinds: Vec<MomentKind> = moments
-            .iter()
-            .filter(|m| {
-                matches!(
-                    m.kind,
-                    MomentKind::Hook
-                        | MomentKind::SecondLine
-                        | MomentKind::Refrain
-                        | MomentKind::Line
-                )
-            })
-            .map(|m| m.kind)
-            .collect();
-        let count = |kind: MomentKind| kinds.iter().filter(|k| **k == kind).count();
+        let moments = said(&lines).moments();
+        let count = |kind: MomentKind| moments.iter().filter(|m| m.kind == kind).count();
         assert_eq!(count(MomentKind::Hook), 1, "{moments:?}");
         assert_eq!(count(MomentKind::SecondLine), 1, "{moments:?}");
-        assert_eq!(count(MomentKind::Refrain), 1, "{moments:?}");
-        let fourth: Vec<&Moment> = moments.iter().filter(|m| m.kind == MomentKind::Line).collect();
-        assert_eq!(fourth.len(), 1, "{moments:?}");
-        assert!(fourth[0].time_ms < 60_000, "where it first lands: {:?}", fourth[0]);
+        assert_eq!(count(MomentKind::Refrain), 2, "{moments:?}");
+        assert_eq!(count(MomentKind::Return) + count(MomentKind::Comeback), 4, "{moments:?}");
+        for rank in 0..4 {
+            let airings: Vec<&Moment> = moments.iter().filter(|m| m.rank == Some(rank)).collect();
+            assert_eq!(airings.len(), 2, "line {rank}: {moments:?}");
+            assert_eq!(airings[0].text, airings[1].text, "line {rank} says one thing");
+        }
     }
 
     #[test]
@@ -1598,39 +1577,25 @@ mod tests {
     }
 
     #[test]
-    fn only_the_handful_of_lines_a_track_leans_on_get_cues() {
-        // A player has eight hot cues and the arrangement wants most of them.
-        // A very repetitive vocal must not take the lot.
-        // Six distinct lines, each sung twice, in the order a recogniser
-        // would emit them — which is always ascending, and which the grouping
-        // relies on to tell one airing from the next.
-        // Six lines with nothing in common, each sung twice, in the order a
-        // recogniser emits them — always ascending, which is what the grouping
-        // relies on to tell one airing from the next.
-        const VERSES: [&str; 6] = [
-            "hold me closer now",
-            "walking through the city at night",
-            "and I don't want to go home",
-            "the rain has not stopped falling",
-            "take me all the way down",
-            "nothing here was ever ours",
-        ];
-        let mut lines: Vec<(u32, &str)> = Vec::new();
-        for round in 0..2u32 {
-            for (index, verse) in VERSES.iter().enumerate() {
-                lines.push((round * 120_000 + index as u32 * 10_000, verse));
-            }
-        }
-        let transcript = said(&lines);
-
-        let cued = transcript
-            .moments()
+    fn every_line_sung_once_is_a_moment_however_many_there_are() {
+        // It was eight, spread over the record. Every one is a marker with
+        // its words now, and the cue assembly still gives them only the
+        // buttons nothing better wanted: rules 2.3.2 and 8.3.
+        // Nothing in common between any two, not even a run of three words.
+        let verses: Vec<String> =
+            (0..20).map(|n| format!("walking{n} through{n} the{n} city{n}")).collect();
+        let lines: Vec<(u32, &str)> = verses
             .iter()
-            .filter(|m| {
-                matches!(m.kind, MomentKind::Hook | MomentKind::SecondLine | MomentKind::Refrain)
-            })
-            .count();
-        assert_eq!(cued, LINES, "every repeated line took a slot: {cued}");
+            .enumerate()
+            .map(|(n, v)| (10_000 + n as u32 * 6_000, v.as_str()))
+            .collect();
+        // Written, so that lines a word apart are two lines: a recogniser's
+        // are matched loosely, and these would be one line sung twenty times.
+        let moments = written(&lines).moments();
+        assert_eq!(moments.len(), 20, "{moments:?}");
+        assert_eq!(moments[0].kind, MomentKind::VocalIn, "the first line is the voice coming in");
+        assert_eq!(moments[0].text, verses[0], "and keeps its words");
+        assert!(moments[1..].iter().all(|m| m.kind == MomentKind::Line && m.rank.is_none()));
     }
 
     #[test]

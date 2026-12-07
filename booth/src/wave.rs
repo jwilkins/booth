@@ -1040,9 +1040,10 @@ fn cue_flags(painter: &egui::Painter, rect: Rect, wave: &Waveform<'_>, held: Opt
             color,
             Stroke::NONE,
         ));
-        // The name only. What a memory cue is called is a sentence now — "V1
-        // Get Down" — and painting that along the panel would write it over
-        // the next three cues, so the whole of it is on the hover instead.
+        // The name only. What a memory cue is called is a sentence now — "Get
+        // down, I'm getting down" — and painting that along the panel would
+        // write it over the next three cues, so the whole of it is on the
+        // hover instead.
         painter.text(
             egui::pos2(x + 8.0, edge + into * 1.0),
             match memory {
@@ -1059,8 +1060,8 @@ fn cue_flags(painter: &egui::Painter, rect: Rect, wave: &Waveform<'_>, held: Opt
 /// What resting on a cue says: what it is called, and where it is.
 ///
 /// The marker itself has room for a letter or a dot. A memory cue's name is
-/// the thing worth reading — "Drop 2", "V1 Get Down" — and the only place it
-/// fits is here.
+/// the thing worth reading — "Drop 2", "Get down, I'm getting down" — and the
+/// only place it fits is here.
 ///
 /// It does not add that a memory cue is a memory cue. The marker already says
 /// so: it hangs off the bottom edge where a hot cue hangs off the top, and it
@@ -2145,10 +2146,10 @@ mod tests {
 
     #[test]
     fn what_resting_on_a_cue_says_is_what_the_marker_has_no_room_for() {
-        // The marker is a letter or a dot. "V1 Get Down" is the thing worth
+        // The marker is a letter or a dot. "Get Down" is the thing worth
         // reading and the one thing it cannot show.
-        let hook = cue_help(&marked(0, 62_500, "V1 Get Down"), &[]);
-        assert_eq!(hook, "V1 Get Down\n1:02.50");
+        let hook = cue_help(&marked(0, 62_500, "Get Down"), &[]);
+        assert_eq!(hook, "Get Down\n1:02.50");
 
         // A hot cue leads with its button, since that is what gets pressed.
         let hot = cue_help(&marked(2, 1_000, "Drop 1"), &[]);
@@ -2226,9 +2227,9 @@ mod tests {
     fn a_memory_cue_is_not_told_it_is_a_memory_cue() {
         // The marker already says so: it hangs off the bottom edge and carries
         // a dot, where a hot cue hangs off the top and carries its letter.
-        let named = cue_help(&marked(0, 100_000, "V1 everybody in the room"), &[]);
+        let named = cue_help(&marked(0, 100_000, "everybody in the room"), &[]);
         assert!(!named.contains("memory cue"), "{named}");
-        assert!(named.starts_with("V1 everybody in the room"), "{named}");
+        assert!(named.starts_with("everybody in the room"), "{named}");
         assert!(named.contains("1:40.00"), "{named}");
     }
 

@@ -8,7 +8,7 @@
 //! permanently visible.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use booth_cli::cli::ExportArgs;
@@ -419,10 +419,15 @@ pub struct App {
     /// the first: companion ids use the top bit too, so a bit that meant
     /// "stems" would sometimes also mean "acapella of track 3".
     re_enveloped: std::collections::HashSet<u32>,
-    /// Tracks that asked for cues from their words before they had a vocal
+    /// Tracks that asked for Precise Cues from Words before they had a vocal
     /// stem to read. They are waiting on a separation; when it lands, the
     /// recogniser is what happens next.
     want_cues: std::collections::HashSet<u32>,
+    /// Of those, the instrumentals somebody held shift to have listened to
+    /// again (docs/cue-rules.md 1.4). Kept apart because the rest are only
+    /// listened to while nothing has said they are instrumentals, and a
+    /// lyrics server can say so while the stem is still being rendered.
+    listen_anyway: std::collections::HashSet<u32>,
     /// A batch of separations waiting to be agreed to. See [`App::stems_sheet`].
     stems_ahead: Option<StemsAhead>,
     /// Lyrics a server offered that are not certain enough to write in
@@ -488,25 +493,114 @@ pub struct App {
     wake_installed: bool,
 }
 
-/// What cueing a batch of tracks from their words would take, worked out
-/// before any of it is started.
+/// What Quick Cues from Lyrics File would do to a batch of tracks, worked out
+/// before any of it is done: docs/cue-rules.md 1.1.
 ///
-/// The three steps of the pass — render the stem, read it, place the cues —
-/// with each track in whichever one it has got to, plus the tracks worth
-/// asking a lyrics server about before any of that is spent on them.
-struct WordsPlan {
-    /// Words already read and already placed: cue them now, no job at all.
-    known: Vec<u32>,
-    /// Words read before they were placed against the stem. A decode, not
-    /// another pass through the recogniser.
-    placing: Vec<job::Realigning>,
-    /// Stems that are on disk and have not been listened to. Tracks a lyrics
-    /// server is being asked about are not here: see [`App::words_plan`].
+/// Every track ends up cued, in one of four ways, and none of them renders a
+/// stem or runs the recogniser.
+#[derive(Default)]
+struct QuickPlan {
+    /// Cued now: their words were written down already, or they are
+    /// instrumentals and have none to find.
+    now: Vec<u32>,
+    /// A lyric file beside the track, read and then cued from.
+    beside: Vec<(u32, PathBuf)>,
+    /// Asked about on a lyrics server, and cued when it answers.
+    asking: Vec<job::Askable>,
+    /// Nowhere to look: no file beside it and no name to ask a server under.
+    /// Cued from whatever words it has, and said so.
+    unfound: Vec<u32>,
+}
+
+/// What Precise Cues from Words would do to a batch of tracks:
+/// docs/cue-rules.md 1.2.
+///
+/// Everything but an instrumental goes to the recogniser, whatever words it
+/// already has. What differs is what happens first: a lyric file read, a
+/// lyrics server asked, a stem rendered.
+#[derive(Default)]
+struct PrecisePlan {
+    /// Instrumentals, cued from the arrangement now.
+    now: Vec<u32>,
+    /// A lyric file beside the track, whose words the recogniser then times.
+    beside: Vec<(u32, PathBuf)>,
+    /// Stems on disk to read now. A track a lyrics server is being asked
+    /// about first is not here: its read goes with the question.
     reading: Vec<job::Transcribable>,
     /// No stem yet, so the slow part comes first.
     rendering: Vec<u32>,
-    /// Worth asking a server about before listening.
+    /// Asked about on a lyrics server before it is listened to.
     asking: Vec<job::Askable>,
+}
+
+/// What one answer from a lyrics server leaves to do once the batch it came
+/// in is folded in. See [`App::answered`].
+#[derive(Debug, Default, PartialEq)]
+struct Answered {
+    /// The collection changed: words were taken, or the track was cued.
+    changed: bool,
+    /// A recogniser pass the lookup was part of, owed now it is answered.
+    read: Option<job::Transcribable>,
+    /// A lookup asked for on its own that found nothing.
+    unanswered: bool,
+    /// A lookup inside Quick Cues from Lyrics File that found nothing, so the
+    /// track was cued from the words it had.
+    unfound: bool,
+}
+
+/// The tracks a cue or words command acts on, once each.
+///
+/// A companion row has no cues or words of its own; it shows its parent's. So
+/// asking for cues on an acapella is asking for them on the record.
+fn families(ids: &[u32]) -> Vec<u32> {
+    let mut wanted: Vec<u32> = ids.iter().map(|id| crate::library::family(*id)).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted
+}
+
+/// Whether a lyrics server has anything to go on: it is asked by artist and
+/// title, and "Unknown Artist" asks nothing of anybody.
+fn askable_by_name(track: &Track) -> bool {
+    !track.artist.trim().is_empty() && !track.title.trim().is_empty()
+}
+
+/// Whether a track has words somebody wrote down: a lyric file's, a lyrics
+/// server's, or typed in.
+///
+/// Neither command replaces those with anything (docs/cue-rules.md 1.1.1,
+/// 1.2.1, 11.14). Quick cues from them with whatever times they have, and
+/// Precise has the recogniser time them.
+fn written_down(track: &Track) -> bool {
+    track.words_from.written() && !track.lyrics.is_empty()
+}
+
+/// Whether any of a track's lines has a time on it.
+///
+/// A stretch of lines stamped alike still counts: those lines count towards
+/// how often a line comes round and are never a place one lands — see
+/// `booth_cli::transcribe::shares_its_time`.
+fn timed(track: &Track) -> bool {
+    track.lyrics.iter().any(|line| line.start_ms > 0 || line.end_ms > 0)
+}
+
+/// Whether the recogniser has been over a track: what Precise does, and so
+/// what its button counts as done.
+///
+/// Where the singing is was measured, or nothing was heard and the track is
+/// an instrumental, or its words are the recogniser's from before either was
+/// kept.
+fn listened(track: &Track) -> bool {
+    track.instrumental
+        || !track.sounds.is_empty()
+        || (!track.lyrics.is_empty() && !track.words_from.written())
+}
+
+/// Whether a track has been cued from its words, by either command: what
+/// Quick's button counts as done. Every pass writes down why it put each
+/// button where it did, so a track with none of that has not had one.
+fn cued_from_words(track: &Track) -> bool {
+    !track.words_decided.is_empty()
 }
 
 /// A batch of separations that has been asked for but not yet paid for.
@@ -805,9 +899,12 @@ enum Pending {
     Identify(u32),
     /// Render one track's stem kit.
     Separate(u32),
-    /// Set one track's cues from its sections and its words, rendering the
-    /// vocal stem and reading it first if that has not been done.
-    AutoCue(u32),
+    /// Cue one track from a lyric file's times. See [`App::quick_cue_tracks`].
+    QuickCue(u32),
+    /// Cue one track from when its words are heard sung, and whether shift
+    /// was held to have an instrumental listened to again. See
+    /// [`App::precise_cue_tracks`].
+    PreciseCue(u32, bool),
     /// Put one track's path on the clipboard.
     CopyPath(u32),
     /// Put one track's words on the clipboard, with their times or without.
@@ -1076,6 +1173,7 @@ impl App {
             remeasured: std::collections::HashSet::new(),
             re_enveloped: std::collections::HashSet::new(),
             want_cues: std::collections::HashSet::new(),
+            listen_anyway: std::collections::HashSet::new(),
             stems_ahead: None,
             wondering: Vec::new(),
             editing_words: None,
@@ -2808,12 +2906,9 @@ impl App {
 
     // -- cues from the words -----------------------------------------------
 
-    /// What a lyrics server needs to be asked about one track.
-    ///
-    /// `then_read` is the recogniser pass owed if the server does not settle
-    /// it — the record and its stem — and is `None` where nothing is owed: a
-    /// track with no stem yet, or a lookup somebody asked for on its own.
-    fn askable(&self, track: &Track, then_read: Option<job::Transcribable>) -> job::Askable {
+    /// What a lyrics server needs to be asked about one track, and what the
+    /// question is part of — see [`job::Then`].
+    fn askable(&self, track: &Track, then: job::Then) -> job::Askable {
         job::Askable {
             id: track.id,
             artist: track.artist.clone(),
@@ -2821,18 +2916,10 @@ impl App {
             duration_secs: track.duration_secs,
             identified_surely: track.identified_surely,
             heard: track.lyrics.clone(),
-            then_read,
+            then,
         }
     }
 
-    /// Ask a lyrics server about these tracks and nothing else.
-    ///
-    /// The whole of it: no separation, no recogniser, and nothing started if
-    /// the server comes back empty-handed. What somebody gets for a click is
-    /// one request a track and either the words or a note saying there were
-    /// none — which is worth having on its own, because a hit here is the
-    /// minutes of a separation and a recogniser pass not spent.
-    ///
     /// Find words for one track: a lyric file beside it, else the server.
     ///
     /// The file first, and not only because it is free. A file somebody put
@@ -2841,19 +2928,35 @@ impl App {
     /// file works for the white labels and the dubplates, which is most of
     /// what a database has never heard of.
     ///
+    /// The whole of it: no separation, no recogniser, and nothing started if
+    /// the server comes back empty-handed. What somebody gets for a click is
+    /// one request a track and either the words or a note saying there were
+    /// none.
+    ///
     /// Returns whether the collection changed here and now.
     fn find_words(&mut self, id: u32) -> bool {
         let id = crate::library::family(id);
         let Some(track) = self.library.get(id) else { return false };
-        let (path, duration_secs) = (track.path.clone(), track.duration_secs);
+        match booth_cli::tag::lyrics::beside(&track.path) {
+            Some(file) => self.take_beside(id, &file),
+            None => {
+                // Nothing beside it, so ask. `look_up_words` says its own
+                // piece when there is no name to ask under.
+                self.look_up_words(&[id]);
+                false
+            }
+        }
+    }
 
-        let Some(file) = booth_cli::tag::lyrics::beside(&path) else {
-            // Nothing beside it, so ask. `look_up_words` says its own piece
-            // when there is no name to ask under.
-            self.look_up_words(&[id]);
+    /// Take the words in a lyric file beside a track, and cue from them.
+    ///
+    /// Returns whether they were taken; where they were not, it has said why.
+    fn take_beside(&mut self, id: u32, file: &Path) -> bool {
+        let Some(duration_secs) = self.library.get(id).map(|track| track.duration_secs) else {
             return false;
         };
-        let found = match booth_cli::tag::lyrics::read_beside(&file, duration_secs) {
+        let named = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let found = match booth_cli::tag::lyrics::read_beside(file, duration_secs) {
             Ok(found) => found,
             Err(e) => {
                 crate::warn!("#{id}: could not read {}: {e:#}", file.display());
@@ -2862,16 +2965,9 @@ impl App {
             }
         };
         if found.is_empty() {
-            self.note(
-                format!(
-                    "{} has nothing in it",
-                    file.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                theme::amber(),
-            );
+            self.note(format!("{named} has nothing in it"), theme::amber());
             return false;
         }
-
         let took = self.take_found_words(id, &found);
         if took {
             if let Some(track) = self.library.get_mut(id) {
@@ -2879,32 +2975,23 @@ impl App {
                 // for everything that goes through it but this.
                 track.words_from = crate::library::WordsFrom::Beside;
             }
-            self.note(
-                format!(
-                    "{} from {}",
-                    plural(found.plain.len(), "line"),
-                    file.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                theme::go(),
-            );
+            self.note(format!("{} from {named}", plural(found.plain.len(), "line")), theme::go());
         }
         took
     }
 
-    /// Which of these tracks a lyrics server can be asked about, and with
-    /// what. Starts nothing, so a test can ask what a click would send.
+    /// Which of these tracks a lyrics server can be asked about on their own,
+    /// and with what. Starts nothing, so a test can ask what a click would
+    /// send.
     ///
     /// A companion row has no words of its own; it shows its parent's. So
     /// asking about an acapella is asking about the record.
     fn worth_asking(&self, ids: &[u32]) -> Vec<job::Askable> {
-        let mut wanted: Vec<u32> = ids.iter().map(|id| crate::library::family(*id)).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        wanted
+        families(ids)
             .iter()
             .filter_map(|id| self.library.get(*id))
-            .filter(|track| !track.artist.trim().is_empty() && !track.title.trim().is_empty())
-            .map(|track| self.askable(track, None))
+            .filter(|track| askable_by_name(track))
+            .map(|track| self.askable(track, job::Then::Nothing))
             .collect()
     }
 
@@ -2925,29 +3012,15 @@ impl App {
         true
     }
 
-    /// Where each of these tracks is in the three steps of cueing from the
-    /// words, and which of them are worth asking a lyrics server about first.
+    /// Mark the tracks among these whose names say they are instrumentals.
     ///
-    /// Separated from the pass that acts on it because this is the whole of
-    /// the decision and none of the work: it starts nothing, so it can be
-    /// asked what it would do.
-    fn words_plan(&mut self, ids: &[u32], again: bool) -> WordsPlan {
-        // A companion row has no cues of its own; it shows its parent's. So
-        // asking for cues on an acapella is asking for them on the record.
-        let mut wanted: Vec<u32> = ids.iter().map(|id| crate::library::family(*id)).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-
-        let mut known = Vec::new();
-        let mut placing = Vec::new();
-        let mut reading: Vec<job::Transcribable> = Vec::new();
-        let mut rendering: Vec<u32> = Vec::new();
-        // A name that says "instrumental" is somebody telling you the answer,
-        // and it is worth taking: finding it out instead costs a separation
-        // and a pass through the recogniser. Marked before the pass below
-        // rather than inside it, so the track is skipped by the same rule as
-        // one that was listened to and found silent.
-        let named: Vec<u32> = wanted
+    /// A name that says "instrumental" is somebody telling you the answer,
+    /// and it is worth taking: finding it out instead costs a separation and a
+    /// pass through the recogniser. Marked before either plan sorts the
+    /// tracks, so one is cued by the same rule as a track that was listened to
+    /// and found silent.
+    fn believe_instrumental_names(&mut self, ids: &[u32]) {
+        let named: Vec<u32> = ids
             .iter()
             .copied()
             .filter(|id| {
@@ -2961,171 +3034,304 @@ impl App {
                 })
             })
             .collect();
-        if !named.is_empty() {
-            crate::info!(
-                "{} say they are instrumental, so the words are not read off them",
-                plural(named.len(), "track")
-            );
-            for id in &named {
-                if let Some(track) = self.library.get_mut(*id) {
-                    track.instrumental = true;
-                }
+        if named.is_empty() {
+            return;
+        }
+        crate::info!(
+            "{} say they are instrumental, so the words are not looked for",
+            plural(named.len(), "track")
+        );
+        for id in &named {
+            if let Some(track) = self.library.get_mut(*id) {
+                track.instrumental = true;
             }
         }
-
-        for id in wanted {
-            let Some(track) = self.library.get(id) else { continue };
-            // An instrumental is not a track waiting to be read: it has been
-            // read, or its name said so. Asking again is minutes for the same
-            // answer, so it takes holding shift like any other re-run.
-            if track.instrumental && !again {
-                known.push(id);
-                continue;
-            }
-            // The words are not cleared here. They are replaced when the new
-            // ones arrive, so a re-read that never starts — no recogniser, a
-            // missing file — leaves the track with the words it had.
-            // Words with no times are waiting for the recogniser too: a
-            // server that had them only as text, or lines typed in. The
-            // transcript is what gives them times — see `take_heard_words` —
-            // where a realignment would stack them all on the first word sung.
-            let untimed = !track.lyrics.is_empty()
-                && (track.lyrics.iter().all(|line| line.start_ms == 0 && line.end_ms == 0)
-                    || crate::library::stacked(&track.lyrics));
-            let unread = again || track.lyrics.is_empty() || untimed;
-            match (unread, track.lyrics_aligned, track.stems.vocals.clone()) {
-                // Words placed before where the singing is was kept with
-                // them. Placing is the same decode as that measurement, so
-                // they are placed again, once — see `Track::sounds`.
-                (false, true, Some(vocals)) if track.sounds.is_empty() => {
-                    placing.push(job::Realigning { id, vocals, lyrics: track.lyrics.clone() })
-                }
-                // Words already read and already placed: nothing to wait for.
-                (false, true, _) => known.push(id),
-                // Words read before they were placed against the stem. The
-                // words are right and the times are not, so this is a decode
-                // rather than another pass through the recogniser.
-                (false, false, Some(vocals)) => {
-                    placing.push(job::Realigning { id, vocals, lyrics: track.lyrics.clone() })
-                }
-                // Same, but the stem has gone. Nothing can be measured, so cue
-                // from what is there rather than refusing to cue at all.
-                (false, false, None) => known.push(id),
-                (true, _, Some(vocals)) => {
-                    reading.push(job::Transcribable { id, mix: track.path.clone(), vocals })
-                }
-                (true, _, None) => rendering.push(id),
-            }
-        }
-
-        // Before anything expensive: somebody may have written these words
-        // down already. A hit costs one request where listening costs a
-        // recogniser pass — and a separation too where there is no stem yet —
-        // and the answer is a person's rather than a machine's guess at a
-        // vocal.
-        //
-        // Every track about to have its words read, whether it has a stem or
-        // not. Asking only about the stemless ones meant that re-reading a
-        // track never asked at all, since a track with a stem goes straight to
-        // the recogniser — which is the one case where somebody has said out
-        // loud that the words it has are wrong.
-        //
-        // Only where there is a name to ask under: "Unknown Artist" asks
-        // nothing of anybody.
-        let asking: Vec<job::Askable> = reading
-            .iter()
-            .map(|wanting| (wanting.id, Some(wanting.clone())))
-            .chain(rendering.iter().map(|id| (*id, None)))
-            .filter_map(|(id, stem)| self.library.get(id).map(|track| (track, stem)))
-            .filter(|(track, _)| !track.artist.trim().is_empty() && !track.title.trim().is_empty())
-            .map(|(track, then_read)| self.askable(track, then_read))
-            .collect();
-        // Held back rather than read alongside. A recogniser pass that runs
-        // anyway would spend the minutes the lookup exists to save, and would
-        // then write its guess over the words the lookup found. Whatever the
-        // server does not settle is handed to it in `Update::WordsLookedUp`.
-        let asked: std::collections::HashSet<u32> = asking.iter().map(|track| track.id).collect();
-        reading.retain(|wanting| !asked.contains(&wanting.id));
-
-        WordsPlan { known, placing, reading, rendering, asking }
     }
 
-    /// Set cues from a track's sections and from what is sung over them.
+    /// Where Quick Cues from Lyrics File would get each track's words.
     ///
-    /// Three steps, each skipped when it has already been taken: render the
-    /// stems, read the vocal one, place the cues. Only the last is instant,
-    /// which is why the words are kept in the collection once they have been
-    /// heard — a track whose lyrics are known is re-cued with no job at all.
+    /// Separated from the pass that acts on it because this is the whole of
+    /// the decision and none of the work, so it can be asked what it would do.
+    fn quick_plan(&mut self, ids: &[u32]) -> QuickPlan {
+        let wanted = families(ids);
+        self.believe_instrumental_names(&wanted);
+        let mut plan = QuickPlan::default();
+        for id in wanted {
+            let Some(track) = self.library.get(id) else { continue };
+            if track.instrumental || written_down(track) {
+                plan.now.push(id);
+            } else if let Some(file) = booth_cli::tag::lyrics::beside(&track.path) {
+                plan.beside.push((id, file));
+            } else if askable_by_name(track) {
+                plan.asking.push(self.askable(track, job::Then::Cue));
+            } else {
+                plan.unfound.push(id);
+            }
+        }
+        plan
+    }
+
+    /// Quick Cues from Lyrics File: cue from the times a lyric file gives each
+    /// line, as they are. docs/cue-rules.md 1.1.
     ///
-    /// `again` reads the words a second time on tracks that already have
-    /// them, which is what to do when the recogniser, the stems or the
-    /// placing have improved since. Everything else about the pass is the
-    /// same, including rendering a stem for anything that has lost one.
+    /// Seconds a track: no stem is rendered, the recogniser is not run, and a
+    /// synced file's times are not checked against this pressing. That is what
+    /// Precise is for, and a crate that has lyric files beside it is cued
+    /// before a separation would have finished its first track.
     ///
-    /// Returns whether the collection changed here and now, as opposed to work
-    /// having been queued that will change it later.
-    fn auto_cue_tracks(&mut self, ids: &[u32], again: bool) -> bool {
-        let WordsPlan { known, placing, reading, rendering, asking } = self.words_plan(ids, again);
+    /// Returns whether the collection changed here and now, as opposed to a
+    /// lookup having been queued that will change it later.
+    fn quick_cue_tracks(&mut self, ids: &[u32]) -> bool {
+        let QuickPlan { now, beside, asking, unfound } = self.quick_plan(ids);
         let mut placed = 0;
-        for id in &known {
+        for id in &now {
             placed += self.auto_cue(*id);
         }
-        if !known.is_empty() {
+        if !now.is_empty() {
             self.note(
-                format!("{} from words already read", crate::library::plural(placed, "cue")),
+                format!("{} from words already written down", plural(placed, "cue")),
                 theme::text(),
             );
         }
-
-        if !placing.is_empty() {
-            crate::info!(
-                "placing the words on {} against the stem they were read from",
-                plural(placing.len(), "track")
+        // Words with no times place nothing, which looks like a fault from
+        // outside, so it is said, with what would time them.
+        let untimed = now
+            .iter()
+            .filter_map(|id| self.library.get(*id))
+            .filter(|track| !track.instrumental && !timed(track))
+            .count();
+        if untimed > 0 {
+            self.note(
+                format!(
+                    "the words on {} have no times, so they place nothing \u{2014} Precise Cues \
+                     from Words times them",
+                    plural(untimed, "track")
+                ),
+                theme::amber(),
             );
-            self.start(Job::Realign { tracks: placing });
         }
-
-        // Before anything expensive: somebody may have written these words
-        // down already. A hit costs one request where listening costs a
-        // recogniser pass — and a separation too where there is no stem yet.
+        let mut missed = unfound.len();
+        for (id, file) in &beside {
+            // An unreadable or empty file has said so; the track is still cued,
+            // from what it has, because that is what was asked for.
+            if !self.take_beside(*id, file) {
+                self.auto_cue(*id);
+                missed += 1;
+            }
+        }
+        for id in &unfound {
+            self.auto_cue(*id);
+        }
+        self.say_unfound(missed);
         if !asking.is_empty() {
             crate::info!("asking a lyrics server about {}", plural(asking.len(), "track"));
             self.start(Job::LookUpWords { tracks: asking, servers: self.config.lyrics.servers() });
         }
+        !now.is_empty() || !beside.is_empty() || !unfound.is_empty()
+    }
 
-        if reading.is_empty() && rendering.is_empty() {
-            return !known.is_empty();
+    /// Say that Quick found no lyric file for some tracks, which were cued
+    /// from what they had, and what would find their words instead.
+    fn say_unfound(&mut self, missed: usize) {
+        if missed == 0 {
+            return;
+        }
+        self.note(
+            format!(
+                "no lyric file for {}, so cued from the words already there \u{2014} Precise Cues \
+                 from Words listens for them",
+                plural(missed, "track")
+            ),
+            theme::amber(),
+        );
+    }
+
+    /// Where Precise Cues from Words would start on each track.
+    ///
+    /// `again` listens to instrumentals as well, which is what holding shift
+    /// asks for: a better recogniser is the reason to doubt the old answer.
+    fn precise_plan(&mut self, ids: &[u32], again: bool) -> PrecisePlan {
+        let wanted = families(ids);
+        self.believe_instrumental_names(&wanted);
+        let mut plan = PrecisePlan::default();
+        for id in wanted {
+            let Some(track) = self.library.get(id) else { continue };
+            // An instrumental is not a track waiting to be read: it has been
+            // read, or its name or a lyrics server said so.
+            if track.instrumental && !again {
+                plan.now.push(id);
+                continue;
+            }
+            let stem = track.stems.vocals.clone().map(|vocals| job::Transcribable {
+                id,
+                mix: track.path.clone(),
+                vocals,
+            });
+            // Written words the track already has are what the recogniser
+            // times (1.2.1), so only a track without any looks for some first.
+            // Nor an instrumental somebody asked to be listened to again: what
+            // a lyrics server says about it is already known.
+            //
+            // The words are not cleared here. They are replaced when the new
+            // ones arrive, so a read that never starts — no recogniser, a
+            // missing file — leaves the track with the words it had.
+            let looking = !written_down(track) && !track.instrumental;
+            if looking {
+                if let Some(file) = booth_cli::tag::lyrics::beside(&track.path) {
+                    plan.beside.push((id, file));
+                } else if askable_by_name(track) {
+                    // Asked before anything is read. A recogniser pass that
+                    // ran alongside would time no written words, because there
+                    // are none yet; carried with the question, it runs once
+                    // the answer is in, and times the server's.
+                    let then = match &stem {
+                        Some(stem) => job::Then::Read(stem.clone()),
+                        // The separation queued after the lookup reads it.
+                        None => job::Then::Nothing,
+                    };
+                    plan.asking.push(self.askable(track, then));
+                    if stem.is_some() {
+                        continue;
+                    }
+                }
+            }
+            match stem {
+                Some(stem) => plan.reading.push(stem),
+                None => plan.rendering.push(id),
+            }
+        }
+        plan
+    }
+
+    /// Precise Cues from Words: time every line by when its words are heard
+    /// sung, and cue from that. docs/cue-rules.md 1.2.
+    ///
+    /// Every track but an instrumental goes through the recogniser with a time
+    /// for every word, even one whose words are already known, because when
+    /// they are sung on *this* pressing is the one thing a lyric file cannot
+    /// say. Written words are kept and timed by what was heard; the
+    /// recogniser's own words are taken only where there are none, or where
+    /// it agrees with too few of them to time them — see `take_heard_words`.
+    ///
+    /// Returns whether the collection changed here and now, as opposed to work
+    /// having been queued that will change it later.
+    fn precise_cue_tracks(&mut self, ids: &[u32], again: bool) -> bool {
+        let PrecisePlan { now, beside, reading, rendering, asking } = self.precise_plan(ids, again);
+        let mut placed = 0;
+        for id in &now {
+            placed += self.auto_cue(*id);
+        }
+        if !now.is_empty() {
+            self.note(
+                format!(
+                    "{} from the arrangement of {} \u{2014} hold shift to listen again",
+                    plural(placed, "cue"),
+                    plural(now.len(), "instrumental")
+                ),
+                theme::text(),
+            );
+        }
+        if beside.is_empty() && reading.is_empty() && rendering.is_empty() && asking.is_empty() {
+            return !now.is_empty();
         }
         // Asked once, before any of the minutes are spent. A separation that
         // finishes and only then finds there is no recogniser to hand the stem
         // to has wasted the expensive half of the work.
         if let Err(why) = self.config.whisper.ready() {
             self.note(why, theme::amber());
-            return !known.is_empty();
+            return !now.is_empty();
+        }
+        for (id, file) in &beside {
+            self.take_beside(*id, file);
+        }
+        // Before anything expensive is queued, so it is answered first: the
+        // queue runs one job at a time, in order.
+        if !asking.is_empty() {
+            crate::info!("asking a lyrics server about {}", plural(asking.len(), "track"));
+            self.start(Job::LookUpWords { tracks: asking, servers: self.config.lyrics.servers() });
         }
         if !rendering.is_empty() {
+            for id in &rendering {
+                // Only an instrumental somebody held shift for can be here.
+                match self.library.get(*id).is_some_and(|track| track.instrumental) {
+                    true => self.listen_anyway.insert(*id),
+                    false => self.listen_anyway.remove(id),
+                };
+            }
             self.separate_or_warn(&rendering, true);
         }
         if !reading.is_empty() {
             self.read_words(reading);
         }
-        !known.is_empty()
+        !now.is_empty() || !beside.is_empty()
     }
 
-    /// Whether a track's words are settled, so a stem landing on it is for
-    /// placing them rather than for reading over them.
-    ///
-    /// A lyrics server answers in a second where a separation takes minutes,
-    /// so by the time a stem is rendered the words may already be in. Words
-    /// somebody wrote down outrank a recogniser's guess at the same vocal, and
-    /// a recogniser handed a track already known to be an instrumental spends
-    /// minutes to write down things nobody sang.
-    fn words_answered(&self, id: u32) -> bool {
-        self.library.get(id).is_some_and(|track| {
-            track.instrumental
-                || (track.words_from != crate::library::WordsFrom::Recogniser
-                    && !track.lyrics.is_empty())
-        })
+    /// Fold in what a lyrics server said about one track, and say what that
+    /// leaves to do once the rest of the batch is in.
+    fn answered(
+        &mut self,
+        id: u32,
+        found: booth_cli::tag::lyrics::Found,
+        verdict: booth_cli::tag::lyrics::Verdict,
+        then: job::Then,
+    ) -> Answered {
+        use booth_cli::tag::lyrics::Verdict;
+        let mut answered = Answered::default();
+        let taken = match verdict {
+            // Taken without asking. The track was identified by its sound, or
+            // what was written down agrees with what was heard — either way
+            // nothing here is a guess. Taking them cues from them.
+            Verdict::Keep => {
+                let took = self.take_found_words(id, &found);
+                if took {
+                    answered.changed = true;
+                    self.save_words_beside(id);
+                }
+                took
+            }
+            // Plausible and not certain. The one thing not to do is write it
+            // in quietly: wrong words on a cue are worse than no words,
+            // because they look right.
+            Verdict::Ask => {
+                self.wondering.push(Wondering { id, found });
+                false
+            }
+            Verdict::No => false,
+        };
+        let instrumental = self.library.get(id).is_some_and(|track| track.instrumental);
+        match then {
+            // Cued whatever came back: from the server's words where they were
+            // taken, which has happened above, and otherwise from the words it
+            // had. Words still being asked about re-cue it if agreed to.
+            job::Then::Cue => {
+                if !taken || instrumental {
+                    self.auto_cue(id);
+                    answered.changed = true;
+                }
+                if !taken && verdict == Verdict::No {
+                    answered.unfound = true;
+                }
+            }
+            // Listened to whatever the server said, and whether or not the
+            // question is still open: written words are timed by what is
+            // heard, and somebody who answers "not this record" wants the
+            // words that were sung, not an empty panel and another wait. Not
+            // where the server says there is nothing to hear.
+            job::Then::Read(reading) => {
+                if !instrumental {
+                    answered.read = Some(reading);
+                }
+            }
+            // Asked for on its own and nothing came of it. Counted rather than
+            // said one at a time, because a batch of white labels is a batch
+            // of misses.
+            job::Then::Nothing => {
+                if verdict != Verdict::Keep {
+                    answered.unanswered = true;
+                }
+            }
+        }
+        answered
     }
 
     /// Take the words a lyrics server offered, and cue from them.
@@ -3134,13 +3340,11 @@ impl App {
     /// is a cue; otherwise the plain text, which is still worth having for the
     /// panel and for searching even though it places nothing.
     ///
-    /// Times that come back are **not** trusted as this pressing's. They were
-    /// synced against one release and the library is full of extended mixes,
-    /// so the words go in marked as needing placing and the existing aligner
-    /// moves them onto singing measured off the stem — the same path words
-    /// read before the aligner existed take. Where there is no stem they stay
-    /// where the server put them, which is the best available answer and is
-    /// why the words are still worth taking without one.
+    /// Times that come back are taken as they are, though they were synced
+    /// against one release and the library is full of extended mixes. Checking
+    /// them against this pressing is what Precise Cues from Words is for, and
+    /// it does that by listening (docs/cue-rules.md 1.1.3). They go in marked
+    /// as not placed against this pressing, which is what they are.
     ///
     /// Returns whether the collection changed.
     fn take_found_words(&mut self, id: u32, found: &booth_cli::tag::lyrics::Found) -> bool {
@@ -3187,21 +3391,16 @@ impl App {
         // Somebody wrote these down, so there is no recogniser's doubt to
         // record — and the old doubt belonged to words that are gone.
         track.heard_surely = None;
-        // Timed against another pressing, so they are words without places
-        // until the stem says otherwise. Timed by this track's own stem, or
-        // not timed at all, a realignment has nothing to do: the first are
-        // placed, and the second are read for their times instead — see
-        // `words_plan`.
+        // Timed against another pressing, so not placed against this one
+        // until the recogniser has heard where they are sung.
         track.lyrics_aligned = !synced;
-        let has_stem = track.stems.vocals.is_some();
 
         crate::info!(
             "#{id} took {} from a lyrics server{}",
             plural(lines, "line"),
-            match (by_ear.is_some(), synced, has_stem) {
-                (true, _, _) => ", timed by what the recogniser heard",
-                (false, true, true) => ", to be placed against its stem",
-                (false, true, false) => ", timed against another pressing",
+            match (by_ear.is_some(), synced) {
+                (true, _) => ", timed by what the recogniser heard",
+                (false, true) => ", timed against another pressing",
                 _ => "",
             }
         );
@@ -3212,10 +3411,8 @@ impl App {
 
     /// Fold what the recogniser heard into a track's record.
     ///
-    /// Three things arrive here, told apart by what the track already has and
-    /// whether the recogniser vouched for its words. A realignment carries no
-    /// confidence and moves only the times. A transcript landing on words
-    /// somebody wrote down — a server's, a lyric file's, a person's — lends
+    /// Two things arrive here, told apart by what the track already has. A
+    /// transcript landing on words somebody wrote down — a server's, a lyric file's, a person's — lends
     /// them its times and is otherwise forgotten: written words are right and
     /// heard ones are a third wrong on the published benchmarks, and when they
     /// are sung is the one thing the recogniser knows that nobody wrote down.
@@ -3315,9 +3512,8 @@ impl App {
             // two panels that redraw every frame, and it is the thing a DJ
             // recognises a record by months later.
             track.lyrics = lyrics;
-            // Only where the recogniser said. A realignment moves the times
-            // and never the words, so it has nothing new to report about
-            // either and must not wipe what is already known.
+            // Only where the recogniser said how sure it was, so a pass that
+            // did not say leaves what is already known.
             if confidence.is_some() {
                 track.heard_surely = confidence;
             }
@@ -3491,15 +3687,18 @@ impl App {
             })
             .unwrap_or_default();
         cues::mark_the_main_ones(&mut candidates, &beats, &shape);
-        let main_drop = candidates
-            .iter()
-            .find(|candidate| candidate.main && candidate.reason == Reason::Section(Kind::Chorus))
-            .map(|candidate| candidate.time_ms);
+        let main = |kind: Kind| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.main && candidate.reason == Reason::Section(kind))
+                .map(|candidate| candidate.time_ms)
+        };
+        let (main_drop, main_break) = (main(Kind::Chorus), main(Kind::Down));
         let drops = drop_spans(track, &beats, &shape);
 
         let words = crate::library::words_of(track);
         let sounds = track.sounds.clone();
-        let hook = Hook { drops: &drops, main_drop };
+        let hook = Hook { drops: &drops, main_drop, main_break };
         let (moments, chosen) =
             cued_airings(words.moments(), &words, &beats, &sounds, &sections, &hook);
         for moment in &moments {
@@ -3534,9 +3733,14 @@ impl App {
         let name = format!("{} \u{2014} {}", track.artist, track.display_title());
         let lines = track.lyrics.len();
 
-        // The last bar the grid names, so "End" lands somewhere a player will
-        // park rather than wherever the file stops.
-        let end = beats.last().copied();
+        // Where the sound stops, read off the picture — see
+        // `energy::sound_ends` — and with no picture, where the file does.
+        let end = bands.and_then(booth_cli::analysis::energy::sound_ends).or_else(|| {
+            self.library
+                .get(id)
+                .map(|track| (track.duration_secs * 1000.0) as u32)
+                .filter(|end| *end > 0)
+        });
         let (assembled, reasons) = cues::assemble_with_reasons(start, end, &beats, candidates);
         let placed = crate::job::cue_marks(&assembled);
         let hot = placed.iter().filter(|cue| cue.letter != 0).count();
@@ -3563,14 +3767,26 @@ impl App {
         hot
     }
 
-    fn auto_cue_showing(&mut self, again: bool) {
-        let waiting =
-            self.acting_on(|track| again || (track.lyrics.is_empty() && !track.instrumental));
+    /// Quick Cues from Lyrics File over what is showing: the tracks not yet
+    /// cued from their words, or with shift all of them.
+    fn quick_cue_showing(&mut self, again: bool) {
+        let waiting = self.acting_on(|track| again || !cued_from_words(track));
         if waiting.is_empty() {
-            self.note("the words have been read for everything showing", theme::dim());
+            self.note("everything showing has been cued from its words", theme::dim());
             return;
         }
-        self.auto_cue_tracks(&waiting, again);
+        self.quick_cue_tracks(&waiting);
+    }
+
+    /// Precise Cues from Words over what is showing: the tracks the recogniser
+    /// has not been over, or with shift all of them, instrumentals included.
+    fn precise_cue_showing(&mut self, again: bool) {
+        let waiting = self.acting_on(|track| again || !listened(track));
+        if waiting.is_empty() {
+            self.note("everything showing has been listened to", theme::dim());
+            return;
+        }
+        self.precise_cue_tracks(&waiting, again);
     }
 
     /// What a levelled track becomes. Split out of `collect` because the two
@@ -3641,11 +3857,13 @@ impl App {
         // reading is queued once, after the whole batch has been folded in,
         // rather than a job per track as each kit lands.
         let mut to_read: Vec<job::Transcribable> = Vec::new();
-        // Tracks whose stem landed on words they already had. See the
-        // `Separated` arm below.
+        // Instrumentals whose stem landed after a lyrics server said so: cued
+        // from the arrangement rather than read. See the `Separated` arm.
         let mut to_cue: Vec<u32> = Vec::new();
-        // Lookups that found nothing and had no recogniser pass behind them.
+        // Lookups asked for on their own that found nothing.
         let mut unanswered = 0usize;
+        // Lookups inside Quick Cues from Lyrics File that found nothing.
+        let mut unfound = 0usize;
         // Whether anything timed a separation, so the settings are written
         // once at the end of the batch rather than once per track.
         let mut paced = false;
@@ -3995,20 +4213,26 @@ impl App {
                         paced = true;
                     }
                     if self.want_cues.remove(&id) {
-                        match (self.words_answered(id), vocals, record) {
-                            // Whether those words still need placing is the
-                            // question `auto_cue_tracks` already answers, so
-                            // it is left to answer it.
-                            (true, _, _) => to_cue.push(id),
-                            (false, Some(vocals), Some((_, mix))) => {
+                        // Listened to whatever words have arrived meanwhile,
+                        // because timing them is what Precise is for. Not an
+                        // instrumental, unless somebody held shift for it: a
+                        // lyrics server can say so while the stem renders,
+                        // and a recogniser handed one spends minutes writing
+                        // down things nobody sang (docs/cue-rules.md 1.4).
+                        let instrumental =
+                            self.library.get(id).is_some_and(|track| track.instrumental);
+                        let listen = self.listen_anyway.remove(&id) || !instrumental;
+                        match (listen, vocals, record) {
+                            (false, _, _) => to_cue.push(id),
+                            (true, Some(vocals), Some((_, mix))) => {
                                 to_read.push(job::Transcribable { id, mix, vocals })
                             }
-                            (false, None, _) => self.note(
+                            (true, None, _) => self.note(
                                 "the separation produced no vocal stem to read",
                                 theme::amber(),
                             ),
                             // A track that has left the collection since.
-                            (false, Some(_), None) => {}
+                            (true, Some(_), None) => {}
                         }
                     }
                     changed = true;
@@ -4022,66 +4246,12 @@ impl App {
                     }
                     changed = true;
                 }
-                Update::WordsLookedUp { id, found, verdict, then_read } => {
-                    use booth_cli::tag::lyrics::Verdict;
-                    match verdict {
-                        // Taken without asking. The track was identified by
-                        // its sound, or what was written down agrees with what
-                        // was heard — either way nothing here is a guess.
-                        Verdict::Keep => {
-                            if self.take_found_words(id, &found) {
-                                changed = true;
-                                self.save_words_beside(id);
-                            }
-                        }
-                        // Plausible and not certain. The one thing not to do
-                        // is write it in quietly: wrong words on a cue are
-                        // worse than no words, because they look right.
-                        Verdict::Ask => self.wondering.push(Wondering { id, found: *found }),
-                        Verdict::No => {}
-                    }
-                    // The recogniser pass this track would have had was held
-                    // back while the server was asked. Only words that are
-                    // settled *and timed* let it go: words a server had only
-                    // as text are this record's, and when they are sung is
-                    // the one thing the recogniser knows that the server did
-                    // not — see `take_heard_words`.
-                    let (timed, instrumental) = self
-                        .library
-                        .get(id)
-                        .map(|track| {
-                            // Not where lines share the line before's time:
-                            // those were not timed, and the stem is what can.
-                            let timed = verdict == Verdict::Keep
-                                && track
-                                    .lyrics
-                                    .iter()
-                                    .any(|line| line.start_ms > 0 || line.end_ms > 0)
-                                && !crate::library::stacked(&track.lyrics);
-                            (timed, track.instrumental)
-                        })
-                        .unwrap_or((false, false));
-                    if timed {
-                        // The words are this record's and the times are
-                        // another pressing's, so the stem still has something
-                        // to say about where they go.
-                        to_cue.push(id);
-                    }
-                    // Nothing settled it, so the slow way round after all —
-                    // but only where a recogniser pass was what this stood in
-                    // for. Reading the stem while the question is still open is
-                    // deliberate: somebody who answers "not this record" wants
-                    // the words that were sung, not an empty panel and another
-                    // wait.
-                    match (timed || instrumental, then_read) {
-                        (false, Some(reading)) => to_read.push(reading),
-                        // Asked for on its own and nothing came of it. Counted
-                        // rather than said one at a time, because a batch of
-                        // white labels is a batch of misses. Words taken
-                        // without times are not a miss: they wait for a stem.
-                        (false, None) if verdict != Verdict::Keep => unanswered += 1,
-                        _ => {}
-                    }
+                Update::WordsLookedUp { id, found, verdict, then } => {
+                    let answered = self.answered(id, *found, verdict, then);
+                    changed |= answered.changed;
+                    to_read.extend(answered.read);
+                    unanswered += usize::from(answered.unanswered);
+                    unfound += usize::from(answered.unfound);
                 }
                 Update::Transcribed { id, lyrics, confidence, language, sounds, words } => {
                     self.take_heard_words(id, lyrics, confidence, language, sounds, words);
@@ -4176,9 +4346,11 @@ impl App {
         if !to_read.is_empty() {
             self.read_words(to_read);
         }
-        if !to_cue.is_empty() {
-            changed |= self.auto_cue_tracks(&to_cue, false);
+        for id in &to_cue {
+            self.auto_cue(*id);
+            changed = true;
         }
+        self.say_unfound(unfound);
         if unanswered > 0 {
             self.note(
                 format!(
@@ -6904,30 +7076,64 @@ impl App {
             {
                 self.render_stems(again);
             }
-            let unread =
-                self.acting_on(|track| track.lyrics.is_empty() && !track.instrumental).len();
-            let (verb, count) = if again { ("Re-read", showing) } else { ("Words", unread) };
+            // The two ways to cue from the words, side by side because the
+            // choice between them is seconds against minutes a track — see
+            // docs/cue-rules.md 1. Named in full on the hover, which is the
+            // name the menus give them, because "Quick" alone does not say
+            // what it is quick at.
+            let count = match again {
+                true => showing,
+                false => self.acting_on(|track| !cued_from_words(track)).len(),
+            };
             if ui
-                .add_enabled(idle && count > 0, egui::Button::new(format!("{verb} {count}")))
+                .add_enabled(idle && count > 0, egui::Button::new(format!("Quick cues {count}")))
                 .on_hover_text(match again {
                     true => {
-                        "Read the vocal stem again and re-cue from what it says, replacing the \
-                         words each track is carrying"
+                        "Quick Cues from Lyrics File, again: re-cue every track from a lyric \
+                         file's times, replacing the hot cues each has"
                     }
                     false => {
-                        "Read the vocal stem and cue the hook, the drops and the phrases \
-                         \u{2014} rendering the stems first where there are none, or hold \
-                         shift to read ones already read again"
+                        "Quick Cues from Lyrics File: cue the hook, the drops and the lines from \
+                         the times a lyric file gives them \u{2014} one beside the track, or a \
+                         lyrics server's. Seconds a track; nothing is rendered or listened to. \
+                         Hold shift to re-cue tracks already cued"
                     }
                 })
                 .on_disabled_hover_text(match again {
-                    true => "Nothing is showing to read",
-                    false => "The words have been read for everything showing \u{2014} \
-                              hold shift to read them again",
+                    true => "Nothing is showing to cue",
+                    false => "Everything showing has been cued from its words \u{2014} hold \
+                              shift to cue it again",
                 })
                 .clicked()
             {
-                self.auto_cue_showing(again);
+                self.quick_cue_showing(again);
+            }
+            let count = match again {
+                true => showing,
+                false => self.acting_on(|track| !listened(track)).len(),
+            };
+            if ui
+                .add_enabled(idle && count > 0, egui::Button::new(format!("Precise cues {count}")))
+                .on_hover_text(match again {
+                    true => {
+                        "Precise Cues from Words, again: listen to every track's vocal stem, \
+                         instrumentals included, and re-cue from when each word is sung"
+                    }
+                    false => {
+                        "Precise Cues from Words: listen to the vocal stem for when every word \
+                         is sung, keep a lyric file's words where there is one, and cue from \
+                         that \u{2014} rendering the stems first where there are none. Minutes \
+                         a track. Hold shift to listen again to tracks already listened to"
+                    }
+                })
+                .on_disabled_hover_text(match again {
+                    true => "Nothing is showing to listen to",
+                    false => "Everything showing has been listened to \u{2014} hold shift to \
+                              listen again",
+                })
+                .clicked()
+            {
+                self.precise_cue_showing(again);
             }
             // The cheap half of the button before it, over a whole crate. A
             // lookup is seconds and one request where reading the words is a
@@ -7299,7 +7505,10 @@ impl App {
                     rows::Action::GuessGenre => Pending::GuessGenre(id),
                     rows::Action::Identify => Pending::Identify(id),
                     rows::Action::Separate => Pending::Separate(id),
-                    rows::Action::AutoCue => Pending::AutoCue(id),
+                    rows::Action::QuickCue => Pending::QuickCue(id),
+                    rows::Action::PreciseCue => {
+                        Pending::PreciseCue(id, ui.input(|i| i.modifiers.shift))
+                    }
                     rows::Action::CopyIn => Pending::Adopt(id),
                     rows::Action::Reveal => Pending::CopyPath(id),
                     rows::Action::RemoveFromPlaylist => {
@@ -7601,17 +7810,12 @@ impl App {
             {
                 self.pending.push(Pending::Level(vec![track.id]));
             }
-            if offer(
-                ui,
-                if track.lyrics.is_empty() {
-                    "Cue from the words"
-                } else {
-                    "Cue from the words again"
-                },
-                "Read the vocal stem, find the line it keeps coming back to, and cue that, \
-                 the drops and the phrases. Replaces the hot cues it has.",
-            ) {
-                self.pending.push(Pending::AutoCue(track.id));
+            if offer(ui, rows::QUICK_CUES, rows::Action::QuickCue.about()) {
+                self.pending.push(Pending::QuickCue(track.id));
+            }
+            if offer(ui, rows::PRECISE_CUES, rows::Action::PreciseCue.about()) {
+                let again = ui.input(|i| i.modifiers.shift);
+                self.pending.push(Pending::PreciseCue(track.id, again));
             }
             // Its own entry rather than only a step inside the one above,
             // because the two cost different things and somebody who knows
@@ -9051,7 +9255,8 @@ impl App {
                         .unwrap_or_default();
                     self.editing_words = Some(EditingWords { id, text });
                 }
-                Pending::AutoCue(id) => touched |= self.auto_cue_tracks(&[id], false),
+                Pending::QuickCue(id) => touched |= self.quick_cue_tracks(&[id]),
+                Pending::PreciseCue(id, again) => touched |= self.precise_cue_tracks(&[id], again),
                 Pending::CopyPath(id) => {
                     // A companion's path is its stems, not its parent's file:
                     // copying the mix's path off an acapella row would be a
@@ -9635,8 +9840,7 @@ impl App {
 
         let Some(track) = self.library.get_mut(id) else { return };
         let Some(cue) = track.cues.get(at) else { return };
-        let renamed =
-            renamed_for_the_words(cue, &track.cues, snapped, &track.lyrics, &track.sounds);
+        let renamed = renamed_for_the_words(cue, snapped, &track.lyrics, &track.sounds);
         let Some(cue) = track.cues.get_mut(at) else { return };
         cue.move_to(snapped);
         if let Some(label) = renamed {
@@ -13748,10 +13952,11 @@ impl App {
                 if for_cues {
                     ui.label(
                         RichText::new(
-                            "Cueing from the words means reading them off an isolated vocal, \
-                             and none of these have one yet. So the words come after a \
-                             separation each \u{2014} which is the slow part of this program, \
-                             and the part nothing else here waits on.",
+                            "Precise Cues from Words listens to an isolated vocal, and none of \
+                             these have one yet. So the words come after a separation each \
+                             \u{2014} which is the slow part of this program, and the part \
+                             nothing else here waits on. Quick Cues from Lyrics File needs no \
+                             stems.",
                         )
                         .color(theme::text())
                         .size(theme::SMALL),
@@ -13790,8 +13995,8 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Paid once per track: the words are kept once they have been read, \
-                             and cueing from them again after that costs nothing.",
+                            "Paid once per track: the stems are kept, and once the words have \
+                             been heard Quick Cues re-cue from them for nothing.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -15741,28 +15946,34 @@ fn drop_spans(
         .collect()
 }
 
-/// What deciding the hook's two buttons needs to know about the record.
+/// What deciding the lines' buttons needs to know about the record.
 struct Hook<'a> {
     /// Where the drops are — see [`drop_spans`].
     drops: &'a [(u32, u32)],
     /// Where the main drop starts: button D.
     main_drop: Option<u32>,
+    /// Where the main break starts: button B.
+    main_break: Option<u32>,
 }
 
-/// Give each line's button to the airing that places best.
+/// Give each line's button to the airing that places best: rule 10.4 of
+/// `docs/cue-rules.md`.
 ///
-/// `moments()` puts the hook and the refrains where they first land and makes
-/// every later airing a return, a marker. The button goes instead to the
-/// airing `place::best_airing` picks, and the first airing takes that airing's
-/// place as the return — the two swap times, so the markers are where they
-/// were and only the button moves.
+/// `moments()` puts each repeated line where it first lands and makes every
+/// later airing a return, a marker. The button goes instead to the airing
+/// `place::best_airing` picks, and the first airing takes that airing's place
+/// as the return — the two swap times, so the markers are where they were and
+/// only the button moves.
 ///
-/// The hook's button, A, goes to the airing that places best outside a drop:
-/// the hook as the room sings it over the verse or the build, where the drop
-/// is D's. A hook sung only in drops has A on its first airing not within two
-/// bars of D, so that the two are two places. The second line's, C, and the
-/// other lines', go to whichever of all their airings places best. The hook
-/// sung in a drop is a marker, as every airing but a line's best is.
+/// A line the main break or the main drop lands on is that button's — see
+/// `cues::points_to` — and has no button of its own to place. Of the rest, the
+/// highest-ranked is A's, whichever line of the record that is, and A goes to
+/// the airing that places best outside a drop: the line as the room sings it
+/// over the verse or the build, where the drop is D's. A line sung only in
+/// drops has A on its first airing not within two bars of B or D, so that the
+/// two are two places. Every other line's button goes to whichever of its
+/// airings places best, passing over any within two bars of B or D, which the
+/// crowding rule would take the button from.
 fn cued_airings(
     mut moments: Vec<booth_cli::transcribe::Moment>,
     words: &booth_cli::transcribe::Transcript,
@@ -15775,14 +15986,49 @@ fn cued_airings(
     use booth_cli::analysis::place::{self, beats_between, BEATS_PER_BAR};
     use booth_cli::transcribe::MomentKind;
     let in_a_drop = |at: u32| hook.drops.iter().any(|&(from, to)| (from..to).contains(&at));
-    let bars_from_d = |at: u32| match hook.main_drop {
-        Some(d) => beats_between(grid, d.min(at), d.max(at))
-            .map(|beats| beats / BEATS_PER_BAR as f32)
-            .unwrap_or(f32::MAX),
-        None => f32::MAX,
+    let mains: Vec<u32> = [hook.main_break, hook.main_drop].into_iter().flatten().collect();
+    let clear_of_the_mains = |at: u32| {
+        mains.iter().all(|&main| {
+            beats_between(grid, main.min(at), main.max(at))
+                .is_none_or(|beats| beats >= (cues::APART_BARS * BEATS_PER_BAR) as f32)
+        })
     };
+    // Ranked from where each airing's singing starts, so that an airing whose
+    // lyric time is late is judged where it is sung.
+    let begun = |at: &u32| heard_start(*at, words, sung);
+    let rank_of = |first: u32| {
+        moments
+            .iter()
+            .find(|moment| {
+                moment.time_ms == first
+                    && matches!(
+                        moment.kind,
+                        MomentKind::Hook | MomentKind::SecondLine | MomentKind::Refrain
+                    )
+            })
+            .and_then(|moment| moment.rank)
+    };
+    let repeated = words.repeated();
+    // The lines B and D land on, and so the line A is for: the best of the
+    // rest. Worked out before any button moves, from every airing.
+    let theirs: Vec<usize> = repeated
+        .iter()
+        .filter(|refrain| {
+            refrain.at.iter().any(|at| {
+                let at = begun(at);
+                mains.iter().any(|&main| cues::points_to(grid, main, at))
+            })
+        })
+        .filter_map(|refrain| rank_of(*refrain.at.first()?))
+        .collect();
+    let a_line = repeated
+        .iter()
+        .filter_map(|refrain| rank_of(*refrain.at.first()?))
+        .filter(|rank| !theirs.contains(rank))
+        .min();
+
     let mut chosen = Vec::new();
-    for refrain in words.repeated() {
+    for refrain in &repeated {
         let Some(&first) = refrain.at.first() else { continue };
         let button = moments.iter().position(|moment| {
             moment.time_ms == first
@@ -15792,25 +16038,22 @@ fn cued_airings(
                 )
         });
         let Some(button) = button else { continue };
-        let is_hook = moments[button].kind == MomentKind::Hook;
+        let rank = moments[button].rank;
+        if rank.is_some_and(|rank| theirs.contains(&rank)) {
+            continue;
+        }
+        let is_a = rank.is_some() && rank == a_line;
         let text = moments[button].text.clone();
-        // Ranked from where each airing's singing starts, so that an airing
-        // whose lyric time is late is judged where it is sung.
-        let begun = |at: &u32| heard_start(*at, words, sung);
-        let outside: Vec<u32> =
-            refrain.at.iter().copied().filter(|at| !in_a_drop(begun(at))).collect();
-        let running: Vec<u32> = match (is_hook, outside.is_empty()) {
-            (true, false) => outside,
-            // Only ever sung in a drop: the first airing clear of D.
-            (true, true) => refrain
-                .at
-                .iter()
-                .copied()
-                .find(|at| bars_from_d(begun(at)) >= cues::APART_BARS as f32)
-                .or(Some(first))
-                .into_iter()
-                .collect(),
-            (false, _) => refrain.at.clone(),
+        let clear: Vec<u32> =
+            refrain.at.iter().copied().filter(|at| clear_of_the_mains(begun(at))).collect();
+        let outside: Vec<u32> = clear.iter().copied().filter(|at| !in_a_drop(begun(at))).collect();
+        let running: Vec<u32> = match (is_a, outside.is_empty(), clear.is_empty()) {
+            (true, false, _) => outside,
+            // Only ever sung in a drop: the first airing clear of B and D.
+            (true, true, false) => vec![clear[0]],
+            (true, true, true) => vec![first],
+            (false, _, false) => clear,
+            (false, _, true) => refrain.at.clone(),
         };
         let begins: Vec<u32> = running.iter().map(begun).collect();
         let Some((which, placed)) = place::best_airing(&begins, grid, sung, sections) else {
@@ -16224,73 +16467,56 @@ fn drag_cues(cues: &mut [crate::library::CueMark], from: u32, to: u32, within: u
 /// What a cue named for what is sung is called once it has moved to `at_ms`,
 /// if that is different.
 ///
-/// A cue placed from the words is named for them — the line itself on a hot
-/// cue, `V2` and the line on a memory cue — and the name is about a moment.
-/// Dragged onto another line, or along to another word of its own, it was
-/// naming words it no longer plays into. So it takes the words it lands on:
-/// the whole line, from in front of it or on its first word, or the rest of the
-/// line from the word it is now on, which is what pressing it plays.
+/// A cue placed from the words is named for them — the line itself, on a hot
+/// cue and a memory cue alike — and the name is about a moment. Dragged onto
+/// another line, or along to another word of its own, it was naming words it
+/// no longer plays into. So it takes the words it lands on: the whole line,
+/// from in front of it or on its first word, or the rest of the line from the
+/// word it is now on, which is what pressing it plays.
 ///
 /// A cue not named for words keeps its name: "Drop 1" is the arrangement's or
-/// somebody's own. So does one moved to where nothing is sung, whose words are
-/// still the nearest thing to what it is for.
+/// somebody's own, and so are Start, End and "Vocal 2", which a line can end
+/// on the same word as. So does one moved to where nothing is sung, whose
+/// words are still the nearest thing to what it is for.
 fn renamed_for_the_words(
     cue: &crate::library::CueMark,
-    cues: &[crate::library::CueMark],
     at_ms: u32,
     lyrics: &[crate::library::Lyric],
     sounds: &[(u32, u32)],
 ) -> Option<String> {
-    let memory = cue.letter == 0;
-    let (number, said) = match memory {
-        true => verse_numbered(&cue.label)?,
-        false => (0, cue.label.trim()),
-    };
-    // What a hot cue is for, where it is not for a line: "drop", "hook". A
-    // line can end on the same word — "let the beat drop" — and the cue is
+    let label = cue.label.trim();
+    // A memory cue named before markers were the words alone, "V2 Get Down",
+    // is named for the words after the number.
+    let said = verse_numbered(label).map_or(label, |(_, said)| said);
+    // What a cue is for, where it is not for a line: "drop", "hook", "Start".
+    // A line can end on the same word — "let the beat drop" — and the cue is
     // still the arrangement's.
-    if !memory && (marks_a_section(said) || REASONS.contains(&said)) {
+    if marks_a_section(said) || REASONS.contains(&said) || not_a_line(said) {
         return None;
     }
     // Named for the words if what it says is a line, or the end of one, which
     // is what a cue moved along a line before is called.
-    let was = lyrics.iter().find(|line| ends_with_words(&line.text, said))?;
+    lyrics.iter().find(|line| ends_with_words(&line.text, said))?;
     let (line, from) = words_at(lyrics, sounds, at_ms)?;
     let now = line.text.split_whitespace().skip(from).collect::<Vec<_>>().join(" ");
-    if plain_words(&now) == plain_words(said) {
-        return None;
-    }
-    if !memory {
-        return Some(now);
-    }
-    // The verse number says which of the record's lines this is: kept on the
-    // same line, the one another marker already gives the new line, or the
-    // next one free.
-    let number = match plain_words(&was.text) == plain_words(&line.text) {
-        true => number,
-        false => cues
-            .iter()
-            .filter(|other| other.letter == 0)
-            .filter_map(|other| verse_numbered(&other.label))
-            .find(|(_, other)| ends_with_words(&line.text, other))
-            .map(|(number, _)| number)
-            .unwrap_or_else(|| {
-                1 + cues
-                    .iter()
-                    .filter_map(|other| verse_numbered(&other.label).map(|(number, _)| number))
-                    .max()
-                    .unwrap_or(0)
-            }),
-    };
-    Some(format!("V{number} {now}"))
+    (plain_words(&now) != plain_words(label)).then_some(now)
 }
 
 /// What the analysis calls a hot cue that is not for a line, besides the
 /// sections: see `booth_cli::analysis::cues::Reason::label`.
 const REASONS: [&str; 5] = ["vocal", "hook", "refrain", "line", "instrumental"];
 
+/// Whether a memory cue's name is one the analysis gives a moment that is not
+/// a line: see `booth_cli::analysis::cues::memory_cues`.
+fn not_a_line(label: &str) -> bool {
+    let named = label.split(" \u{b7} ").next().unwrap_or(label);
+    matches!(named, "Start" | "End" | "Instrumental")
+        || named.strip_prefix("Vocal ").is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
 /// A memory cue's name split into its verse number and its words, `V2 Get
-/// Down` into 2 and "Get Down", or `None` for any other name.
+/// Down` into 2 and "Get Down", or `None` for any other name. Markers were
+/// named like that before they were the words alone.
 fn verse_numbered(label: &str) -> Option<(usize, &str)> {
     let (number, said) = label.trim().split_once(' ')?;
     let number = number.strip_prefix('V')?.parse().ok()?;
@@ -18189,16 +18415,16 @@ mod tests {
                 // was there already says nothing; a new one is named once.
                 let words =
                     heard(&[(40_000, "hold me closer now"), (100_000, "hold me closer now")]);
-                let before = [cue(0, 0, "Start"), cue(0, 40_000, "V1 hold me closer now")];
+                let before = [cue(0, 0, "Start"), cue(0, 40_000, "hold me closer now")];
                 let after = [
                     cue(0, 0, "Start"),
-                    cue(0, 40_000, "V1 hold me closer now"),
-                    cue(0, 100_000, "V1 hold me closer now"),
+                    cue(0, 40_000, "hold me closer now"),
+                    cue(0, 100_000, "hold me closer now"),
                     cue(1, 40_000, "hold me closer now"),
                 ];
                 let said = what_the_words_decided(&words, &before, &after, &[], &[], &[]);
                 assert!(
-                    said.iter().any(|line| line == "\u{2022} 1:40.00 V1 hold me closer now"),
+                    said.iter().any(|line| line == "\u{2022} 1:40.00 hold me closer now"),
                     "{said:#?}"
                 );
                 assert!(
@@ -18410,8 +18636,8 @@ mod tests {
                 // within a couple of seconds of it and the stretch has none
                 // by definition, so those two say no words. The hook is A,
                 // and so first, though it is last in the record. There is no
-                // break, and the hook's one airing in the drop is four bars
-                // from D, so B and C say why they are empty.
+                // break, so B says why it is empty. No second line comes
+                // round, so C takes the instrumental stretch (rule 6.6).
                 let (mut app, id) = sung(
                     "cue-points",
                     &[
@@ -18429,9 +18655,9 @@ mod tests {
                     [
                         "A:  hook         - 02:40.00 -  81/1 - \u{201c}hold me closer now\u{201d}",
                         "B:  \u{2014}            - no break",
-                        "C:  \u{2014}            - no second line comes round",
+                        "C:  instrumental - 01:44.00 -  53/1",
                         "D:  drop         - 00:32.00 -  17/1",
-                        "E:  line         - 00:20.00 -  11/1 - \u{201c}walking through the city at night\u{201d}",
+                        "E:  vocal        - 00:20.00 -  11/1 - \u{201c}walking through the city at night\u{201d}",
                     ],
                     "{said:#?}"
                 );
@@ -18619,7 +18845,7 @@ mod tests {
                 // arrangement analysis put its own drop. The hook sung at
                 // 1:40 is outside it and is A; sung at 2:40, twenty bars
                 // into it, it is a marker, and C, with no second line on the
-                // record, is empty.
+                // record, takes the instrumental stretch after it (rule 6.6).
                 let (mut app, id) = sung(
                     "hook-in-a-drop",
                     &[
@@ -18634,7 +18860,7 @@ mod tests {
                     |n: u8| cues.iter().find(|cue| cue.letter == n).map(|cue| cue.time_ms);
                 assert_eq!(lettered(4), Some(120_000), "{cues:?}");
                 assert_eq!(lettered(1), Some(100_000), "{cues:?}");
-                assert_eq!(lettered(3), None, "{cues:?}");
+                assert_eq!(lettered(3), Some(168_000), "{cues:?}");
                 assert!(
                     cues.iter().any(|cue| cue.letter == 0
                         && (159_000..161_000).contains(&cue.time_ms)
@@ -18782,7 +19008,7 @@ mod tests {
                 };
                 app.rebuild();
 
-                app.auto_cue_tracks(&[first, second], false);
+                app.precise_cue_tracks(&[first, second], false);
 
                 let ahead = app.stems_ahead.as_ref().expect("the batch started unannounced");
                 assert_eq!(ahead.tracks.len(), 2);
@@ -18794,20 +19020,20 @@ mod tests {
             #[test]
             fn a_track_known_to_have_no_singing_is_not_paid_for_twice() {
                 // An empty transcript off a stem that was listened to is a
-                // real answer, and without keeping it every press of Words
-                // bought the same minutes again.
+                // real answer, and without keeping it every press of Precise
+                // Cues bought the same minutes again.
                 let (mut app, id) = sung("instrumental", &[]);
                 app.library.get_mut(id).unwrap().stems.vocals =
                     Some(app.library_path.with_file_name("track-vocals.wav"));
                 app.library.get_mut(id).unwrap().instrumental = true;
                 app.rebuild();
 
-                app.auto_cue_tracks(&[id], false);
+                assert!(app.precise_cue_tracks(&[id], false), "it was not cued at all");
                 assert!(!app.running(), "an instrumental went back to the recogniser");
 
                 // Holding shift still asks, because a better recogniser is
                 // exactly the reason to doubt the old answer.
-                app.auto_cue_tracks(&[id], true);
+                app.precise_cue_tracks(&[id], true);
                 assert!(app.running(), "asking again should still be possible");
             }
 
@@ -18822,7 +19048,7 @@ mod tests {
                 let id = app.library.add(&path);
                 app.rebuild();
 
-                app.auto_cue_tracks(&[id], false);
+                app.precise_cue_tracks(&[id], false);
 
                 assert!(app.library.get(id).unwrap().instrumental, "the name was not believed");
                 assert!(app.stems_ahead.is_none(), "it asked to separate an instrumental");
@@ -18830,27 +19056,35 @@ mod tests {
             }
 
             #[test]
-            fn reading_the_words_again_goes_back_to_the_recogniser() {
-                // Without this a track that has already been read is re-cued
-                // from the words it is carrying, which is the right answer
-                // right up until the recogniser or the placing has improved —
-                // and then it is the one answer that cannot be got past.
+            fn precise_cues_listen_even_where_the_words_are_already_known() {
+                // docs/cue-rules.md 1.2.2: when the words are sung on this
+                // pressing is what Precise is for, and the words a track is
+                // carrying cannot say.
                 let (mut app, id) = sung("re-read", &[(40_100, "get down")]);
                 app.library.get_mut(id).unwrap().stems.vocals =
                     Some(app.library_path.with_file_name("track-vocals.wav"));
                 app.rebuild();
 
-                assert!(
-                    app.auto_cue_tracks(&[id], false),
-                    "the words it has should be cued without a job"
-                );
-                assert!(!app.running(), "nothing should have been queued for that");
-
-                app.auto_cue_tracks(&[id], true);
-                assert!(app.running(), "asking again did not go back to the recogniser");
+                app.precise_cue_tracks(&[id], false);
+                assert!(app.running(), "the words it had were cued without listening");
                 // And the words it had are still there until new ones arrive,
                 // so a read that cannot start has cost nothing.
                 assert_eq!(app.library.get(id).unwrap().lyrics.len(), 1);
+            }
+
+            #[test]
+            fn quick_cues_render_nothing_and_listen_to_nothing() {
+                // docs/cue-rules.md 1.1: seconds a track. No stem, no name to
+                // ask a server under and no file beside it, so the track is
+                // cued from the words it already has, here and now.
+                let (mut app, id) = sung("quick", &[(40_100, "get down"), (100_100, "get down")]);
+                app.library.get_mut(id).unwrap().stems.vocals = None;
+                app.rebuild();
+
+                assert!(app.quick_cue_tracks(&[id]), "it was not cued");
+                assert!(!app.running(), "something was queued");
+                assert!(app.stems_ahead.is_none() && app.want_cues.is_empty());
+                assert!(labels(&app, id).iter().any(|label| label == "get down"));
             }
 
             #[test]
@@ -18858,7 +19092,7 @@ mod tests {
                 // A few minutes, asked for by clicking on one record. A sheet
                 // in front of every one of those is worse than no sheet.
                 let (mut app, id) = sung("single", &[]);
-                app.auto_cue_tracks(&[id], false);
+                app.precise_cue_tracks(&[id], false);
                 assert!(app.stems_ahead.is_none());
             }
 
@@ -18873,15 +19107,15 @@ mod tests {
                 app.rebuild();
                 app.config.warn_before_stems = false;
 
-                app.auto_cue_tracks(&[first, second], false);
+                app.precise_cue_tracks(&[first, second], false);
                 assert!(app.stems_ahead.is_none());
                 assert_eq!(app.want_cues.len(), 2, "both should be cued once their stems land");
             }
 
             #[test]
             fn every_landing_of_a_line_is_marked_with_the_whole_of_it() {
-                // A CDJ-3000X shows the whole comment, so there is no reason
-                // to make somebody in a booth remember what V1 was.
+                // A CDJ-3000X shows the whole comment, and the words are all
+                // a marker on a line says: rule 2.3.2 of docs/cue-rules.md.
                 let (mut app, id) = sung(
                     "verses",
                     &[
@@ -18902,11 +19136,11 @@ mod tests {
                     .collect();
 
                 assert_eq!(
-                    marks.iter().filter(|mark| *mark == "V1 everybody in the room").count(),
+                    marks.iter().filter(|mark| *mark == "everybody in the room").count(),
                     3,
                     "{marks:?}"
                 );
-                assert!(!marks.iter().any(|mark| *mark == "V1"), "{marks:?}");
+                assert!(!marks.iter().any(|mark| mark.starts_with('V')), "{marks:?}");
             }
 
             #[test]
@@ -18914,11 +19148,13 @@ mod tests {
                 // It takes a spare button, because a track that repeats
                 // nothing has nothing better to put there — but not the
                 // hook's colour, which on a waveform is a promise that the
-                // room is about to sing.
+                // room is about to sing. The line under test is the second:
+                // the first is where the voice comes in, which has a colour
+                // of its own (docs/cue-rules.md 3.4).
                 use booth_cli::analysis::cues::Reason;
                 let (mut app, id) = sung(
                     "once",
-                    &[(20_000, "walking through the city at night"), (60_000, "and then home")],
+                    &[(20_000, "and then home"), (60_000, "walking through the city at night")],
                 );
                 app.auto_cue(id);
 
@@ -18960,6 +19196,24 @@ mod tests {
                 assert_eq!(marks.first(), Some(&"Start"));
                 assert!(marks.contains(&"Drop 1 \u{b7} 16 bars"), "{marks:?}");
                 assert_eq!(marks.last(), Some(&"End"), "{marks:?}");
+            }
+
+            #[test]
+            fn the_end_marker_is_where_the_sound_stops_and_without_a_picture_where_the_file_does() {
+                // Playing at a steady level for the first 200 s of the 300 the
+                // file runs, and silent after: rule 2.2 of docs/cue-rules.md.
+                let (mut app, id) = sung("end", &[]);
+                let mut bands = vec![[60u8, 100, 100]; 200 * 150];
+                bands.resize(300 * 150, [0, 0, 0]);
+                app.auto_cue_from(id, Some(bands.as_flattened()), None);
+                let end = |app: &App| {
+                    let cues = &app.library.get(id).unwrap().cues;
+                    cues.iter().find(|cue| cue.letter == 0 && cue.label == "End").map(|c| c.time_ms)
+                };
+                assert_eq!(end(&app), Some(200_000));
+
+                app.auto_cue_from(id, None, None);
+                assert_eq!(end(&app), Some(300_000));
             }
 
             #[test]
@@ -19056,30 +19310,32 @@ mod tests {
             }
 
             #[test]
-            fn a_marker_dragged_onto_a_line_another_marker_names_takes_that_ones_verse_number() {
+            fn a_marker_dragged_onto_another_line_is_named_by_that_lines_words() {
                 let (mut app, id) = sung(
-                    "verse numbers",
+                    "markers",
                     &[
                         (40_000, "hold me closer now"),
                         (60_000, "nothing here but us"),
-                        (80_000, "hold me closer now"),
                         (100_000, "one more time tonight"),
                     ],
                 );
-                let track = app.library.get_mut(id).unwrap();
-                track.cues.push(CueMark {
-                    letter: 0,
-                    time_ms: 40_000,
-                    label: "V1 hold me closer now".into(),
-                    color: [0; 3],
-                    loop_end_ms: None,
-                });
-                let label = dragged(&mut app, id, 0, 60_000, "V2 nothing here but us", 80_000);
-                assert_eq!(label, "V1 hold me closer now");
+                let label = dragged(&mut app, id, 0, 60_000, "nothing here but us", 100_000);
+                assert_eq!(label, "one more time tonight");
 
-                // Onto a line no marker names, the next number free.
-                let label = dragged(&mut app, id, 0, 60_000, "V2 nothing here but us", 100_000);
-                assert_eq!(label, "V3 one more time tonight");
+                // One named the way markers were before, with a verse number,
+                // comes out named the way they are now.
+                let label = dragged(&mut app, id, 0, 60_000, "V2 nothing here but us", 40_000);
+                assert_eq!(label, "hold me closer now");
+            }
+
+            #[test]
+            fn start_end_and_a_vocal_the_mix_found_keep_their_names_on_a_line_ending_the_same() {
+                let (mut app, id) = sung("names", &[(40_000, "right from the start")]);
+                assert_eq!(dragged(&mut app, id, 0, 30_000, "Start", 40_000), "Start");
+                let (mut app, id) = sung("names", &[(40_000, "this is the end")]);
+                assert_eq!(dragged(&mut app, id, 0, 30_000, "End", 40_000), "End");
+                let (mut app, id) = sung("names", &[(40_000, "a vocal 1")]);
+                assert_eq!(dragged(&mut app, id, 0, 30_000, "Vocal 1", 40_000), "Vocal 1");
             }
 
             #[test]
@@ -19133,7 +19389,7 @@ mod tests {
                     &[(40_100, "hold me closer now"), (100_100, "hold me closer now")],
                 );
                 let acapella = crate::library::companion_id(id, Role::Vocals);
-                assert!(app.auto_cue_tracks(&[acapella], false), "the row did nothing");
+                assert!(app.quick_cue_tracks(&[acapella]), "the row did nothing");
 
                 let placed = labels(&app, id);
                 assert!(placed.iter().any(|label| label == "hold me closer now"), "{placed:?}");
@@ -19144,7 +19400,7 @@ mod tests {
                 let (mut app, id) = sung("render", &[]);
                 app.config.whisper.model = "/models/ggml-base.en.bin".into();
 
-                assert!(!app.auto_cue_tracks(&[id], false), "nothing can be cued yet");
+                assert!(!app.precise_cue_tracks(&[id], false), "nothing can be cued yet");
                 assert!(
                     app.want_cues.contains(&id),
                     "the track was not remembered, so its words will never be read"
@@ -19283,22 +19539,26 @@ mod tests {
                 }
 
                 #[test]
-                fn words_without_times_are_read_for_their_times_rather_than_placed() {
-                    // A realignment moves a line by the time on it, so a dozen
-                    // lines at zero would all land on the first word sung. The
-                    // recogniser is the thing that can give them times.
+                fn written_words_without_times_are_timed_by_precise_cues_and_not_replaced() {
+                    // docs/cue-rules.md 1.2.1: the words a track already has
+                    // written down are the ones the recogniser times, so
+                    // nobody is asked for others first.
                     let (mut app, id) = sung("untimed-plan", &[]);
                     assert!(app.take_found_words(id, &plain(&["Drei, vier", "Jetzt gehn wir ab"])));
                     let track = app.library.get_mut(id).unwrap();
                     track.stems.vocals = Some(track.path.with_extension("vocals.wav"));
+                    track.artist = "Spider Murphy Gang".into();
+                    track.title = "Skandal im Sperrbezirk".into();
 
-                    let plan = app.words_plan(&[id], false);
+                    let plan = app.precise_plan(&[id], false);
                     assert_eq!(
                         plan.reading.iter().map(|read| read.id).collect::<Vec<_>>(),
                         [id],
                         "untimed words were not sent to the recogniser"
                     );
-                    assert!(plan.placing.is_empty(), "untimed lines were sent to be placed");
+                    assert!(plan.asking.is_empty(), "a server was asked for words it had");
+                    // Nor does Quick replace them: somebody wrote them down.
+                    assert_eq!(app.quick_plan(&[id]).now, [id]);
                 }
 
                 #[test]
@@ -19321,26 +19581,48 @@ mod tests {
                 }
 
                 #[test]
-                fn words_placed_before_the_singing_was_kept_go_back_to_the_stem_once_for_it() {
-                    // A collection from before: the words are placed, the stem
-                    // is there, and nothing says where the singing is. One
-                    // decode, the same one that placed the words, and then
-                    // never again.
-                    let (mut app, id) = sung("remeasure", &[(40_000, "hold me closer now")]);
-                    {
-                        let track = app.library.get_mut(id).unwrap();
-                        track.stems.vocals = Some(track.path.with_extension("vocals.wav"));
-                        track.lyrics_aligned = true;
-                        track.sounds.clear();
-                    }
-                    let plan = app.words_plan(&[id], false);
-                    assert_eq!(plan.placing.iter().map(|p| p.id).collect::<Vec<_>>(), [id]);
-                    assert!(plan.reading.is_empty() && plan.known.is_empty());
+                fn quick_cues_take_a_synced_file_beside_the_track_at_its_own_times() {
+                    // docs/cue-rules.md 1.1.3: as the file gives them, even
+                    // with a stem there to check them against. Checking is
+                    // Precise's.
+                    let (mut app, id) = sung("as-filed", &[]);
+                    let path = app.library.get(id).unwrap().path.clone();
+                    std::fs::write(
+                        path.with_extension("lrc"),
+                        "[00:40.10]hold me closer now\n[01:40.10]hold me closer now\n\
+                         [02:40.10]hold me closer now\n",
+                    )
+                    .unwrap();
+                    app.library.get_mut(id).unwrap().stems.vocals =
+                        Some(path.with_extension("vocals.wav"));
 
-                    app.library.get_mut(id).unwrap().sounds = vec![(40_000, 42_000)];
-                    let plan = app.words_plan(&[id], false);
-                    assert_eq!(plan.known, [id]);
-                    assert!(plan.placing.is_empty());
+                    assert!(app.quick_cue_tracks(&[id]), "the file was not cued from");
+                    assert!(!app.running(), "something was queued to place or read them");
+                    let track = app.library.get(id).unwrap();
+                    assert_eq!(track.words_from, WordsFrom::Beside);
+                    assert_eq!(
+                        track.lyrics.iter().map(|line| line.start_ms).collect::<Vec<_>>(),
+                        [40_100, 100_100, 160_100]
+                    );
+                    assert!(
+                        track
+                            .cues
+                            .iter()
+                            .any(|cue| cue.letter != 0 && cue.label == "hold me closer now"),
+                        "{:?}",
+                        track.cues
+                    );
+                }
+
+                #[test]
+                fn quick_cues_use_written_timed_words_as_they_are_without_looking() {
+                    // docs/cue-rules.md 1.1.1, words timed by an earlier
+                    // Precise pass among them.
+                    let (mut app, id) = read_already("timed-already");
+                    app.library.get_mut(id).unwrap().words_from = WordsFrom::Server;
+                    let plan = app.quick_plan(&[id]);
+                    assert_eq!(plan.now, [id]);
+                    assert!(plan.asking.is_empty() && plan.beside.is_empty());
                 }
 
                 #[test]
@@ -19406,22 +19688,7 @@ mod tests {
                     // Which is the row that earns the lookup its place: one
                     // request against a separation and a recogniser pass that
                     // end in "nothing was sung".
-                    assert!(app.words_answered(id));
-                }
-
-                #[test]
-                fn a_stem_landing_on_words_nobody_guessed_is_for_placing_them_not_reading_over() {
-                    let (mut app, id) = sung("answered", &[(40_000, "hold me closer now")]);
-                    app.library.get_mut(id).unwrap().words_from = WordsFrom::Recogniser;
-                    // Read off a stem, so a stem is worth another pass: that
-                    // is what asking again means.
-                    assert!(!app.words_answered(id));
-
-                    app.library.get_mut(id).unwrap().words_from = WordsFrom::Server;
-                    assert!(
-                        app.words_answered(id),
-                        "a recogniser would have written over words somebody wrote down"
-                    );
+                    assert_eq!(app.precise_plan(&[id], false).now, [id]);
                 }
 
                 #[test]
@@ -19441,9 +19708,10 @@ mod tests {
                     assert_eq!(track.lyrics[0].start_ms, 40_000);
                     assert_eq!(track.lyrics[1].start_ms, 100_000);
                     assert_eq!(track.words_from, WordsFrom::ByHand);
-                    // Typing the words in is the last word on them: nothing
-                    // reads them off the stem again on its own.
-                    assert!(app.words_answered(id));
+                    // Typing the words in is the last word on them: Quick cues
+                    // them where they are, and Precise times them rather than
+                    // looking for others.
+                    assert!(written_down(track));
                 }
 
                 #[test]
@@ -19520,9 +19788,9 @@ mod tests {
                     track.artist.clear();
                     app.rebuild();
 
-                    let plan = app.words_plan(&[id], false);
+                    let plan = app.precise_plan(&[id], false);
                     assert_eq!(plan.reading.iter().map(|read| read.id).collect::<Vec<_>>(), [id]);
-                    assert!(plan.known.is_empty(), "cued from the stacked times as they stood");
+                    assert!(plan.now.is_empty(), "cued from the stacked times as they stood");
                 }
 
                 #[test]
@@ -19592,15 +19860,13 @@ mod tests {
                 }
 
                 #[test]
-                fn re_reading_a_track_asks_the_server_before_the_recogniser() {
-                    // The case this is for: somebody has looked at the words
-                    // on screen, seen that they are wrong, and asked for them
-                    // again. A track that already has a stem went straight to
-                    // the recogniser, which is the one thing already known not
-                    // to have worked — so the lookup never ran on the pass
-                    // where it was most wanted.
+                fn precise_cues_ask_the_server_before_the_recogniser_where_the_words_were_heard() {
+                    // Words the recogniser heard are not written words, so
+                    // there is nothing for it to time yet. A track that
+                    // already had a stem went straight to it, and the lookup
+                    // never ran on the pass where it was most wanted.
                     let (mut app, id) = read_already("re-read");
-                    let plan = app.words_plan(&[id], true);
+                    let plan = app.precise_plan(&[id], true);
 
                     assert_eq!(
                         plan.asking.iter().map(|ask| ask.id).collect::<Vec<_>>(),
@@ -19621,7 +19887,7 @@ mod tests {
                     app.library.get_mut(id).unwrap().lyrics.clear();
                     app.rebuild();
 
-                    let plan = app.words_plan(&[id], false);
+                    let plan = app.precise_plan(&[id], false);
                     assert_eq!(plan.asking.len(), 1, "nothing was asked about");
                     assert!(plan.reading.is_empty());
                 }
@@ -19636,7 +19902,7 @@ mod tests {
                     track.artist.clear();
                     app.rebuild();
 
-                    let plan = app.words_plan(&[id], true);
+                    let plan = app.precise_plan(&[id], true);
                     assert!(plan.asking.is_empty(), "a nameless track was looked up");
                     assert_eq!(
                         plan.reading.iter().map(|read| read.id).collect::<Vec<_>>(),
@@ -19653,12 +19919,13 @@ mod tests {
                     track.lyrics.clear();
                     app.rebuild();
 
-                    let plan = app.words_plan(&[id], false);
+                    let plan = app.precise_plan(&[id], false);
                     assert_eq!(plan.asking.len(), 1);
-                    // Still separated: the words may come back needing placing
-                    // against this pressing, and there is nothing to place
-                    // them against until the stem exists.
+                    // Still separated: whatever comes back is timed by what
+                    // is heard on the stem, and the separation queued behind
+                    // the lookup is what reads it.
                     assert_eq!(plan.rendering, [id]);
+                    assert_eq!(plan.asking[0].then, job::Then::Nothing);
                 }
 
                 #[test]
@@ -19674,23 +19941,76 @@ mod tests {
                     assert_eq!(asking.len(), 1);
                     assert_eq!(asking[0].id, id);
                     assert_eq!(asking[0].artist, "Falco");
-                    assert!(
-                        asking[0].then_read.is_none(),
+                    assert_eq!(
+                        asking[0].then,
+                        job::Then::Nothing,
                         "a lookup asked for on its own would have started a recogniser pass"
                     );
                 }
 
                 #[test]
-                fn a_lookup_inside_the_cueing_pass_owes_the_stem_it_stood_in_for() {
+                fn a_lookup_inside_precise_cues_owes_the_stem_it_was_held_back_for() {
                     let (mut app, id) = read_already("pass-lookup");
-                    let plan = app.words_plan(&[id], true);
+                    let plan = app.precise_plan(&[id], true);
 
                     assert_eq!(plan.asking.len(), 1);
                     assert!(
-                        plan.asking[0].then_read.is_some(),
+                        matches!(plan.asking[0].then, job::Then::Read(_)),
                         "the held-back recogniser pass was not carried with the request, so a \
                          track the server could not answer for would never be read at all"
                     );
+                }
+
+                #[test]
+                fn a_lookup_inside_quick_cues_owes_the_track_its_cues() {
+                    let (mut app, id) = read_already("quick-lookup");
+                    let plan = app.quick_plan(&[id]);
+                    assert_eq!(plan.asking.len(), 1);
+                    assert_eq!(plan.asking[0].then, job::Then::Cue);
+                }
+
+                #[test]
+                fn a_miss_inside_quick_cues_cues_the_track_from_what_it_had_and_says_so() {
+                    // docs/cue-rules.md 1.1.5.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = read_already("quick-miss");
+                    let answered = app.answered(id, Found::default(), Verdict::No, job::Then::Cue);
+                    assert!(answered.changed && answered.unfound, "{answered:?}");
+                    assert_eq!(answered.read, None, "Quick listened");
+                    assert!(labels(&app, id).iter().any(|label| label == "hold me closer now"));
+                }
+
+                #[test]
+                fn a_hit_inside_precise_cues_still_goes_to_the_recogniser_to_be_timed() {
+                    // docs/cue-rules.md 1.2.3: the server's words are kept and
+                    // the recogniser says when each is sung.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = read_already("precise-hit");
+                    let stem = job::Transcribable {
+                        id,
+                        mix: app.library.get(id).unwrap().path.clone(),
+                        vocals: app.library.get(id).unwrap().stems.vocals.clone().unwrap(),
+                    };
+                    let offered = found(&[(1_000, "drei, vier"), (9_000, "jetzt gehn wir ab")]);
+                    let answered =
+                        app.answered(id, offered, Verdict::Keep, job::Then::Read(stem.clone()));
+                    assert_eq!(answered.read, Some(stem), "the recogniser was let off");
+                    assert_eq!(app.library.get(id).unwrap().words_from, WordsFrom::Server);
+                }
+
+                #[test]
+                fn a_server_saying_instrumental_inside_precise_cues_spares_the_recogniser() {
+                    // docs/cue-rules.md 1.4.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = read_already("precise-instrumental");
+                    let stem = job::Transcribable {
+                        id,
+                        mix: app.library.get(id).unwrap().path.clone(),
+                        vocals: app.library.get(id).unwrap().stems.vocals.clone().unwrap(),
+                    };
+                    let offered = Found { instrumental: true, ..Found::default() };
+                    let answered = app.answered(id, offered, Verdict::Keep, job::Then::Read(stem));
+                    assert_eq!(answered.read, None);
                 }
 
                 #[test]
@@ -22254,7 +22574,7 @@ mod tests {
 
         #[test]
         fn the_strip_offers_a_lyrics_lookup_over_everything_showing() {
-            // The cheap half of "Words" on a whole crate: seconds and one
+            // The lookup on its own, on a whole crate: seconds and one
             // request a track, against a separation and a recogniser pass
             // each. A box that has never been prepared is worth asking about
             // before any of those minutes are spent.
@@ -22428,19 +22748,24 @@ mod tests {
                     end_ms: 900,
                     text: "get down".into(),
                 }];
+                track.sounds = vec![(0, 900)];
+                track.words_decided = vec!["A:  hook".into()];
             }
             app.rebuild();
 
             let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.actions(ui), app);
             harness.run();
-            for nothing in ["Analyse 0", "Identify 0", "Stems 0", "Words 0"] {
+            for nothing in ["Analyse 0", "Identify 0", "Stems 0", "Quick cues 0", "Precise cues 0"]
+            {
                 harness.get_by_label(nothing);
             }
 
             harness.input_mut().modifiers = egui::Modifiers::SHIFT;
             harness.run();
             harness.run();
-            for every in ["Re-analyse 5", "Re-identify 5", "Re-stem 5", "Re-read 5"] {
+            for every in
+                ["Re-analyse 5", "Re-identify 5", "Re-stem 5", "Quick cues 5", "Precise cues 5"]
+            {
                 harness.get_by_label(every);
             }
         }

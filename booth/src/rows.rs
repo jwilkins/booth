@@ -561,14 +561,27 @@ pub enum Action {
     GuessGenre,
     Identify,
     Separate,
-    /// Read the vocal stem and cue what it finds.
-    AutoCue,
+    /// Cue from the times a lyric file gives each line. docs/cue-rules.md 1.1.
+    QuickCue,
+    /// Cue from when each word is heard sung. docs/cue-rules.md 1.2.
+    PreciseCue,
     CopyIn,
     Reveal,
     /// Take it out of the playlist being shown, leaving it in the collection.
     RemoveFromPlaylist,
     Forget,
 }
+
+/// The names of the two ways to cue from the words, the same in every menu
+/// that offers them.
+///
+/// They keep one name whatever the track has been through, because each is a
+/// different way to cue rather than a step that has or has not been taken,
+/// and somebody choosing between them should find the same words wherever
+/// they look.
+pub const QUICK_CUES: &str = "Quick Cues from Lyrics File";
+/// See [`QUICK_CUES`].
+pub const PRECISE_CUES: &str = "Precise Cues from Words";
 
 impl Action {
     /// What the menu item says, given what the track already has.
@@ -587,8 +600,8 @@ impl Action {
             Action::Identify => "Look up tags",
             Action::Separate if !track.stems.is_empty() => "Render stems again",
             Action::Separate => "Render stems",
-            Action::AutoCue if !track.lyrics.is_empty() => "Cue from the words again",
-            Action::AutoCue => "Cue from the words",
+            Action::QuickCue => QUICK_CUES,
+            Action::PreciseCue => PRECISE_CUES,
             Action::AddTo(_) | Action::AddToNew => "Add to playlist",
             Action::CopyIn => "Copy into the library",
             Action::Reveal => "Copy the file path",
@@ -618,8 +631,16 @@ impl Action {
             Action::Separate => {
                 "Render a vocals, drums and melody kit with demucs. Slow, and done once."
             }
-            Action::AutoCue => {
-                "Read the words off the vocal stem and set the cues from what is sung."
+            Action::QuickCue => {
+                "Cue the hook, the drops and the lines from the times a lyric file gives them: \
+                 one beside the track, or a lyrics server's. Seconds; nothing is rendered or \
+                 listened to, and the hot cues it has are replaced."
+            }
+            Action::PreciseCue => {
+                "Listen to the vocal stem for when every word is sung, keep a lyric file's words \
+                 where there is one, and cue from that. Minutes; renders the stems first where \
+                 there are none, and replaces the hot cues it has. An instrumental is listened \
+                 to again only with shift held."
             }
             Action::CopyIn => {
                 "Copy the file into the library folder, so a drive being unplugged does not lose it."
@@ -867,7 +888,8 @@ pub fn row(
             Action::GuessGenre,
             Action::Identify,
             Action::Separate,
-            Action::AutoCue,
+            Action::QuickCue,
+            Action::PreciseCue,
         ];
         if !menu.in_library {
             items.push(Action::CopyIn);

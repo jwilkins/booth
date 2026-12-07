@@ -176,9 +176,10 @@ drive by itself.
 ## Doing one track at a time
 
 Every batch job has a single-track twin. The prep editor under the waveform has
-**Analyse**, **Look up tags**, **Render stems** and **Cue from the words** for
-whatever is selected, and right-clicking any row offers the same four plus play,
-**Guess genre**, copy-into-library, copy the path, and remove.
+**Analyse**, **Look up tags**, **Render stems**, **Quick Cues from Lyrics File**
+and **Precise Cues from Words** for whatever is selected, and right-clicking any
+row offers the same five plus play, **Guess genre**, copy-into-library, copy the
+path, and remove.
 
 A job that has already been done says so: the button reads **Re-analyse** rather
 than **Analyse**, because the honest answer to "will this take twenty minutes"
@@ -203,9 +204,9 @@ at that moment: it is not drawn or played until the kit lands, because its file
 is still being written.
 
 **Hold shift and every verb on the batch strip turns round**: Analyse becomes
-Re-analyse, Identify becomes Re-identify, Stems becomes Re-stem and Words
-becomes Re-read, each acting on everything showing rather than only the tracks
-that have never been done. That is what to reach for when what one of them
+Re-analyse, Identify becomes Re-identify, Stems becomes Re-stem, and Quick cues
+and Precise cues count every track showing, each acting on everything showing
+rather than only the tracks that have never been done. That is what to reach for when what one of them
 produces has changed — a new waveform, a different grid, a better recogniser —
 and every track in the collection is holding an answer from the old code.
 Without it a track that has been through a job is simply not counted, so a
@@ -1037,8 +1038,15 @@ minutes of work a track, and a preference must not look like a delete.
 
 ## Cues from the words
 
-The **Words** button, and **Cue from the words** on a row, set a track's hot cues
-from what is sung on it rather than from how loud it gets.
+**Quick cues** and **Precise cues** on the batch strip, and **Quick Cues from
+Lyrics File** and **Precise Cues from Words** on a row, set a track's hot cues
+and markers from what is sung on it as well as from how loud it gets.
+
+The rules they follow are written down, numbered, in
+[docs/cue-rules.md](../docs/cue-rules.md). That file is the specification: where
+it and the code disagree, the code is wrong, and a change to how cues are chosen
+starts as a change to a rule there. What follows is why the rules are what they
+are, and what was measured to settle them.
 
 A cue placed by energy can only ever find the loud part. That is worth having —
 the drop is where most mixes turn — but the moment a DJ actually reaches for is
@@ -1046,7 +1054,29 @@ usually the line the crowd sings, and a hook and the verse before it are the sam
 loudness, the same instruments and the same key. Nothing in a spectrum tells them
 apart. The words do.
 
-So the pass is three steps, each skipped when it has already been taken:
+**There are two ways to get the words' times**, and the choice is seconds
+against minutes a track:
+
+- **Quick Cues from Lyrics File** cues from the times a lyric file gives each
+  line, as they are. Words the track already has written down and timed are
+  used as they stand; otherwise the file beside the track is read, or a lyrics
+  server is asked. Nothing is rendered and nothing is listened to, so a crate
+  with lyric files is cued in the time a separation takes to start. A synced
+  file's times were set against one release of the record, and are trusted
+  anyway: checking them against this one is what the other button is for.
+  Where no file is found, the track is cued from whatever words it has, and
+  from its arrangement where it has none, and Booth says so.
+- **Precise Cues from Words** times every line by when its words are heard
+  sung. The lyric file is looked for the same way, the vocal stem is rendered
+  where there is none, and the recogniser is run with a time for every word —
+  every time, even where the words are already known, because when they are
+  sung on *this* pressing is the one thing a lyric file cannot say. The
+  file's words are kept, and each line starts where the first of its words
+  that was heard starts.
+
+Both then cue by the same rules; the only difference is where each line's time
+comes from. Precise, once it has looked for a lyric file, is three steps, and
+the third is where Quick starts:
 
 1. **Render the vocal stem**, if there is not one. A recogniser handed a club
    record whole transcribes the kick drum, and the stem is what says where on
@@ -1098,27 +1128,27 @@ recorded.
 
 **One cue per line, not one per airing.** A hook sung six times was six cues
 saying the same thing — a player that could jump to one moment of the record,
-with the drops and the breakdowns pushed out of the set entirely. Each of the
-track's repeated lines is now cued once, where it first lands, and at most three
-lines get a cue at all: the hook, a second line and a tag is already generous,
-and everything past that is a slot taken from a drop. The one exception is the
-hook coming back after it has been away for longer than a chorus takes to come
-round — twenty seconds, which is a verse — because that is the drop back in
-after the break, and the moment a DJ reaches for. It used to be offered a
-button of its own, which put the hook under two of the eight and left a line
-the room sings without one; eight buttons for a live remix want eight
-different places to go. So **a line has one button**, and its returns, the
-comeback among them, are markers. The second most repeated line has C: see the
-letters below.
+with the drops and the breakdowns pushed out of the set entirely. Every line is
+marked every time it is sung, and **a line has one button at most**: eight
+buttons for a live remix want eight different places to go. Cues are valuable,
+so a line on one button is never used for another. Where the main drop or the
+main break plays into a line — an airing of it starting from a beat before the
+button to two bars after — that button keeps its letter and says the line, and
+the line's other airings are markers. It used to be that D gave way to the hook
+three seconds after it and was left empty, and the hook took A as well: two
+buttons, or one and a gap, for one place in the record. A, C and the line role
+in E to H then take the lines in order of how often each comes round, skipping
+the ones B and D have: see the letters below.
 
 Around them go **where the singing starts** and **the start of every phrase** the
 arrangement analysis found — intro, build, break, drop, outro.
 
 **A to D mean the same on every record.** A hand that has learnt where the
 drop is on one record reaches for the same pad on the next, so the first four
-letters are kept for four things a DJ remixing live reaches for, and each is
+letters are kept for four things a DJ remixing live reaches for. B and D are
 left empty on a record that has none of it rather than given to something else,
-which would put the hand on the wrong moment:
+which would put the hand on the wrong moment. A and C, the two lines, are
+filled from E to H's roles on a record without the lines for them — see below:
 
 - **A, the hook**, sung outside a drop — the line the room sings, where the
   least is playing under it, so that it can be laid over another record. The
@@ -1128,17 +1158,29 @@ which would put the hand on the wrong moment:
   it. The title is matched without its mix, its version or who it features,
   as the line or inside it — "Praise You" in "I have to praise you like I
   should" — and the account under the cues says when it decided the hook.
+  Where B or D already plays into the hook, A is the next most repeated line.
 - **B, the main break**, the longest of the record's breaks, and of those
   about as long (within two bars), the latest: the breakdown the record builds
   to, where a second record has the most time to be laid over. Never a break
   of two bars or less, which is a fill; on a record with no other, B is left
   empty, and a break that short is a marker rather than any button.
-- **C, the second line**, the line the record repeats second most, after the
-  hook, on whichever of its airings places best: the second line the room
-  sings, to lay over another record as the hook is. Ties go as they do for the
-  hook, to the longer line and then the earlier. It used to be the hook again,
-  sung in a drop, which put one line under two of the four. A record with one
-  line that comes round has C empty.
+- **C, the second line**, the next line the record repeats after A's that no
+  other button has, on whichever of its airings places best: the second line
+  the room sings, to lay over another record as the hook is. Ties go as they do
+  for the hook, to the longer line and then the earlier. It used to be the hook
+  again, sung in a drop, which put one line under two of the four.
+
+**A or C with no line for it takes a build, then an instrumental stretch.** On
+a record with no line left for A or C, the first two of E to H's roles that are
+not lines stand in, A first: a build before a drop, then an instrumental
+stretch of eight bars or more. Each fills one letter at most, so a record with
+a build and no stretch has the build on A and C empty; a record with one line
+that comes round has it on A and the build on C. A stand-in keeps its own name
+and colour — A says "build", not a line — and gives way to any of the four
+proper within two bars of it, because a build a bar before the main drop is
+the drop's place. The intro and the outro never stand in. The other way was to
+keep A and C empty, so that A was the hook or nothing on every record; that was
+asked, and lost (docs/cue-rules.md 11.19).
 - **D, the main drop**, the biggest: the drop that climbs furthest out of the
   stretch before it, of those that play harder than the record does on
   average, in the part of the record its genre puts the main drop in — before
@@ -1147,14 +1189,17 @@ which would put the hand on the wrong moment:
   breakdown that is louder than its average, and one with no breakdown the drop
   with the most energy in it.
 
-E to H are the rest, in time order, filled by what a set needs next: a way in,
-the intro or the build before the first drop; a way out, the outro; a build
+E to H are the rest, in time order, filled by what a set needs next: a build
 before a drop, to ride into it; an instrumental stretch of eight bars or more,
-to lay another record's vocal over; and a third line the room sings. A role
-nothing on the record fills is skipped, whatever buttons the roles leave go to
-the rest by worth — a third drop before a second break — and the lines sung
-once go last, spread over the record. An instrumental, with no hook, leaves A
-and C empty and gives E to H to its sections.
+to lay another record's vocal over; and the next most repeated line no other
+button has. A role nothing on the record fills is skipped, whatever buttons the
+roles leave go to the rest by worth — a third drop before a second break, the
+intro, the outro — and the lines sung once go last, spread over the record.
+The way in and the way out, which used to be roles of their own, are in that
+worth order now rather than ahead of it: with the main drop and break on B and
+D, the intro and outro were the buttons least reached for. An instrumental,
+with no hook, gives A and C to a build and a stretch where it has them, and E
+to H to its other sections.
 
 **The main drop and the main break are found by how much each bar plays**, not
 by what the arrangement analysis called its sections. The arrangement can miss
@@ -1252,8 +1297,8 @@ fourth gained a break where its drums leave a rolling bassline alone, with D
 and B where they were. Of three more experimental ones, two had drums in too
 few bars to be asked, and on the third the drum stem found a 24-bar breakdown
 of synths that the mix had read as drop, and moved D from bar 58, inside it, to
-97, where the drums come back. **Re-analyse** or **Cue from the words** after a
-kit is rendered for this to apply: a track's cues are not changed when its kit
+97, where the drums come back. **Re-analyse**, or cue from the words either
+way, after a kit is rendered for this to apply: a track's cues are not changed when its kit
 lands.
 
 **No two buttons closer than two bars.** Pressed, the earlier of two buttons
@@ -1276,11 +1321,11 @@ between buttons the words put there: a drop a line landed on is a button for
 the drop. Where the shorter is the hook, the longer line is the hook's button
 from then on, so it is the one on A.
 
-**The hook always has a button, and it is A.** Against the hook, it is the
-other that goes, so a verse line or a drop a bar before the hook is a marker and
-the hook is cued. A record with no hook leaves A empty. Nor is the hook left off
-on a record that opens on it, as a hot cue where the memory cue already is
-otherwise would be.
+**The hook always has a button**: A, or B or D where one of them plays into it.
+Against the hook, it is the other that goes, so a verse line or a drop a bar
+before the hook is a marker and the hook is cued. Nor is the hook left off on a
+record that opens on it, as a hot cue where the memory cue already is otherwise
+would be.
 
 **A track that repeats nothing still comes back cued.** A rap, a live take, a
 record with one verse and no chorus has no hook and no refrains, and its lines
@@ -1352,10 +1397,11 @@ watching" forty times over a breakdown.
 
 Before anything is listened to, the words are asked for: a lyric file beside
 the track first, and then [lrclib.net](https://lrclib.net), which is free, needs
-no key and times its lyrics line by line. One request that comes back with the
-words, or with the record marked as an instrumental, saves a separation and a
-recogniser pass. Most of a crate of white labels is not there, and a miss costs
-a request and nothing else.
+no key and times its lyrics line by line. For Quick Cues that is the whole of
+it. For Precise Cues, words that come back are what the recogniser times rather
+than words it has to guess at, and a record marked as an instrumental saves a
+separation and a recogniser pass. Most of a crate of white labels is not there,
+and a miss costs a request and nothing else.
 
 **A server that keeps failing is left alone for the rest of the batch.** Each
 failed lookup has already been tried four times, waiting at least as long as
@@ -1429,13 +1475,9 @@ the first sung stretch rather than the start of the record. The lines are still
 put where the singing is afterwards, by the same rule, against the same
 measurement of the stem.
 
-Words read before this existed say so, and are placed against their stem the
-next time they are cued — a second of decoding rather than another pass through
-the recogniser, because the words were never the thing that was wrong.
-
 Words a lyrics server has only as text are the other way round: right, and
-without times. Those are read for their times rather than placed — the stem goes
-through the recogniser, and what it heard lends its times to the written lines,
+without times. Precise reads those for their times — the stem goes through the
+recogniser, and what it heard lends its times to the written lines,
 word by word, the way the karaoke tools make a timed lyric out of a database
 entry and a transcript. The written words stay; the recogniser's are forgotten,
 because on the published benchmarks a recogniser gets a third of sung words
@@ -1461,13 +1503,14 @@ whole lends its lines and not its words.
 from a server with seventeen lines at `[00:03.52]` across the first half-minute
 and the hook among them, and the hook's button went to 3.5 s where it is sung
 at 7. A line with the time of the line before is now a time it is sung and not
-a place it lands, so nothing is cued there; and words with such a stretch in
-them go through the recogniser to be timed, like words with no times at all.
+a place it lands, so nothing is cued there; Precise times such a stretch by ear
+like words with no times at all.
 
-The words are kept in the collection once they have been heard, so cueing the
-same track again is instant and costs no stem render and no recogniser. The
-memory cue the grid is anchored to is never moved, but the hot cues are replaced
-wholesale, which is what the button says it does.
+The words are kept in the collection once they have been heard, so Quick Cues
+re-cue the same track instantly, with no stem render and no recogniser. Precise
+Cues listen again every time, because that is what they are for. The memory cue
+the grid is anchored to is never moved, but the hot cues are replaced
+wholesale, which is what both buttons say they do.
 
 The inspector shows the words in three panels, in the order they are read:
 **Lyrics**, the words themselves with the time of each line; **Cue Analysis**,
@@ -1492,10 +1535,9 @@ listed even when they are empty, with what they would have been for:
 ```
 A:  hook         - 02:40.00 -  81/1 - “hold me closer now”
 B:  —            - no break
-C:  —            - the hook is not sung in a drop clear of D
+C:  instrumental - 01:44.00 -  53/1
 D:  drop         - 00:32.00 -  17/1
-E:  line         - 00:20.00 -  11/1 - “walking through the city at night”
-F:  instrumental - 01:44.00 -  53/1
+E:  vocal        - 00:20.00 -  11/1 - “walking through the city at night”
 ```
 
 What each button is for, where it is on the clock, the bar and beat it is on —
@@ -1531,7 +1573,7 @@ bar it sits on and whether it falls inside a word. These are measurements
 rather than rules, taken first so that the rules for where a cue goes can be
 set from what records do. A collection whose words were placed before this
 existed, or measured before the breaths were kept, takes the measurement the
-next time those tracks are cued, by the same decode that placed them.
+next time Precise Cues listen to those tracks.
 
 **Where a line starts** is looked for rather than taken from its lyric. A lyric
 timed against another pressing, or a recogniser's segment inside a verse, gives
@@ -1546,7 +1588,8 @@ line it moved. A line with no breath in reach — a verse delivered without one 
 keeps its lyric time and is cued on the beat before it.
 
 A cue's label is read on the waveform by resting on it: the marker has room
-for a letter or a dot, and "V1 Get Down" is the thing worth reading. **Memory
+for a letter or a dot, and "Get down, I'm getting down" is the thing worth
+reading. **Memory
 cues hang from the bottom edge and hot cues from the top.** They are two
 different things — eight buttons against as many markers as a track needs — and
 once a track carried an arrangement's worth of memory cues, one row of identical
@@ -1558,9 +1601,20 @@ A player holds eight hot cues and as many memory cues as a track needs, so every
 moment worth marking gets one of the latter whether or not it earns one of the
 former. They are named the way a DJ writes on the markers themselves: **Start**,
 then each section numbered within its own kind and measured in bars —
-`Build 1 · 16 bars`, `Drop 1 · 40 bars`, `Break 1 · 24 bars` — and **End** on
-the last bar. Numbering within the kind is the point; six markers all reading
-"drop" say nothing that looking at the waveform does not.
+`Build 1 · 16 bars`, `Drop 1 · 40 bars`, `Break 1 · 24 bars` — and **End**
+where the sound stops. Numbering within the kind is the point; six markers all
+reading "drop" say nothing that looking at the waveform does not.
+
+**Start** is on the first downbeat, where a player parks when the track loads
+and where the bars are counted from; a track that already has a memory cue
+keeps it, because the grid is anchored to it. **End** is where the last of the
+sound is, not the end of the file: the last moment any of the waveform's three
+bands is within 30 dB of its own loudest, so trailing silence, run-out noise
+and the picture's decay after a hard stop are left out. Measured on made
+records, a hard stop at 10.000 s ended at 10.000 s, a fade that reached 30 dB
+under at 11.0 s ended at 10.9 s, and noise 60 dB down after the music was not
+sound. It is not moved onto the grid; a track with no waveform has End at the
+end of the file.
 
 The bars are there because **a player's own phrase strip cannot say them.** Its
 labels come from ten fixed strings chosen by the phrase kind and three flag
@@ -1571,15 +1625,17 @@ forty-bar drop is the centre of the record and a sixteen-bar one is a passing
 lift, and on a deck you are reading the marker rather than counting bars off the
 waveform.
 
-A sung line gets a verse number and the line itself every time it lands:
-`V1 Get Down`, then `V1 Get Down` again where it comes back. A player shows a
-memory cue's comment while the track is loaded, and a CDJ-3000X has been seen to
-show the whole of a line that long, so the words are on the deck in front of you
-and the number says where in the record you are. Those returns cost no button —
-they are marked as moments that can only ever be memory cues, so they never take
-a slot from a drop and never lend their words to a section they happen to land
-on — the hook's comeback after a verse's worth of absence included, which is
-under a button only where a drop is.
+Every spoken or sung line is marked with its words every time it lands:
+`Get down, I'm getting down`, and the same again where it comes back. A player
+shows a memory cue's comment while the track is loaded, and a CDJ-3000X has
+been seen to show the whole of a line that long, so the words are on the deck
+in front of you. A verse number used to go in front of them, and was dropped:
+it took room from the words and said nothing the waveform does not. Those
+returns cost no button — they are marked as moments that can only ever be
+memory cues, so they never take a slot from a drop and never lend their words
+to a section they happen to land on — the hook's comeback after a verse's
+worth of absence included, which is under a button only where B or D plays
+into it.
 
 ### The recogniser
 
