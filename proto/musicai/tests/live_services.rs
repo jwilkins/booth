@@ -333,3 +333,22 @@ fn a_recogniser_model_half_fetched_is_carried_on_across_the_redirect() {
     assert_eq!(fetch::hash_of(&got).unwrap(), base.sha256);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Radiohead's "Creep" is sold in every storefront, at a length that has not
+/// changed in thirty years: 3:58 on the album.
+#[test]
+#[ignore = "hits the live iTunes Search API"]
+fn the_itunes_store_sells_a_known_record_at_its_known_length() {
+    use booth_cli::tag::stores;
+    let mut http = stores::itunes_client();
+    let offer = stores::itunes(&mut http, "Radiohead", "Creep", Some(238.0), "US")
+        .unwrap()
+        .expect("the iTunes Store should have Creep");
+    println!("{offer:?}");
+    assert!(offer.url.starts_with("https://"), "{offer:?}");
+    assert!(offer.price.is_some(), "a track for sale has a price: {offer:?}");
+
+    // And the radio edit of a record is not the album version.
+    let wrong = stores::itunes(&mut http, "Radiohead", "Creep", Some(600.0), "US").unwrap();
+    assert_eq!(wrong, None, "ten minutes is not a length Creep is sold at");
+}
