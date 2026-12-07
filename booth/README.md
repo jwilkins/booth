@@ -936,11 +936,9 @@ Two choices in Settings, **demucs** by default:
 
 - **demucs** — three stems from one program. **Booth.app carries it** on
   Apple silicon: demucs 4.1.0 with PyTorch 2.5.1 in a Python of its own, at
-  `Booth.app/Contents/Resources/demucs`, so nothing needs installing. It
-  fetches its model weights the first time a model is used — 80 MB for
-  `htdemucs`, four times that for `htdemucs_ft`, which **high** uses — from
-  Meta's server into `~/.cache/torch`, each checked against the hash in its
-  name; after that it runs offline. Intel Macs are not carried: PyTorch stopped
+  `Booth.app/Contents/Resources/demucs`, so nothing needs installing. Its
+  model is fetched once, **after asking**: see *demucs's model* below. Intel
+  Macs are not carried: PyTorch stopped
   publishing Intel Mac builds after 2.2, and demucs 4.1.0 needs `sphn`, which
   publishes nothing for them. There, and in a build from source, it is
   `pipx install demucs` (with `pipx inject demucs numpy`, which it forgets to
@@ -961,6 +959,54 @@ Two choices in Settings, **demucs** by default:
 RoFormer does not come with Booth. Changing the choice renders nothing again on its own:
 a kit already on disk stays, and **Re-stem** is what asks for a new one. On the
 command line it is `--backend demucs|roformer|dsp`.
+
+
+### demucs's model
+
+demucs needs its model's weights to separate anything, and would fetch them
+itself on the first separation: 84 MB for `htdemucs`, which **standard**
+uses, and four files of 84 MB for `htdemucs_ft`, which **high** uses, from
+Meta's server. Nobody was asked, and demucs's own download bars arrived
+through the separation's progress, which jumped about while they did.
+
+So **Booth asks first.** The first separation on a machine without the
+weights — from **Stems**, **Words**, or a playlist being cued — stops at a
+sheet saying which model, how big, from where, and where it goes, and nothing
+is fetched or separated until it is answered. *Download* fetches it and
+starts the separations waiting on it once it is in; *Not now*, or Escape,
+fetches nothing and separates nothing. Separations asked for while the sheet
+is up, or while the model is coming down, wait with the first rather than
+asking again.
+
+Booth fetches the files itself, the way it fetches the recogniser's: carried
+on from where an interrupted download stopped, and each checked against the
+SHA-256 measured when the catalogue was written (demucs publishes only the
+eight hex digits in each name, which every file starts with). They go where
+demucs looks, `~/.cache/torch/hub/checkpoints` (or `$TORCH_HOME/hub/checkpoints`
+where that is set), so a demucs that fetched them before is not asked about
+again, and any other program on the machine that runs demucs finds them too.
+Where there is no demucs to run at all — an Intel Mac without one installed —
+nothing is asked, and the separation says demucs is missing, as it always has.
+
+RoFormer's `audio-separator` still fetches its own weights, without asking:
+they are community-trained and come without a stated licence, which is a
+reason to leave them where their author put them.
+
+### The Downloads window
+
+**Every download comes down in a window of its own**, beside the main one:
+demucs's model, the recogniser's weights, the genre model. It says how far
+each has got, file by file where there are several, from where and into
+where, and what follows when it is in; a download can be stopped from it,
+keeping what has come down to carry on next time.
+
+Nothing waits on it. A download is minutes to half an hour, and a sheet in
+front of the library for that long would be a library that cannot be used, so
+the window is separate and shutting it stops nothing. While anything is
+coming down the bar at the top says **↓ downloading** and how far, and
+pressing that opens the window again. Downloads run side by side, each on a
+thread of its own and beside the job queue rather than in it, so neither an
+analysis nor another download waits on one.
 
 ## Stem quality
 
@@ -1548,8 +1594,10 @@ under a button only where a drop is.
 
 Either comes from the whisper.cpp project's own repository on Hugging Face,
 into `~/.cache/booth/models/`, and is checked against the SHA-256 it is
-published with before it is used. A download cut off part way carries on from
-where it stopped the next time, and one can be stopped at any point. The one
+published with before it is used. It comes down in the Downloads window (see
+*The Downloads window*) while everything else carries on. A download cut off
+part way carries on from where it stopped the next time, and one can be
+stopped at any point. The one
 fetched becomes the model the words are read with; with the field left empty,
 the better of those already fetched is. `booth-cli fetch turbo` and `booth-cli
 fetch base` do the same from a terminal.
