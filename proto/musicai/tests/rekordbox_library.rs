@@ -82,9 +82,15 @@ fn write_library(path: &Path, key: &str) {
         -- OutMsec is -1 for a cue and the loop's end for a saved loop.
         INSERT INTO djmdCue VALUES ('q1', 'c1', 0,     -1,    0, 'top',  0);
         INSERT INTO djmdCue VALUES ('q2', 'c1', 30000, -1,    1, 'drop', 0);
-        INSERT INTO djmdCue VALUES ('q3', 'c1', 60000, -1,    9, 'huh',  0);
+        INSERT INTO djmdCue VALUES ('q3', 'c1', 60000, -1,    9, 'last', 0);
         INSERT INTO djmdCue VALUES ('q4', 'c1', 90000, -1,    2, 'gone', 1);
         INSERT INTO djmdCue VALUES ('q5', 'c1', 45000, 46875, 3, 'roll', 0);
+        -- rekordbox skips Kind 4: D is 5. Kinds from 10 are hot cues I to P.
+        INSERT INTO djmdCue VALUES ('q6', 'c1', 50000, -1,    5, 'four', 0);
+        INSERT INTO djmdCue VALUES ('q7', 'c1', 70000, -1,    4, 'none', 0);
+        INSERT INTO djmdCue VALUES ('q8', 'c1', 80000, -1,   10, 'I',    0);
+        -- A second memory cue, which is as much a memory cue as the first.
+        INSERT INTO djmdCue VALUES ('q9', 'c1', 120000, -1,   0, 'out',  0);
 
         INSERT INTO djmdMyTag VALUES ('t1', 'peak', 1, 0);
         INSERT INTO djmdSongMyTag VALUES ('s1', 't1', 'c1', 0);
@@ -147,15 +153,19 @@ fn a_library_comes_across_with_its_names_grids_and_cues() {
     assert!((track.duration_secs - 372.0).abs() < 1e-9);
     assert_eq!(track.my_tags, vec!["peak".to_string()]);
 
-    // Nought is the memory cue and one to eight are hot cues; a nine is
-    // something this does not understand, and a deleted one is deleted.
+    // Nought is a memory cue, every one of them; Kinds 1 to 3 are A to C and
+    // 5 to 9 are D to H. Kind 4 and the second bank are left out, and a
+    // deleted cue is deleted.
     let letters: Vec<u8> = track.cues.iter().map(|c| c.letter).collect();
-    assert_eq!(letters, vec![0, 1, 3], "{:?}", track.cues);
-    assert_eq!(track.cues[1].time_ms, 30_000);
-    assert_eq!(track.cues[1].label, "drop");
-    assert_eq!(track.cues[1].loop_end_ms, None, "a cue is not a loop");
+    assert_eq!(letters, vec![0, 0, 1, 3, 4, 8], "{:?}", track.cues);
+    assert_eq!(track.cues[1].label, "out", "the second memory cue survives");
+    assert_eq!(track.cues[2].time_ms, 30_000);
+    assert_eq!(track.cues[2].label, "drop");
+    assert_eq!(track.cues[2].loop_end_ms, None, "a cue is not a loop");
     // And a saved loop comes across with where it ends.
-    assert_eq!(track.cues[2].loop_end_ms, Some(46_875), "{:?}", track.cues[2]);
+    assert_eq!(track.cues[3].loop_end_ms, Some(46_875), "{:?}", track.cues[3]);
+    assert_eq!(track.cues[4].label, "four", "Kind 5 is D");
+    assert_eq!(track.cues[5].label, "last", "Kind 9 is H");
 
     // The other track has almost nothing set, and that is not an error.
     let sparse = collection.tracks.iter().find(|t| t.title == "Sirens").unwrap();
@@ -252,4 +262,55 @@ fn a_onelibrary_drive_can_be_opened_and_described() {
 
     let text = onelibrary::report(&shapes);
     assert!(text.contains("content (1 rows)"), "{text}");
+}
+
+/// Read the rekordbox library on the computer running this, and check what
+/// the reader assumes about a real one: that hot cue Kinds skip 4, that the
+/// analysis files are where `AnalysisDataPath` says under `share`, and that
+/// streaming entries are told apart from files.
+///
+/// Ignored, because it needs a real library: `REKORDBOX_MASTER_DB` names one,
+/// or the installation is looked for the way Booth looks for it. Run on a
+/// rekordbox 7 library of 8,704 rows on 2026-12-07: Kind 4 on no cue at all,
+/// 1,167 Beatport and 173 cloud entries among the streaming ones, and the
+/// grid and phrases read out of the `share` folder's analysis files.
+#[test]
+#[ignore]
+fn a_real_rekordbox_library_reads_the_way_the_reader_assumes() {
+    let installation = match std::env::var_os("REKORDBOX_MASTER_DB") {
+        Some(db) => master::Installation::at(Path::new(&db)),
+        None => master::Installation::find().expect("no rekordbox library on this computer"),
+    };
+    let key = rekordbox::resolve(None).unwrap();
+    let db = rekordbox::open(&installation.db, &key).unwrap();
+    let kinds: Vec<i64> = db
+        .prepare("SELECT DISTINCT Kind FROM djmdCue WHERE COALESCE(rb_local_deleted, 0) = 0")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    println!("cue kinds: {kinds:?}");
+    assert!(!kinds.contains(&4), "a Kind 4 cue: the letter mapping is wrong");
+
+    let collection = master::read(&db).unwrap();
+    let count = |source| collection.tracks.iter().filter(|t| t.source == source).count();
+    println!(
+        "{} tracks: {} files, {} streaming, {} sampler",
+        collection.tracks.len(),
+        count(master::Source::File),
+        count(master::Source::Streaming),
+        count(master::Source::Sampler)
+    );
+    let with_hot_h = collection.tracks.iter().filter(|t| t.cues.iter().any(|c| c.letter == 8));
+    println!("{} tracks with a hot cue H", with_hot_h.count());
+
+    let analysed: Vec<_> = collection
+        .tracks
+        .iter()
+        .filter(|t| t.source == master::Source::File && !t.analysis.is_empty())
+        .collect();
+    let found = analysed.iter().filter(|t| installation.analysis_files(t).is_some()).count();
+    println!("{} with an analysis path, {found} of those files there", analysed.len());
+    assert!(found * 10 >= analysed.len() * 9, "most analysis files should be where it says");
 }
