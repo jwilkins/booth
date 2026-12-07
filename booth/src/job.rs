@@ -6,6 +6,7 @@
 //! from freezing the browser, and what lets the browser stay usable while a
 //! drive is being written.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -64,8 +65,8 @@ pub enum Job {
     Convert(Vec<Convertible>),
     /// Bring tracks to the loudness target, however the settings say to.
     Normalize { tracks: Vec<Convertible>, how: crate::config::Normalize },
-    /// Read a rekordbox library and bring it across.
-    Rekordbox { path: PathBuf, key: String },
+    /// Read a rekordbox library and bring across the parts `bring` asks for.
+    Rekordbox { path: PathBuf, key: String, bring: crate::library::Bring },
     /// Render stem kits.
     Separate {
         tracks: Vec<(u32, PathBuf)>,
@@ -362,7 +363,7 @@ impl Retag {
 /// Something the worker found out.
 pub enum Update {
     /// A rekordbox library, read and ready to be merged in.
-    Rekordbox(Box<booth_cli::rekordbox::master::Collection>),
+    Rekordbox(Box<Imported>),
     /// A file was re-encoded, and the collection should follow it.
     Converted {
         id: u32,
@@ -515,6 +516,7 @@ pub enum Update {
 
 /// Everything one pass of the analysers learned, ready to be folded into the
 /// record the library already holds.
+#[derive(Default)]
 pub struct Analyzed {
     pub id: u32,
     /// The file it was listened to, which is what its picture is a picture of.
@@ -1291,15 +1293,21 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         Job::Adopt { tracks, config } => adopt(&tracks, &config, reporter),
         Job::Convert(tracks) => convert(&tracks, reporter),
         Job::Normalize { tracks, how } => normalize(&tracks, how, reporter),
-        Job::Rekordbox { path, key } => {
-            let connection = booth_cli::rekordbox::open(&path, &key)?;
+        Job::Rekordbox { path, key, bring } => {
+            let installation = booth_cli::rekordbox::master::Installation::at(&path);
+            let connection = booth_cli::rekordbox::open(&installation.db, &key)?;
             let collection = booth_cli::rekordbox::master::read(&connection)?;
             crate::info!(
                 "rekordbox: {} tracks, {} playlists",
                 collection.tracks.len(),
                 collection.playlists.len()
             );
-            let _ = reporter.tx.send(Update::Rekordbox(Box::new(collection)));
+            let analyses = match bring.reads_analysis() {
+                true => read_rekordbox_analysis(&installation, &collection, bring, reporter),
+                false => HashMap::new(),
+            };
+            let imported = Imported { collection, analyses, bring };
+            let _ = reporter.tx.send(Update::Rekordbox(Box::new(imported)));
             (reporter.wake)();
             Ok(())
         }
@@ -1620,6 +1628,75 @@ fn load_genre_model(
             None
         }
     }
+}
+
+/// A rekordbox library as read, with the analysis files that go with it.
+#[derive(Debug)]
+pub struct Imported {
+    pub collection: booth_cli::rekordbox::master::Collection,
+    /// Each track's analysis file, by rekordbox's own id, for the tracks that
+    /// have one that would read.
+    pub analyses: HashMap<String, booth_cli::rekordbox::anlz::Analysis>,
+    pub bring: crate::library::Bring,
+}
+
+/// Read the analysis file of every track that has one, off the window's
+/// thread: a library of eight thousand tracks is eight thousand small files,
+/// and sixteen thousand where the phrases are wanted too.
+///
+/// The `.EXT` only where the phrases are wanted, because it is where they are
+/// and it is twenty times the size of the `.DAT` — most of it the colour
+/// waveform, which this program draws for itself.
+///
+/// A file that will not read is left out and the track comes across without
+/// it, rather than failing everything else.
+fn read_rekordbox_analysis(
+    installation: &booth_cli::rekordbox::master::Installation,
+    collection: &booth_cli::rekordbox::master::Collection,
+    bring: crate::library::Bring,
+    reporter: &Channel,
+) -> HashMap<String, booth_cli::rekordbox::anlz::Analysis> {
+    use booth_cli::rekordbox::master::Source;
+    use rayon::prelude::*;
+    use std::sync::atomic::AtomicUsize;
+
+    let wanted: Vec<_> =
+        collection.tracks.iter().filter(|track| track.source == Source::File).collect();
+    let total = wanted.len();
+    let done = AtomicUsize::new(0);
+    let unreadable = AtomicUsize::new(0);
+    let found: HashMap<String, booth_cli::rekordbox::anlz::Analysis> = wanted
+        .par_iter()
+        .filter_map(|track| {
+            if reporter.cancelled() {
+                return None;
+            }
+            let read = installation.analysis_files(track).and_then(|(dat, ext)| {
+                let dat = std::fs::read(dat).ok()?;
+                let ext = bring.phrases.then(|| std::fs::read(ext).ok()).flatten();
+                match booth_cli::rekordbox::anlz::read_files(&dat, ext.as_deref()) {
+                    Ok(analysis) => Some(analysis),
+                    Err(e) => {
+                        crate::debug!("rekordbox analysis for {}: {e:#}", track.path.display());
+                        unreadable.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                }
+            });
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if finished.is_multiple_of(64) || finished == total {
+                let _ = reporter.tx.send(Update::Progress { done: finished, total });
+                (reporter.wake)();
+            }
+            read.map(|analysis| (track.id.clone(), analysis))
+        })
+        .collect();
+    crate::info!(
+        "rekordbox: read {} analysis files, {} would not read",
+        found.len(),
+        unreadable.load(Ordering::Relaxed)
+    );
+    found
 }
 
 /// What a file's own genre tag says, trimmed, or empty.
