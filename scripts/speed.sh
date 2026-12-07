@@ -12,14 +12,34 @@
 # site/speed.json; commit it and the Pages workflow publishes it.
 set -eu
 
-cd "$(dirname "$0")/.."
+# Named from where this was run, before the cd below moves away from it.
+here="$PWD"
+
+# A path handed to the test, made absolute. cargo runs a test from its own
+# package's directory, proto/musicai, not from wherever it was started, so a
+# relative path lands under that — where there is no site/ to write into.
+# Every run of the Speed workflow until this failed on exactly that.
+absolute() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$2" "$1" ;;
+    esac
+}
 
 if [ "${1:-}" != "" ]; then
-    export BOOTH_SPEED_DRIVE="$1"
+    export BOOTH_SPEED_DRIVE="$(absolute "$1" "$here")"
     export BOOTH_SPEED_MEDIUM="${BOOTH_SPEED_MEDIUM:-$(df -h "$1" 2>/dev/null | awk 'NR==2 {print $1}') mounted at $1}"
 fi
 
-export BOOTH_SPEED_OUT="${BOOTH_SPEED_OUT:-site/speed.json}"
+cd "$(dirname "$0")/.."
+
+# The default is the repository's site/, and a path someone set is read from
+# where they ran this, as a path on a command line is.
+case "${BOOTH_SPEED_OUT:-}" in
+    "") BOOTH_SPEED_OUT="$PWD/site/speed.json" ;;
+    *) BOOTH_SPEED_OUT="$(absolute "$BOOTH_SPEED_OUT" "$here")" ;;
+esac
+export BOOTH_SPEED_OUT
 
 cargo test -p booth-cli --release --test speed -- --ignored measure --nocapture
 echo "results in $BOOTH_SPEED_OUT"
