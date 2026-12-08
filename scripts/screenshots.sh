@@ -23,9 +23,12 @@ trap 'rm -rf "$work"' EXIT
 
 echo "building with the layout-check hooks in"
 cargo build --release -p booth --features screenshot
+cargo build --release -p booth-batch --features screenshot
 cargo run --release -q -p booth --example demo_library -- "$work" >/dev/null
 
 booth="$root/target/release/booth"
+# Whatever goes on the program's command line after the binary.
+args=()
 # The window writes its first frame and exits, so each shot is a whole run.
 shot() {
     local name="$1"
@@ -39,7 +42,7 @@ shot() {
         EFRAME_SCREENSHOT_TO="$out/$name.png" \
         LIBGL_ALWAYS_SOFTWARE=1 \
         "$@" \
-        "$booth" >/dev/null 2>&1 || true
+        "$booth" ${args[@]+"${args[@]}"} >/dev/null 2>&1 || true
     if [ -s "$out/$name.png" ]; then
         echo "  $out/$name.png"
     else
@@ -53,4 +56,13 @@ echo "taking them into $out"
 shot booth BOOTH_SELECT_FIRST=1
 shot booth-sync BOOTH_OPEN_SYNC=1
 shot booth-settings BOOTH_OPEN_SETTINGS=1
+
+# The batch window is its own program and wants files rather than a collection.
+# It only lists them on the Batch tab, so empty ones photograph the same as
+# real audio and keep a few hundred megabytes out of the script.
+batch_files=("$work/01 opener.wav" "$work/02 the quiet one.wav")
+touch "${batch_files[@]}"
+booth="$root/target/release/booth-batch"
+args=("${batch_files[@]}")
+shot batch-window BOOTH_GUI_TASK=Batch
 echo "done"
