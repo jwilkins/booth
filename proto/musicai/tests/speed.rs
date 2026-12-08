@@ -41,6 +41,10 @@ const DRIVE_ENV: &str = "BOOTH_SPEED_DRIVE";
 /// What to call that medium in the results.
 const MEDIUM_ENV: &str = "BOOTH_SPEED_MEDIUM";
 /// Where the JSON goes. Nothing is written when unset.
+///
+/// A relative path is read from this crate's directory, which is where cargo
+/// runs a test from, not from where cargo was started — `scripts/speed.sh`
+/// hands over an absolute one.
 const OUT_ENV: &str = "BOOTH_SPEED_OUT";
 /// The drive sizes to measure, in tracks, comma-separated.
 const SIZES_ENV: &str = "BOOTH_SPEED_SIZES";
@@ -365,7 +369,9 @@ fn measure_how_long_a_drive_takes_to_write_add_to_and_read_back() {
     };
     if let Some(out) = std::env::var_os(OUT_ENV) {
         let json = serde_json::to_string_pretty(&results).unwrap();
-        std::fs::write(&out, json).expect("could not write the results");
+        std::fs::write(&out, json).unwrap_or_else(|e| {
+            panic!("could not write the results to {}: {e}", Path::new(&out).display())
+        });
         eprintln!("wrote {}", Path::new(&out).display());
     } else {
         eprintln!("{}", serde_json::to_string_pretty(&results).unwrap());
