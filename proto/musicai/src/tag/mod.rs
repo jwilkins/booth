@@ -16,6 +16,7 @@ pub mod fingerprint;
 pub mod http;
 pub mod lyrics;
 pub mod musicbrainz;
+pub mod stores;
 
 use std::fmt;
 use std::path::Path;

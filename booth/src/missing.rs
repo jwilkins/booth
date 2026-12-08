@@ -1,0 +1,687 @@
+//! Tracks the collection knows about and this computer does not have.
+//!
+//! Two kinds, and one queue for both. A track whose file is not where the
+//! collection says is the first kind: a deleted file, a renamed folder, a
+//! drive in a drawer, a library copied from another computer. A record that
+//! was only ever a stream or a cloud copy — the Beatport and TIDAL entries a
+//! rekordbox library is full of — is the second: [`Wanted`], which carries the
+//! prep and the playlists it had, so that when a file turns up it arrives as
+//! the track it was in rekordbox rather than as a stranger.
+//!
+//! The queue is ordered by what would be missed most — the rating, then how
+//! often it has been played — because a library with two thousand holes in it
+//! is filled from the top, and the top is the records that get played.
+//!
+//! Where the file was says what to do about it, and that comes first: a track
+//! on a drive called POLYCLEF02 wants that drive plugged in, not a search of
+//! the internet; one under another person's home folder wants copying from
+//! the computer it was on. Searching this computer comes next, and buying it
+//! again last.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::library::{CueMark, Library, Track};
+
+/// A record from another library with no file anywhere on this computer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Wanted {
+    pub artist: String,
+    pub title: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_secs: f64,
+    /// Stars, 0 to 5.
+    #[serde(default)]
+    pub rating: u8,
+    #[serde(default)]
+    pub play_count: u32,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub bpm: f64,
+    #[serde(default)]
+    pub cues: Vec<CueMark>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Where the other library said it was: a streaming address like
+    /// `/v4/catalog/tracks/3661838/`, or a path.
+    pub was: String,
+    /// The service it streamed from, as a person would name it, or empty.
+    #[serde(default)]
+    pub service: String,
+    /// The playlists it was in, as `folder/name`, so it can go back into them.
+    #[serde(default)]
+    pub playlists: Vec<(String, String)>,
+}
+
+impl Wanted {
+    /// The record as rekordbox had it, for a streaming or cloud entry.
+    pub fn from_rekordbox(from: &booth_cli::rekordbox::master::Track) -> Self {
+        let mut tags = from.my_tags.clone();
+        if from.rating > 0 {
+            tags.push(format!("{}\u{2605}", from.rating));
+        }
+        Self {
+            artist: from.artist.trim().to_string(),
+            title: from.title.trim().to_string(),
+            album: from.album.trim().to_string(),
+            duration_secs: from.duration_secs,
+            rating: from.rating,
+            play_count: from.play_count,
+            key: from.key.trim().to_string(),
+            bpm: from.bpm,
+            cues: from
+                .cues
+                .iter()
+                .map(|cue| CueMark {
+                    letter: cue.letter,
+                    time_ms: cue.time_ms,
+                    label: cue.label.clone(),
+                    color: crate::job::cue_color(cue.letter),
+                    loop_end_ms: cue.loop_end_ms,
+                })
+                .collect(),
+            tags,
+            was: from.path.to_string_lossy().into_owned(),
+            service: service_of(&from.path.to_string_lossy()).to_string(),
+            playlists: Vec::new(),
+        }
+    }
+
+    /// Whether this is the same record as `other`, for not listing it twice
+    /// when a library is imported again.
+    pub fn same_as(&self, other: &Wanted) -> bool {
+        self.was == other.was
+            || (simplify(&self.artist) == simplify(&other.artist)
+                && simplify(&self.title) == simplify(&other.title)
+                && (self.duration_secs - other.duration_secs).abs() < 2.0)
+    }
+}
+
+/// The streaming service an address belongs to, from the shape rekordbox
+/// writes it in.
+pub fn service_of(was: &str) -> &'static str {
+    let lower = was.to_ascii_lowercase();
+    if lower.starts_with("/v4/catalog/") || lower.starts_with("beatport:") {
+        "Beatport"
+    } else if lower.starts_with("tidal:") {
+        "TIDAL"
+    } else if lower.starts_with("soundcloud:") {
+        "SoundCloud"
+    } else if lower.starts_with("apple-music:") {
+        "Apple Music"
+    } else if lower.trim_start_matches('/').starts_with("contents_") {
+        "rekordbox cloud"
+    } else {
+        ""
+    }
+}
+
+/// One hole in the collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Gap {
+    /// A track whose file is not there, by its id.
+    Track(u32),
+    /// An entry in [`Library::wanted`], by its place there.
+    Wanted(usize),
+}
+
+/// Where a missing file was, and so what would bring it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// Only ever a stream or a cloud copy.
+    Streaming { service: String },
+    /// On a drive that is not plugged in, by the name it mounts under.
+    Drive { name: String },
+    /// On a USB drive rekordbox wrote, which records paths from the drive's
+    /// own root (`/Contents/…`) and not where it was mounted.
+    PlayerDrive,
+    /// Under another computer's home folder, or a Windows drive letter on a
+    /// computer that has none.
+    OtherComputer { owner: String },
+    /// On this computer, and not there any more.
+    Gone,
+}
+
+impl Whereabouts {
+    /// What to do about it, in a line.
+    pub fn advice(&self) -> String {
+        match self {
+            Whereabouts::Streaming { service } if !service.is_empty() => {
+                format!("Streamed from {service}: there was never a file. Find a copy to buy.")
+            }
+            Whereabouts::Streaming { .. } => {
+                "A stream or a cloud copy: there was never a file. Find a copy to buy.".to_string()
+            }
+            Whereabouts::Drive { name } => format!("On the drive called {name}. Plug it in."),
+            Whereabouts::PlayerDrive => {
+                "On a USB drive rekordbox wrote. Plug it in and search.".to_string()
+            }
+            Whereabouts::OtherComputer { owner } => format!(
+                "On another computer ({owner}). Copy the file from there, or plug in a drive \
+                 that has it, and search."
+            ),
+            Whereabouts::Gone => "Not where it was on this computer. Search for it.".to_string(),
+        }
+    }
+}
+
+/// What this computer looks like, for telling whose a path is.
+#[derive(Clone, Debug, Default)]
+pub struct Here {
+    /// This user's home folder.
+    pub home: PathBuf,
+    /// The mount points of the drives plugged in now.
+    pub volumes: Vec<PathBuf>,
+}
+
+impl Here {
+    pub fn now() -> Self {
+        Self {
+            home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            volumes: crate::backup::volumes(),
+        }
+    }
+}
+
+/// Where `was` is, as this computer sees it.
+pub fn whereabouts(was: &str, here: &Here) -> Whereabouts {
+    let service = service_of(was);
+    let path = Path::new(was);
+    if !service.is_empty() {
+        return Whereabouts::Streaming { service: service.to_string() };
+    }
+    if was.starts_with("/Contents/") {
+        return Whereabouts::PlayerDrive;
+    }
+    let parts: Vec<String> =
+        path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    // `/Volumes/NAME/…` on a Mac, `/media/USER/NAME/…` and `/run/media/USER/NAME/…`
+    // on Linux. Plugged in, it would not be missing, so a drive that is
+    // mounted now is not the answer.
+    let drive = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["/", "Volumes", name, ..] => Some(name.to_string()),
+        ["/", "media", _, name, ..] => Some(name.to_string()),
+        ["/", "run", "media", _, name, ..] => Some(name.to_string()),
+        _ => None,
+    };
+    if let Some(name) = drive {
+        let plugged =
+            here.volumes.iter().any(|v| v.file_name().is_some_and(|n| n == name.as_str()));
+        if !plugged {
+            return Whereabouts::Drive { name };
+        }
+    }
+    let windows_drive = was.len() > 2 && was.as_bytes()[1] == b':' && cfg!(unix);
+    let home_of = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["/", "Users" | "home", user, ..] => Some(format!("/{}/{user}", parts[1])),
+        _ => None,
+    };
+    if let Some(home) = home_of {
+        if !here.home.as_os_str().is_empty() && Path::new(&home) != here.home {
+            let owner = Path::new(&home).file_name().unwrap_or_default().to_string_lossy();
+            return Whereabouts::OtherComputer { owner: format!("{owner}'s home folder") };
+        }
+    }
+    if windows_drive {
+        return Whereabouts::OtherComputer { owner: format!("drive {}", &was[..2]) };
+    }
+    Whereabouts::Gone
+}
+
+/// One entry in the queue.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Missing {
+    pub gap: Gap,
+    pub artist: String,
+    pub title: String,
+    pub duration_secs: f64,
+    pub rating: u8,
+    pub play_count: u32,
+    /// Where it was: a path, or a streaming address.
+    pub was: String,
+    pub whereabouts: Whereabouts,
+    /// The size of the file that was read, where it was ever read: a file of
+    /// the same name and size is the same file.
+    pub bytes: u64,
+}
+
+/// A track's stars, which live here as a `4★` tag.
+pub fn rating_of(track: &Track) -> u8 {
+    track
+        .tags
+        .iter()
+        .filter_map(|tag| tag.strip_suffix('\u{2605}')?.trim().parse::<u8>().ok())
+        .max()
+        .unwrap_or(0)
+        .min(5)
+}
+
+/// Everything missing, most missed first.
+///
+/// `exists` is asked about each track's file — a parameter so the tests can
+/// say which files are there without making them.
+pub fn queue(library: &Library, here: &Here, exists: impl Fn(&Path) -> bool) -> Vec<Missing> {
+    let mut found: Vec<Missing> = Vec::new();
+    for track in &library.tracks {
+        // A stem is not a record anybody bought; its parent is.
+        if track.parent.is_some() || track.path.as_os_str().is_empty() || exists(&track.path) {
+            continue;
+        }
+        let was = track.path.to_string_lossy().into_owned();
+        found.push(Missing {
+            gap: Gap::Track(track.id),
+            artist: track.artist.clone(),
+            title: track.title.clone(),
+            duration_secs: track.duration_secs,
+            rating: rating_of(track),
+            play_count: track.play_count,
+            whereabouts: whereabouts(&was, here),
+            was,
+            bytes: track.bytes,
+        });
+    }
+    for (at, wanted) in library.wanted.iter().enumerate() {
+        found.push(Missing {
+            gap: Gap::Wanted(at),
+            artist: wanted.artist.clone(),
+            title: wanted.title.clone(),
+            duration_secs: wanted.duration_secs,
+            rating: wanted.rating,
+            play_count: wanted.play_count,
+            whereabouts: whereabouts(&wanted.was, here),
+            was: wanted.was.clone(),
+            bytes: 0,
+        });
+    }
+    found.sort_by(|a, b| {
+        b.rating
+            .cmp(&a.rating)
+            .then(b.play_count.cmp(&a.play_count))
+            .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+    found
+}
+
+/// The drives a queue is waiting on, with how many tracks each would bring
+/// back, most first.
+pub fn drives_wanted(queue: &[Missing]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for entry in queue {
+        if let Whereabouts::Drive { name } = &entry.whereabouts {
+            *counts.entry(name.clone()).or_default() += 1;
+        }
+    }
+    let mut drives: Vec<_> = counts.into_iter().collect();
+    drives.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    drives
+}
+
+/// Where to look on this computer: the music and download folders, the
+/// library folder, and every drive plugged in.
+pub fn search_roots(here: &Here, library_folder: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![here.home.join("Music"), here.home.join("Downloads")];
+    roots.push(library_folder.to_path_buf());
+    roots.extend(here.volumes.iter().cloned());
+    roots.retain(|root| !root.as_os_str().is_empty() && root.is_dir());
+    roots.sort();
+    roots.dedup();
+    // A root inside another is walked once, as part of the outer one.
+    let all = roots.clone();
+    roots.retain(|root| !all.iter().any(|other| other != root && root.starts_with(other)));
+    roots
+}
+
+/// An audio file found on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnDisk {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+/// How deep to walk. A music folder is artist/album/disc at most, and a drive
+/// rekordbox wrote is `Contents/artist/album`; past twelve is a folder tree
+/// somebody's backup software made, not a music collection.
+const MAX_DEPTH: usize = 12;
+
+/// Every audio file under `roots`, leaving out hidden folders and macOS `._`
+/// files. `stop` is asked between folders, so a long walk can be cancelled.
+pub fn walk(roots: &[PathBuf], stop: &dyn Fn() -> bool) -> Vec<OnDisk> {
+    let mut found = Vec::new();
+    let mut pending: Vec<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, depth)) = pending.pop() {
+        if stop() {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    pending.push((path, depth + 1));
+                }
+            } else if kind.is_file() && booth_cli::discover::is_library(&path) {
+                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                found.push(OnDisk { path, bytes });
+            }
+        }
+    }
+    found
+}
+
+/// A file that could be a missing track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub gap: Gap,
+    pub path: PathBuf,
+    /// The same name and the same size as the file that was read, which is
+    /// as good as the same file. Otherwise a file whose name has the artist
+    /// and the title in it, which is worth a look and not worth trusting.
+    pub sure: bool,
+}
+
+/// The best file on disk for each missing track, where there is one.
+pub fn match_up(queue: &[Missing], files: &[OnDisk]) -> Vec<Candidate> {
+    let mut by_name: HashMap<String, Vec<&OnDisk>> = HashMap::new();
+    let mut simplified: Vec<(String, &OnDisk)> = Vec::with_capacity(files.len());
+    for file in files {
+        if let Some(name) = file.path.file_name() {
+            by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push(file);
+        }
+        simplified.push((simplify(&file.path.to_string_lossy()), file));
+    }
+
+    let mut found = Vec::new();
+    for entry in queue {
+        let name = Path::new(&entry.was)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .filter(|_| !matches!(entry.whereabouts, Whereabouts::Streaming { .. }));
+        let same_name = name.as_ref().and_then(|n| by_name.get(n));
+        if let Some(files) = same_name {
+            let same_size = files.iter().find(|f| entry.bytes > 0 && f.bytes == entry.bytes);
+            if let Some(file) = same_size {
+                found.push(Candidate { gap: entry.gap, path: file.path.clone(), sure: true });
+                continue;
+            }
+            // The same name and nothing to compare sizes against, or a
+            // different size: a re-encode, a retag, or another record.
+            found.push(Candidate { gap: entry.gap, path: files[0].path.clone(), sure: false });
+            continue;
+        }
+        let title = simplify(&entry.title);
+        let artist = simplify(&entry.artist);
+        // A title of one short word ("Intro") is in half the file names on a
+        // drive; it says nothing without an artist beside it.
+        if title.len() < 4 || artist.is_empty() {
+            continue;
+        }
+        let hit = simplified
+            .iter()
+            .find(|(path, _)| path.contains(&title) && path.contains(&artist))
+            .map(|(_, file)| file.path.clone());
+        if let Some(path) = hit {
+            found.push(Candidate { gap: entry.gap, path, sure: false });
+        }
+    }
+    found
+}
+
+/// Put a file in a hole: point a track at where its file is now, or bring a
+/// wanted record in as a track with everything it carried. Returns the
+/// track's id.
+///
+/// A [`Gap::Wanted`] is removed from [`Library::wanted`], which moves every
+/// later one down a place: settle several in descending order, and build the
+/// queue again after.
+pub fn settle(library: &mut Library, gap: Gap, path: &Path) -> Option<u32> {
+    match gap {
+        Gap::Track(id) => {
+            let track = library.get_mut(id)?;
+            track.path = path.to_path_buf();
+            Some(id)
+        }
+        Gap::Wanted(at) => {
+            if at >= library.wanted.len() {
+                return None;
+            }
+            let wanted = library.wanted.remove(at);
+            let id = library.add(path);
+            let track = library.get_mut(id)?;
+            if track.artist.trim().is_empty() {
+                track.artist = wanted.artist.clone();
+            }
+            if track.title.trim().is_empty()
+                || track.path.file_stem().is_some_and(|stem| *stem == *track.title)
+            {
+                track.title = wanted.title.clone();
+            }
+            if track.album.trim().is_empty() {
+                track.album = wanted.album.clone();
+            }
+            track.play_count = track.play_count.max(wanted.play_count);
+            if track.key.trim().is_empty() && !wanted.key.is_empty() {
+                track.key = wanted.key.clone();
+                track.from_rekordbox.key = true;
+            }
+            if !track.has_grid && wanted.bpm > 0.0 {
+                track.bpm = wanted.bpm;
+                track.has_grid = true;
+                track.from_rekordbox.grid = true;
+            }
+            // Cue times are from the stream, and a bought file is the same
+            // master more often than not; where it is not, a look at the
+            // waveform says so at once, and that is less work than placing
+            // eight cues again.
+            if track.cues.is_empty() && !wanted.cues.is_empty() {
+                track.cues = wanted.cues.clone();
+                track.from_rekordbox.cues = true;
+            }
+            for tag in &wanted.tags {
+                if !track.tags.contains(tag) {
+                    track.tags.push(tag.clone());
+                }
+            }
+            track.tags.sort();
+            for (folder, name) in &wanted.playlists {
+                match library.playlists.iter_mut().find(|p| &p.name == name && &p.folder == folder)
+                {
+                    Some(list) if !list.tracks.contains(&id) => list.tracks.push(id),
+                    Some(_) => {}
+                    None => library.playlists.push(crate::library::Playlist {
+                        name: name.clone(),
+                        folder: folder.clone(),
+                        tracks: vec![id],
+                    }),
+                }
+            }
+            Some(id)
+        }
+    }
+}
+
+/// Lower case, letters and digits, single spaces.
+pub fn simplify(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(word.chars().flat_map(char::to_lowercase));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn here() -> Here {
+        Here { home: PathBuf::from("/Users/dj"), volumes: vec![PathBuf::from("/Volumes/STICK")] }
+    }
+
+    #[test]
+    fn a_path_says_which_drive_or_computer_to_fetch_it_from() {
+        let at = |was: &str| whereabouts(was, &here());
+        assert_eq!(
+            at("/Volumes/polyclef02/music/a.flac"),
+            Whereabouts::Drive { name: "polyclef02".into() }
+        );
+        assert_eq!(at("/Volumes/STICK/a.flac"), Whereabouts::Gone, "that drive is plugged in");
+        assert_eq!(
+            at("/Contents/Loopmasters/UnknownAlbum/Demo Track 1.mp3"),
+            Whereabouts::PlayerDrive
+        );
+        assert_eq!(
+            at("/Users/haley/Music/a.mp3"),
+            Whereabouts::OtherComputer { owner: "haley's home folder".into() }
+        );
+        assert_eq!(at("/Users/dj/Music/a.mp3"), Whereabouts::Gone, "this computer's own");
+        assert_eq!(
+            at("/v4/catalog/tracks/3661838/"),
+            Whereabouts::Streaming { service: "Beatport".into() }
+        );
+        assert_eq!(at("tidal:tracks:71866290"), Whereabouts::Streaming { service: "TIDAL".into() });
+        assert_eq!(
+            at("/contents_478273883/x/y.flac"),
+            Whereabouts::Streaming { service: "rekordbox cloud".into() }
+        );
+    }
+
+    #[test]
+    fn the_queue_puts_the_best_rated_then_the_most_played_first() {
+        let mut library = Library::new();
+        for (path, stars, plays) in [
+            ("/gone/a.flac", 0, 50),
+            ("/gone/b.flac", 5, 1),
+            ("/here/c.flac", 5, 99),
+            ("/gone/d.flac", 5, 9),
+        ] {
+            let id = library.add(Path::new(path));
+            let track = library.get_mut(id).unwrap();
+            track.play_count = plays;
+            if stars > 0 {
+                track.tags.push(format!("{stars}\u{2605}"));
+            }
+        }
+        library.wanted.push(Wanted {
+            title: "Streamed".into(),
+            rating: 4,
+            play_count: 200,
+            was: "/v4/catalog/tracks/1/".into(),
+            ..Wanted::default()
+        });
+
+        let queue = queue(&library, &here(), |path| path.starts_with("/here"));
+        let order: Vec<&str> = queue.iter().map(|m| m.was.as_str()).collect();
+        assert_eq!(
+            order,
+            ["/gone/d.flac", "/gone/b.flac", "/v4/catalog/tracks/1/", "/gone/a.flac"],
+            "five stars first, the more played of those first, and a file that is there not at all"
+        );
+    }
+
+    #[test]
+    fn the_same_name_and_size_is_sure_and_a_name_with_the_words_is_only_a_lead() {
+        let entry = |gap, was: &str, artist: &str, title: &str, bytes| Missing {
+            gap,
+            artist: artist.into(),
+            title: title.into(),
+            duration_secs: 0.0,
+            rating: 0,
+            play_count: 0,
+            was: was.into(),
+            whereabouts: Whereabouts::Gone,
+            bytes,
+        };
+        let queue = [
+            entry(Gap::Track(1), "/old/Sirens.flac", "Peverelist", "Sirens", 1000),
+            entry(Gap::Track(2), "/old/track03.mp3", "Kerri Chandler", "Bar A Thym", 0),
+            entry(Gap::Track(3), "/old/Intro.mp3", "", "Intro", 0),
+        ];
+        let files = [
+            OnDisk { path: "/Volumes/X/Music/Sirens.flac".into(), bytes: 1000 },
+            OnDisk { path: "/Users/dj/Music/Kerri Chandler - Bar A Thym.mp3".into(), bytes: 5 },
+            OnDisk { path: "/Users/dj/Music/Somebody - Intro (Edit).mp3".into(), bytes: 5 },
+        ];
+        let found = match_up(&queue, &files);
+        assert_eq!(
+            found,
+            [
+                Candidate {
+                    gap: Gap::Track(1),
+                    path: "/Volumes/X/Music/Sirens.flac".into(),
+                    sure: true
+                },
+                Candidate {
+                    gap: Gap::Track(2),
+                    path: "/Users/dj/Music/Kerri Chandler - Bar A Thym.mp3".into(),
+                    sure: false
+                },
+            ],
+            "and a one-word title with no artist matches nothing"
+        );
+    }
+
+    #[test]
+    fn a_wanted_record_arrives_with_its_prep_and_its_playlists() {
+        let mut library = Library::new();
+        library.wanted.push(Wanted {
+            artist: "Peverelist".into(),
+            title: "Sirens".into(),
+            key: "8A".into(),
+            bpm: 140.0,
+            play_count: 12,
+            cues: vec![CueMark {
+                letter: 4,
+                time_ms: 60_000,
+                label: "drop".into(),
+                color: [0, 0, 0],
+                loop_end_ms: None,
+            }],
+            tags: vec!["5\u{2605}".into()],
+            was: "/v4/catalog/tracks/1/".into(),
+            playlists: vec![("2026".into(), "March".into())],
+            ..Wanted::default()
+        });
+
+        let id = settle(&mut library, Gap::Wanted(0), Path::new("/Users/dj/Downloads/Sirens.flac"))
+            .unwrap();
+        assert!(library.wanted.is_empty(), "no longer wanted");
+        let track = library.get(id).unwrap();
+        assert_eq!(track.title, "Sirens");
+        assert_eq!(track.key, "8A");
+        assert!(track.has_grid);
+        assert_eq!(track.cues.len(), 1);
+        assert_eq!(rating_of(track), 5);
+        assert!(track.from_rekordbox.cues, "kept when Booth analyses it");
+        assert_eq!(library.playlists[0].tracks, vec![id]);
+    }
+
+    #[test]
+    fn a_walk_finds_audio_and_leaves_out_hidden_folders_and_companions() {
+        let root = std::env::temp_dir().join(format!("booth-missing-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Artist/Album")).unwrap();
+        std::fs::create_dir_all(root.join(".Trashes")).unwrap();
+        std::fs::write(root.join("Artist/Album/a.flac"), b"abc").unwrap();
+        std::fs::write(root.join("Artist/Album/._a.flac"), b"x").unwrap();
+        std::fs::write(root.join("Artist/Album/cover.jpg"), b"x").unwrap();
+        std::fs::write(root.join(".Trashes/b.flac"), b"x").unwrap();
+
+        let found = walk(std::slice::from_ref(&root), &|| false);
+        assert_eq!(found, [OnDisk { path: root.join("Artist/Album/a.flac"), bytes: 3 }]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
