@@ -807,6 +807,53 @@ fn confidence_strip(ui: &mut Ui, buckets: &[usize; 10], cut: f32) {
 }
 
 impl App {
+    /// A tick and a slider for each kind that can be answered without asking,
+    /// for Settings. Returns whether anything changed, for the caller to save.
+    pub(super) fn threshold_settings(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        for kind in Kind::ALL.into_iter().filter(|k| k.scored()) {
+            let set = self.automation(kind).filter(|t| *t <= 1.0);
+            let mut on = set.is_some();
+            let floor = match kind {
+                // Below the floor a match is not even asked about.
+                Kind::Match => crate::identify::FLOOR as f32,
+                _ => 0.0,
+            };
+            let mut at = set.unwrap_or(FIRST_CUT).max(floor);
+            ui.horizontal(|ui| {
+                let tick = ui.checkbox(&mut on, kind.plural());
+                let slider = ui.add_enabled(
+                    on,
+                    egui::Slider::new(&mut at, floor..=1.0)
+                        .show_value(false)
+                        .clamping(egui::SliderClamping::Always),
+                );
+                ui.label(
+                    RichText::new(match on {
+                        true => format!("at {} or above", confidence_text(kind, at)),
+                        false => "always ask".to_string(),
+                    })
+                    .font(theme::mono(theme::SMALL))
+                    .color(if on { theme::text() } else { theme::dim() }),
+                );
+                if tick.changed() || slider.changed() {
+                    let threshold = on.then_some(at);
+                    match kind {
+                        Kind::Match => {
+                            self.config.autotag_score = threshold.map(f64::from).unwrap_or(1.01)
+                        }
+                        Kind::Genre => self.config.genre_auto = threshold,
+                        Kind::Words => self.config.words_auto = threshold,
+                        Kind::Naming | Kind::Rename => {}
+                    }
+                    self.review_cuts.remove(&kind);
+                    changed = true;
+                }
+            });
+        }
+        changed
+    }
+
     /// The inbox with room kept for the prep editor under it, the way the
     /// track list keeps it, so moving between the two does not move the
     /// waveform.

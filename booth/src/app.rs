@@ -25,7 +25,9 @@ use crate::sync::{self, Level, Plan};
 use crate::theme;
 use crate::wave;
 
+mod guide;
 mod inbox;
+mod tasks;
 
 /// What the log window is showing.
 ///
@@ -463,6 +465,10 @@ pub struct App {
     review_focus: Option<(crate::review::Kind, u32)>,
     /// Where each kind's bulk-accept slider sits, for this session.
     review_cuts: std::collections::HashMap<crate::review::Kind, f32>,
+    /// The inbox's count and the automatic answers' count when the running
+    /// job began, and what that job left once it ended. See `tasks.rs`.
+    began_with: (usize, usize),
+    finished: Option<tasks::Finished>,
     /// A track's words, open for correcting. See [`App::words_sheet`].
     editing_words: Option<EditingWords>,
     /// Whether the grid controls are showing. See [`App::grid_tools`].
@@ -1280,6 +1286,8 @@ impl App {
             reviewing: false,
             review_focus: None,
             review_cuts: std::collections::HashMap::new(),
+            began_with: (0, 0),
+            finished: None,
             editing_words: None,
             editing_grid: false,
             clashes: Vec::new(),
@@ -1458,7 +1466,56 @@ impl App {
                                 duration_secs: track.duration_secs - 94.0,
                             },
                         });
+                        app.reviewing = true;
+                        app.review_focus = Some((crate::review::Kind::Words, track.id));
                     }
+                }
+                // The inbox with something of each kind in it, at the spread
+                // of confidences a real batch comes back with: a picture of
+                // three matches at 99% is a picture of nothing to decide.
+                "review" => {
+                    let tracks: Vec<Track> = app.library.tracks.iter().take(8).cloned().collect();
+                    for (track, score) in tracks.iter().take(5).zip([0.97, 0.93, 0.88, 0.74, 0.61])
+                    {
+                        app.questions.push(crate::identify::Question {
+                            id: track.id,
+                            current: format!("{:02} {}", track.id, track.title.to_lowercase()),
+                            source: "the file name".into(),
+                            candidate: crate::identify::Match {
+                                score,
+                                artist: track.artist.clone(),
+                                title: track.title.clone(),
+                                album: track.album.clone(),
+                                ..Default::default()
+                            },
+                            from_path: None,
+                        });
+                    }
+                    for (track, (heard, confidence)) in
+                        tracks.iter().skip(5).zip([("Dub Techno", 0.62), ("Breakbeat", 0.31)])
+                    {
+                        app.genre_questions.push(crate::identify::GenreQuestion {
+                            id: track.id,
+                            file_says: "Techno".into(),
+                            heard: heard.into(),
+                            confidence,
+                            guessed: false,
+                        });
+                    }
+                    if let Some(track) = tracks.get(7) {
+                        app.unlike.push(Retag {
+                            id: track.id,
+                            path: track.path.with_file_name("audio_0042.wav"),
+                            artist: track.artist.clone(),
+                            title: track.title.clone(),
+                            album: track.album.clone(),
+                            date: None,
+                            genre: None,
+                            on_existing: booth_cli::tag::OnExisting::Keep,
+                        });
+                    }
+                    app.answered = (crate::review::today(), 6);
+                    app.reviewing = true;
                 }
                 _ => app.sheet = true,
             }
@@ -1650,6 +1707,7 @@ impl App {
 
     /// The middle of the window: the list, the prep editor, or neither.
     fn centre(&mut self, ui: &mut Ui) {
+        self.guide(ui);
         match (self.is_out(Pane::Browser), self.is_out(Pane::Prep)) {
             (false, false) => self.browser(ui),
             (false, true) if self.reviewing => self.review_pane(ui),
@@ -2326,6 +2384,7 @@ impl App {
         crate::info!("started {}", job.name());
         self.started = Some(std::time::Instant::now());
         self.progress = Some((0, 0));
+        self.job_began();
         self.runner = Some(Runner::start(job, self.wake.clone()));
     }
 
@@ -4906,6 +4965,7 @@ impl App {
                         Ok(()) => {
                             crate::info!("finished {name}{took}");
                             self.status = "done".into();
+                            self.job_ended(name);
                         }
                         Err(message) => {
                             crate::error!("{name} failed{took}: {message}");
@@ -7194,12 +7254,13 @@ impl App {
             // running job is reported. A modal progress dialog over a library
             // is a library you cannot use while it works.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match &self.runner {
-                    Some(runner) => {
+                let running = self.runner.as_ref().map(|r| r.name);
+                match running {
+                    Some(name) => {
                         let (done, total) = self.progress.unwrap_or((0, 0));
                         let mut text = match total > 0 {
-                            true => format!("{} {} {done}/{total}", theme::SPINNER, runner.name),
-                            false => format!("{} {}", theme::SPINNER, runner.name),
+                            true => format!("{} {} {done}/{total}", theme::SPINNER, name),
+                            false => format!("{} {}", theme::SPINNER, name),
                         };
                         // Minutes a track means the count alone sits still long
                         // enough to look stuck, so how far into the one in hand
@@ -7218,10 +7279,13 @@ impl App {
                             ))
                             .clicked()
                         {
-                            runner.cancel();
+                            if let Some(runner) = &self.runner {
+                                runner.cancel();
+                            }
                         }
-                        ui.label(RichText::new(text).font(theme::mono(11.5)).color(theme::amber()));
+                        self.tasks_button(ui, text);
                     }
+                    None if self.finished_line(ui) => {}
                     None => {
                         let color =
                             if self.query.has_errors() { theme::alert() } else { theme::dim() };
@@ -13090,27 +13154,22 @@ impl App {
                             changed = true;
                         }
                     });
-                    let mut percent = self.config.autotag_score * 100.0;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut percent, 50.0..=100.0)
-                                .suffix("%")
-                                .text("apply without asking at"),
-                        )
-                        .on_hover_text(
-                            "How sure a lookup has to be before its answer is written in \
-                             without asking. Below this, the match is put to you.",
-                        )
-                        .changed()
-                    {
-                        self.config.autotag_score = percent / 100.0;
+                    // The three thresholds the review inbox has, in one
+                    // place: each one is a decision to stop being asked, and
+                    // Settings is where somebody looks to see what they have
+                    // stopped being asked about.
+                    ui.add_space(6.0);
+                    pane_label(ui, "Answer without asking");
+                    if self.threshold_settings(ui) {
                         changed = true;
                     }
                     ui.label(
                         RichText::new(
-                            "Below this, and for anything that disagrees with a name already in \
-                         the file's tags, the match is put to you instead. Nothing under 50% \
-                         is offered at all.",
+                            "Off means every one waits in To review. On, anything at or above \
+                             the line is answered for you and listed there with what it \
+                             replaced. Never over a name or genre you typed or chose, and a \
+                             file's tags are only written as below. Nothing under 50% is \
+                             offered at all.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
