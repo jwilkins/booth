@@ -13,9 +13,10 @@ commits as their new names.
 
 ## 0.2.2 — not yet tagged
 
-A rekordbox library imported from the computer it is on, the cue rules written
-down as a numbered spec the code follows, demucs's model fetched only after
-asking, and downloads in a window of their own.
+A rekordbox library imported from the computer it is on, the tracks it has no
+file for found or bought again, the cue rules written down as a numbered spec
+the code follows, demucs's model fetched only after asking, and downloads in a
+window of their own.
 
 **Importing from rekordbox**
 
@@ -33,8 +34,24 @@ asking, and downloads in a window of their own.
   rekordbox 7 library of 8,704 tracks, where no cue is numbered 4. Every memory
   cue comes across, where only the first did.
 - Streaming and cloud entries — Beatport, TIDAL, SoundCloud, Apple Music,
-  rekordbox's own cloud copies, 1,950 of that library's rows — and the
-  sampler's own sounds are left out rather than added as missing files.
+  rekordbox's own cloud copies, 1,950 of that library's rows — are not added
+  as missing files. They wait in **Missing tracks** with their cues, key,
+  tempo, rating and playlists. The sampler's own sounds are left out.
+
+**Missing tracks**
+
+- **Add music → Missing tracks…** lists every track with no file on this
+  computer, best rated and then most played first, and says what would bring
+  each back: the drive to plug in (with how many tracks each would return), a
+  USB drive rekordbox wrote, another computer's home folder, or a stream that
+  never had a file.
+- **Search this computer** looks through Music, Downloads, the library folder
+  and every drive plugged in. The same name and size is a sure find, and they
+  can all be taken at once; a name with the artist and title is a lead.
+- The iTunes Store is asked about 25 at a time, matched by artist, title and
+  length to within four seconds, with the price and a link to buy. Every row
+  links to its search on Beatport, Bandcamp, Juno and Traxsource, and to
+  Spotify and Apple Music for listening.
 
 **Cues**
 
