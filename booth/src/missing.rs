@@ -56,6 +56,24 @@ pub struct Wanted {
     /// The playlists it was in, as `folder/name`, so it can go back into them.
     #[serde(default)]
     pub playlists: Vec<(String, String)>,
+    /// For a rekordbox cloud upload, the file it was uploaded from, whose
+    /// name is what the copy in Dropbox or Google Drive is called.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub original: String,
+    /// The file's size as the other library recorded it, or 0.
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// A rekordbox cloud upload's original file, where it is still there.
+///
+/// rekordbox records where an upload came from (`OrgFolderPath`), and the
+/// upload is a copy unless "Move" was chosen, so the original is often where
+/// it was. Only for the cloud: a Beatport or TIDAL stream never had one.
+pub fn cloud_original(from: &booth_cli::rekordbox::master::Track) -> Option<PathBuf> {
+    let cloud = service_of(&from.path.to_string_lossy()) == "rekordbox cloud";
+    (cloud && !from.original.as_os_str().is_empty() && from.original.is_file())
+        .then(|| from.original.clone())
 }
 
 impl Wanted {
@@ -89,6 +107,8 @@ impl Wanted {
             was: from.path.to_string_lossy().into_owned(),
             service: service_of(&from.path.to_string_lossy()).to_string(),
             playlists: Vec::new(),
+            original: from.original.to_string_lossy().into_owned(),
+            bytes: from.bytes,
         }
     }
 
@@ -151,6 +171,11 @@ impl Whereabouts {
     /// What to do about it, in a line.
     pub fn advice(&self) -> String {
         match self {
+            Whereabouts::Streaming { service } if service == "rekordbox cloud" => {
+                "In rekordbox's cloud, in Dropbox or Google Drive. With its app installed and \
+                 signed in, search: an online-only file downloads as it is taken."
+                    .to_string()
+            }
             Whereabouts::Streaming { service } if !service.is_empty() => {
                 format!("Streamed from {service}: there was never a file. Find a copy to buy.")
             }
@@ -248,6 +273,9 @@ pub struct Missing {
     /// The size of the file that was read, where it was ever read: a file of
     /// the same name and size is the same file.
     pub bytes: u64,
+    /// The file a cloud upload was made from, whose name its copy in the
+    /// cloud folder carries; empty for anything else.
+    pub original: String,
 }
 
 /// A track's stars, which live here as a `4★` tag.
@@ -283,6 +311,7 @@ pub fn queue(library: &Library, here: &Here, exists: impl Fn(&Path) -> bool) -> 
             whereabouts: whereabouts(&was, here),
             was,
             bytes: track.bytes,
+            original: String::new(),
         });
     }
     for (at, wanted) in library.wanted.iter().enumerate() {
@@ -295,7 +324,8 @@ pub fn queue(library: &Library, here: &Here, exists: impl Fn(&Path) -> bool) -> 
             play_count: wanted.play_count,
             whereabouts: whereabouts(&wanted.was, here),
             was: wanted.was.clone(),
-            bytes: 0,
+            bytes: wanted.bytes,
+            original: wanted.original.clone(),
         });
     }
     found.sort_by(|a, b| {
@@ -326,6 +356,7 @@ pub fn drives_wanted(queue: &[Missing]) -> Vec<(String, usize)> {
 /// library folder, and every drive plugged in.
 pub fn search_roots(here: &Here, library_folder: &Path) -> Vec<PathBuf> {
     let mut roots = vec![here.home.join("Music"), here.home.join("Downloads")];
+    roots.extend(cloud_folders(here));
     roots.push(library_folder.to_path_buf());
     roots.extend(here.volumes.iter().cloned());
     roots.retain(|root| !root.as_os_str().is_empty() && root.is_dir());
@@ -335,6 +366,27 @@ pub fn search_roots(here: &Here, library_folder: &Path) -> Vec<PathBuf> {
     let all = roots.clone();
     roots.retain(|root| !all.iter().any(|other| other != root && root.starts_with(other)));
     roots
+}
+
+/// Where Dropbox and Google Drive keep their folders on this computer, where
+/// their apps are installed: under `~/Library/CloudStorage` for the current
+/// macOS clients, and `~/Dropbox` or `~/Google Drive` for older ones.
+///
+/// rekordbox's cloud uploads go into a rekordbox folder in one of these, and
+/// files the app keeps online-only are listed with their full size and
+/// downloaded by the app when read, which is what taking one does.
+pub fn cloud_folders(here: &Here) -> Vec<PathBuf> {
+    let mut found = vec![here.home.join("Dropbox"), here.home.join("Google Drive")];
+    if let Ok(entries) = std::fs::read_dir(here.home.join("Library/CloudStorage")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("dropbox") || name.starts_with("googledrive") {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.retain(|folder| folder.is_dir());
+    found
 }
 
 /// An audio file found on this computer.
@@ -404,10 +456,14 @@ pub fn match_up(queue: &[Missing], files: &[OnDisk]) -> Vec<Candidate> {
 
     let mut found = Vec::new();
     for entry in queue {
-        let name = Path::new(&entry.was)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .filter(|_| !matches!(entry.whereabouts, Whereabouts::Streaming { .. }));
+        // A cloud copy carries the name of the file it was uploaded from;
+        // a stream's address is no file name at all.
+        let named_by = match entry.original.is_empty() {
+            false => entry.original.as_str(),
+            true if matches!(entry.whereabouts, Whereabouts::Streaming { .. }) => "",
+            true => entry.was.as_str(),
+        };
+        let name = Path::new(named_by).file_name().map(|n| n.to_string_lossy().to_lowercase());
         let same_name = name.as_ref().and_then(|n| by_name.get(n));
         if let Some(files) = same_name {
             let same_size = files.iter().find(|f| entry.bytes > 0 && f.bytes == entry.bytes);
@@ -604,6 +660,7 @@ mod tests {
             was: was.into(),
             whereabouts: Whereabouts::Gone,
             bytes,
+            original: String::new(),
         };
         let queue = [
             entry(Gap::Track(1), "/old/Sirens.flac", "Peverelist", "Sirens", 1000),
@@ -667,6 +724,50 @@ mod tests {
         assert_eq!(rating_of(track), 5);
         assert!(track.from_rekordbox.cues, "kept when Booth analyses it");
         assert_eq!(library.playlists[0].tracks, vec![id]);
+    }
+
+    #[test]
+    fn a_cloud_upload_is_found_by_its_original_name_and_size() {
+        let queue = [Missing {
+            gap: Gap::Wanted(0),
+            artist: "Gigi D'Agostino".into(),
+            title: "You Spin Me Round".into(),
+            duration_secs: 0.0,
+            rating: 0,
+            play_count: 0,
+            was: "/contents_774254372/gigi d'agostino/tecno fes 2/066. gigi d'agostino - you spin me round (l.flac".into(),
+            whereabouts: Whereabouts::Streaming { service: "rekordbox cloud".into() },
+            bytes: 30_011_508,
+            original: "/Users/j/Music/Playlists/066. Gigi D'Agostino - You Spin Me Round (Like A Record).flac".into(),
+        }];
+        let files = [OnDisk {
+            path: "/Users/dj/Library/CloudStorage/Dropbox/rekordbox/066. Gigi D'Agostino - You Spin Me Round (Like A Record).flac".into(),
+            bytes: 30_011_508,
+        }];
+        let found = match_up(&queue, &files);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].sure, "the same name and size: {found:?}");
+    }
+
+    #[test]
+    fn a_cloud_folder_is_where_the_dropbox_and_google_drive_apps_keep_it() {
+        let home = std::env::temp_dir().join(format!("booth-cloud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Library/CloudStorage/Dropbox")).unwrap();
+        std::fs::create_dir_all(home.join("Library/CloudStorage/GoogleDrive-dj@example.com"))
+            .unwrap();
+        std::fs::create_dir_all(home.join("Library/CloudStorage/OneDrive-Personal")).unwrap();
+        let here = Here { home: home.clone(), volumes: Vec::new() };
+        let mut found = cloud_folders(&here);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                home.join("Library/CloudStorage/Dropbox"),
+                home.join("Library/CloudStorage/GoogleDrive-dj@example.com"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

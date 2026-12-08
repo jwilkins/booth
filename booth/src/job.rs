@@ -1714,8 +1714,13 @@ fn read_rekordbox_analysis(
     use rayon::prelude::*;
     use std::sync::atomic::AtomicUsize;
 
-    let wanted: Vec<_> =
-        collection.tracks.iter().filter(|track| track.source == Source::File).collect();
+    let wanted: Vec<_> = collection
+        .tracks
+        .iter()
+        .filter(|track| {
+            track.source == Source::File || crate::missing::cloud_original(track).is_some()
+        })
+        .collect();
     let total = wanted.len();
     let done = AtomicUsize::new(0);
     let unreadable = AtomicUsize::new(0);

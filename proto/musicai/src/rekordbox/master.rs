@@ -47,6 +47,14 @@ pub struct Track {
     /// What kind of entry this is, which decides whether there is a file to
     /// bring across at all.
     pub source: Source,
+    /// Where the file was before rekordbox uploaded it to its cloud
+    /// (`OrgFolderPath`), or empty. On the library this was measured on, 174
+    /// of 188 cloud entries had one, most under `~/Music` or on a drive: the
+    /// upload copies, so the original is often still there.
+    pub original: PathBuf,
+    /// The file's size in bytes as rekordbox recorded it, or 0. With the
+    /// name, what tells a copy of the file from another record.
+    pub bytes: u64,
 }
 
 /// Where a track in `master.db` actually lives.
@@ -293,7 +301,7 @@ impl Present {
     }
 }
 
-const TRACK_COLUMNS: [&str; 17] = [
+const TRACK_COLUMNS: [&str; 19] = [
     "ID",
     "FolderPath",
     "FileNameL",
@@ -311,6 +319,8 @@ const TRACK_COLUMNS: [&str; 17] = [
     "StockDate",
     "AnalysisDataPath",
     "ServiceID",
+    "OrgFolderPath",
+    "FileSize",
 ];
 
 fn read_tracks(
@@ -347,6 +357,8 @@ fn read_tracks(
             text(14),
             text(15),
             number(16),
+            text(17),
+            number(18),
         ))
     })?;
 
@@ -370,6 +382,8 @@ fn read_tracks(
             _stock,
             analysis,
             service,
+            original,
+            size,
         ) = row;
         let Some(id) = id else { continue };
         let path = join_path(folder.as_deref(), filename.as_deref());
@@ -397,6 +411,8 @@ fn read_tracks(
             my_tags: my_tags.remove(&id).unwrap_or_default(),
             analysis: analysis.unwrap_or_default().trim().to_string(),
             source: Source::of(&path, service),
+            original: PathBuf::from(original.unwrap_or_default().trim()),
+            bytes: size.unwrap_or_default().max(0.0) as u64,
             id,
         });
     }
