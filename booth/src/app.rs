@@ -398,6 +398,10 @@ pub struct App {
     rekordbox: Option<booth_cli::rekordbox::master::Installation>,
     /// The import sheet, while it is open.
     importing: Option<ImportSheet>,
+    /// The missing tracks sheet, while it is open.
+    missing: Option<MissingSheet>,
+    /// Which missing track a file is being chosen for, by where it was.
+    choosing_for: Option<String>,
     /// Set when a panel has been dragged and the new size is not written out
     /// yet. See [`App::save_layout`].
     layout_moved: bool,
@@ -1036,11 +1040,35 @@ impl ImportSheet {
     }
 }
 
+/// What the missing tracks sheet knows: the queue, and what has been found
+/// for it so far, keyed by where each track was so a rebuilt queue keeps it.
+#[derive(Clone, Debug, Default)]
+struct MissingSheet {
+    queue: Vec<crate::missing::Missing>,
+    found: std::collections::HashMap<String, crate::missing::Candidate>,
+    offers: std::collections::HashMap<String, booth_cli::tag::stores::Offer>,
+    /// Asked of the iTunes Store, whatever it answered.
+    asked: std::collections::HashSet<String>,
+    /// How many audio files the last search looked through, once there has
+    /// been one.
+    searched: Option<usize>,
+}
+
+/// How many of the queue the iTunes Store is asked about at a time. Twenty a
+/// minute is what Apple asks for, so this is a minute and a quarter.
+const STORE_BATCH: usize = 25;
+
+/// How many rows the sheet draws. A rekordbox library can have two thousand
+/// holes, and the top of the list is what gets worked on.
+const MISSING_ROWS: usize = 300;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Picking {
     Music,
     /// A rekordbox `master.db`, or the folder holding one.
     Rekordbox,
+    /// A file for one missing track: see [`App::choosing_for`].
+    MissingFile,
     Drive,
     Image,
     LibraryFolder,
@@ -1208,6 +1236,8 @@ impl App {
             renames: Vec::new(),
             rekordbox: None,
             importing: None,
+            missing: None,
+            choosing_for: None,
             layout_moved: false,
             pending_save: false,
             pending_rebuild: false,
@@ -2718,6 +2748,8 @@ impl App {
         let mut companions = 0usize;
         let mut streaming = 0usize;
         let mut sampler = 0usize;
+        // rekordbox id to its place among the wanted, for their playlists.
+        let mut wanted_at: HashMap<String, usize> = HashMap::new();
         // rekordbox id to this collection's id, so the playlists can be
         // rebuilt afterwards.
         let mut ours: HashMap<String, u32> = HashMap::new();
@@ -2733,7 +2765,17 @@ impl App {
             match track.source {
                 Source::File => {}
                 Source::Streaming => {
-                    streaming += 1;
+                    // No file, but a record somebody played: it waits in the
+                    // missing tracks to be found or bought.
+                    let wanted = crate::missing::Wanted::from_rekordbox(track);
+                    match self.library.wanted.iter().position(|w| w.same_as(&wanted)) {
+                        Some(at) => wanted_at.insert(track.id.clone(), at),
+                        None => {
+                            self.library.wanted.push(wanted);
+                            streaming += 1;
+                            wanted_at.insert(track.id.clone(), self.library.wanted.len() - 1)
+                        }
+                    };
                     continue;
                 }
                 Source::Sampler => {
@@ -2768,6 +2810,18 @@ impl App {
             true => self.merge_rekordbox_playlists(collection, &ours),
             false => 0,
         };
+        if bring.playlists {
+            for playlist in &collection.playlists {
+                for id in &playlist.track_ids {
+                    let Some(at) = wanted_at.get(id) else { continue };
+                    let entry = (playlist.folder.clone(), playlist.name.clone());
+                    let lists = &mut self.library.wanted[*at].playlists;
+                    if !lists.contains(&entry) {
+                        lists.push(entry);
+                    }
+                }
+            }
+        }
 
         crate::info!(
             "rekordbox: added {added}, filled in {filled}, {playlists} playlists, \
@@ -2783,8 +2837,11 @@ impl App {
             said.push_str(&format!(" · {missing} files not where rekordbox left them"));
         }
         if streaming > 0 {
-            crate::info!("rekordbox: left out {streaming} streaming entries");
-            said.push_str(&format!(" · {} left out", plural(streaming, "streaming track")));
+            crate::info!("rekordbox: {streaming} streaming entries wait in the missing tracks");
+            said.push_str(&format!(
+                " · {} in Missing tracks to find or buy",
+                plural(streaming, "streaming track")
+            ));
         }
         if sampler > 0 {
             crate::info!("rekordbox: left out {sampler} of its sampler's own sounds");
@@ -2835,19 +2892,14 @@ impl App {
         brought
     }
 
-    /// **Add music**, which is a menu when there is a rekordbox library on
-    /// this computer to bring across, and a plain button when there is not.
+    /// **Add music**: folders, the rekordbox library on this computer where
+    /// there is one, and the tracks the collection has no file for.
     ///
-    /// A plain button rather than a menu of one, so a computer without
-    /// rekordbox sees exactly what it always did, and an item that could only
-    /// say "nothing found" is never offered.
+    /// The rekordbox item is left out rather than greyed where no library was
+    /// found, because an item that could only say "nothing found" is not an
+    /// offer.
     fn add_music_button(&mut self, ui: &mut Ui, idle: bool) {
-        let Some(found) = self.rekordbox.clone() else {
-            if ui.add_enabled(idle, egui::Button::new("Add music…")).clicked() {
-                self.want_pick = Some(Picking::Music);
-            }
-            return;
-        };
+        let found = self.rekordbox.clone();
         ui.add_enabled_ui(idle, |ui| {
             ui.menu_button("Add music…", |ui| {
                 ui.set_min_width(220.0);
@@ -2856,24 +2908,267 @@ impl App {
                     self.want_pick = Some(Picking::Music);
                     ui.close();
                 }
+                if let Some(found) = &found {
+                    if ui
+                        .button("Import from rekordbox…")
+                        .on_hover_text(format!(
+                            "Bring across the rekordbox library at {}: its tracks, and as \
+                             much of its prep as you choose.",
+                            found.db.display()
+                        ))
+                        .clicked()
+                    {
+                        self.importing = Some(ImportSheet::new(found.clone()));
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui
-                    .button("Import from rekordbox…")
-                    .on_hover_text(format!(
-                        "Bring across the rekordbox library at {}: its tracks, and as much of \
-                         its prep as you choose.",
-                        found.db.display()
-                    ))
+                    .button("Missing tracks…")
+                    .on_hover_text(
+                        "Tracks with no file on this computer — moved, on a drive that is not \
+                         plugged in, or only ever streamed — most played first, with where to \
+                         find each or buy it again.",
+                    )
                     .clicked()
                 {
-                    self.importing = Some(ImportSheet::new(found.clone()));
+                    self.open_missing();
                     ui.close();
                 }
             })
             .response
-            .on_hover_text(
-                "Add folders of music, or import the rekordbox library on this computer.",
-            );
+            .on_hover_text("Add folders of music, import from rekordbox, or find missing tracks.");
         });
+    }
+
+    /// Build the missing tracks queue and open the sheet on it.
+    ///
+    /// Asks the disk about every track, which is a stat each: a few hundred
+    /// milliseconds for ten thousand tracks on a local disk, and the reason
+    /// it happens when the sheet opens rather than every frame.
+    fn open_missing(&mut self) {
+        let here = crate::missing::Here::now();
+        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
+        crate::info!("{} missing", plural(queue.len(), "track"));
+        let mut sheet = self.missing.take().unwrap_or_default();
+        sheet.queue = queue;
+        self.missing = Some(sheet);
+    }
+
+    /// Put files in holes, as (where the track was, the file that is it).
+    ///
+    /// Keyed by where each was rather than by place in the queue, because a
+    /// wanted record's place moves as others before it are settled.
+    fn settle_missing(&mut self, finds: &[(String, PathBuf)]) {
+        let here = crate::missing::Here::now();
+        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
+        let mut gaps: Vec<(crate::missing::Gap, PathBuf)> = finds
+            .iter()
+            .filter_map(|(was, path)| {
+                queue.iter().find(|m| &m.was == was).map(|m| (m.gap, path.clone()))
+            })
+            .collect();
+        // Wanted records last and from the end, so each removal leaves the
+        // places of the ones still to come where they were.
+        gaps.sort_by_key(|(gap, _)| match gap {
+            crate::missing::Gap::Track(id) => (0, u64::from(*id)),
+            crate::missing::Gap::Wanted(at) => (1, u64::MAX - *at as u64),
+        });
+        let mut settled = Vec::new();
+        for (gap, path) in gaps {
+            if let Some(id) = crate::missing::settle(&mut self.library, gap, &path) {
+                settled.push(id);
+            }
+        }
+        if settled.is_empty() {
+            return;
+        }
+        crate::info!("{} back in the collection", plural(settled.len(), "missing track"));
+        self.note(
+            format!("{} back in the collection", plural(settled.len(), "track")),
+            theme::go(),
+        );
+        if let Some(sheet) = &mut self.missing {
+            for (was, _) in finds {
+                sheet.found.remove(was);
+            }
+        }
+        self.open_missing();
+        self.rebuild();
+        self.save();
+        // Read what the files say about themselves: a moved file may have been
+        // retagged, and a bought one has never been read.
+        let unread: Vec<u32> = settled
+            .iter()
+            .copied()
+            .filter(|id| self.library.get(*id).is_some_and(|t| !t.analyzed))
+            .collect();
+        if !unread.is_empty() {
+            self.analyze_tracks(&unread);
+        }
+    }
+
+    /// The missing tracks: what to plug in, what was found, and where to buy
+    /// the rest.
+    fn missing_sheet(&mut self, ctx: &egui::Context) {
+        let Some(sheet) = self.missing.clone() else { return };
+        let mut open = true;
+        let idle = !self.running();
+        let mut search = false;
+        let mut look_up: Vec<(String, String, String, f64)> = Vec::new();
+        let mut settle: Vec<(String, PathBuf)> = Vec::new();
+        let mut choose: Option<String> = None;
+        let mut refresh = false;
+
+        let drives = crate::missing::drives_wanted(&sheet.queue);
+        let sure: Vec<(String, PathBuf)> = sheet
+            .found
+            .iter()
+            .filter(|(_, c)| c.sure)
+            .map(|(was, c)| (was.clone(), c.path.clone()))
+            .collect();
+        let unasked: Vec<&crate::missing::Missing> = sheet
+            .queue
+            .iter()
+            .filter(|m| !sheet.asked.contains(&m.was) && !sheet.found.contains_key(&m.was))
+            .filter(|m| !m.title.trim().is_empty())
+            .take(STORE_BATCH)
+            .collect();
+
+        egui::Window::new("Missing tracks")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(780.0)
+            .default_height(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .max_height(sheet_height(ctx))
+            .frame(sheet_frame())
+            .show(ctx, |ui| {
+                if sheet.queue.is_empty() {
+                    ui.label(
+                        RichText::new("Every track in the collection has its file.")
+                            .color(theme::go()),
+                    );
+                    return;
+                }
+                hint(
+                    ui,
+                    &format!(
+                        "{} with no file on this computer, best rated and most played first.",
+                        plural(sheet.queue.len(), "track")
+                    ),
+                );
+                for (name, count) in drives.iter().take(6) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Plug in {name}, which has {} of these.",
+                            plural(*count, "track")
+                        ))
+                        .color(theme::amber()),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Search this computer"))
+                        .on_hover_text(
+                            "Look through Music, Downloads, the library folder and every drive \
+                             plugged in. The same name and size as the file that was read is a \
+                             sure find; a file whose name has the artist and title is a lead.",
+                        )
+                        .clicked()
+                    {
+                        search = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && !unasked.is_empty(),
+                            egui::Button::new(format!(
+                                "Look up {} in the iTunes Store",
+                                unasked.len()
+                            )),
+                        )
+                        .on_hover_text(
+                            "Ask the iTunes Store for the next tracks in the list that have not \
+                             been found, matched by artist, title and length. About three \
+                             seconds a track, which is what Apple asks for.",
+                        )
+                        .clicked()
+                    {
+                        look_up = unasked
+                            .iter()
+                            .map(|m| (m.was.clone(), m.artist.clone(), m.title.clone(), m.duration_secs))
+                            .collect();
+                    }
+                    if ui
+                        .add_enabled(!sure.is_empty(), egui::Button::new(format!("Use the sure finds ({})", sure.len())))
+                        .on_hover_text(
+                            "Point each of these tracks at the file found with its name and size.",
+                        )
+                        .clicked()
+                    {
+                        settle = sure.clone();
+                    }
+                    if ui
+                        .button("Check again")
+                        .on_hover_text("Look at the files again, after plugging in a drive or copying files over.")
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                });
+                if let Some(looked_at) = sheet.searched {
+                    hint(
+                        ui,
+                        &format!(
+                            "The last search looked through {} and found {}.",
+                            plural(looked_at, "audio file"),
+                            plural(sheet.found.len(), "candidate")
+                        ),
+                    );
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for entry in sheet.queue.iter().take(MISSING_ROWS) {
+                        missing_row(ui, entry, &sheet, idle, &mut settle, &mut choose);
+                        ui.separator();
+                    }
+                    if sheet.queue.len() > MISSING_ROWS {
+                        hint(
+                            ui,
+                            &format!(
+                                "And {} more. Bring some of these back and the next come up.",
+                                sheet.queue.len() - MISSING_ROWS
+                            ),
+                        );
+                    }
+                });
+            });
+
+        if !open {
+            self.missing = None;
+            return;
+        }
+        if refresh {
+            self.open_missing();
+        }
+        if search {
+            let here = crate::missing::Here::now();
+            let roots = crate::missing::search_roots(&here, &self.config.library_path);
+            crate::info!("searching {} folders for missing tracks", roots.len());
+            self.start(Job::SearchMissing { queue: sheet.queue.clone(), roots });
+        }
+        if !look_up.is_empty() {
+            self.start(Job::StoreLookup { wanted: look_up, country: storefront() });
+        }
+        if let Some(was) = choose {
+            self.choosing_for = Some(was);
+            self.want_pick = Some(Picking::MissingFile);
+        }
+        if !settle.is_empty() {
+            self.settle_missing(&settle);
+        }
     }
 
     /// The import sheet: everything, the tracks alone, or a tick per part.
@@ -4300,6 +4595,37 @@ impl App {
                         track.path = to;
                     }
                     changed = true;
+                }
+                Update::MissingFound { candidates, looked_at } => {
+                    if let Some(sheet) = &mut self.missing {
+                        sheet.searched = Some(looked_at);
+                        for candidate in candidates {
+                            let was = sheet
+                                .queue
+                                .iter()
+                                .find(|m| m.gap == candidate.gap)
+                                .map(|m| m.was.clone());
+                            if let Some(was) = was {
+                                sheet.found.insert(was, candidate);
+                            }
+                        }
+                        let sure = sheet.found.values().filter(|c| c.sure).count();
+                        let said = format!(
+                            "looked through {}: {} found, {} sure",
+                            plural(looked_at, "audio file"),
+                            sheet.found.len(),
+                            sure
+                        );
+                        self.note(said, theme::go());
+                    }
+                }
+                Update::Offer { was, offer } => {
+                    if let Some(sheet) = &mut self.missing {
+                        sheet.asked.insert(was.clone());
+                        if let Some(offer) = offer {
+                            sheet.offers.insert(was, offer);
+                        }
+                    }
                 }
                 Update::Rekordbox(imported) => {
                     let brought = self.merge_rekordbox(&imported);
@@ -5866,6 +6192,9 @@ impl eframe::App for App {
         if self.importing.is_some() {
             self.import_sheet(ctx);
         }
+        if self.missing.is_some() {
+            self.missing_sheet(ctx);
+        }
         if self.checked.is_some() {
             self.verify_sheet(ctx);
         }
@@ -6246,6 +6575,113 @@ fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) {
     track.bitrate_kbps = bitrate(track.bytes, analyzed.duration_secs);
     track.tempo_octave = analyzed.tempo_octave.clone();
     track.analyzed = true;
+}
+
+/// One missing track: what it is, where it was, what was found, and where it
+/// could be bought.
+fn missing_row(
+    ui: &mut Ui,
+    entry: &crate::missing::Missing,
+    sheet: &MissingSheet,
+    idle: bool,
+    settle: &mut Vec<(String, PathBuf)>,
+    choose: &mut Option<String>,
+) {
+    use booth_cli::tag::stores::Store;
+    ui.horizontal_wrapped(|ui| {
+        let stars = "\u{2605}".repeat(usize::from(entry.rating));
+        ui.label(
+            RichText::new(format!("{stars:<5}")).font(theme::mono(10.0)).color(theme::amber()),
+        );
+        let name = match entry.artist.trim().is_empty() {
+            true => entry.title.clone(),
+            false => format!("{} \u{2014} {}", entry.artist, entry.title),
+        };
+        ui.label(RichText::new(name).color(theme::text()));
+        if entry.play_count > 0 {
+            ui.label(
+                RichText::new(plural(entry.play_count as usize, "play"))
+                    .color(theme::dim())
+                    .size(theme::SMALL),
+            );
+        }
+    });
+    hint(ui, &entry.whereabouts.advice());
+    ui.indent(&entry.was, |ui| {
+        path_label(ui, Path::new(&entry.was), theme::dim());
+        if let Some(found) = sheet.found.get(&entry.was) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(match found.sure {
+                        true => "found:",
+                        false => "maybe:",
+                    })
+                    .color(if found.sure { theme::go() } else { theme::amber() })
+                    .size(theme::SMALL),
+                );
+                path_label(ui, &found.path, theme::text());
+                if ui
+                    .add_enabled(idle, egui::Button::new("Use this file"))
+                    .on_hover_text("Point the track at this file.")
+                    .clicked()
+                {
+                    settle.push((entry.was.clone(), found.path.clone()));
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(idle, egui::Button::new("Choose file…"))
+                .on_hover_text("Point the track at a file you have, such as one just bought.")
+                .clicked()
+            {
+                *choose = Some(entry.was.clone());
+            }
+            if let Some(offer) = sheet.offers.get(&entry.was) {
+                let label = match &offer.price {
+                    Some(price) => format!("Buy on the iTunes Store, {price}"),
+                    None => "On the iTunes Store".to_string(),
+                };
+                ui.hyperlink_to(label, &offer.url)
+                    .on_hover_text(format!("{} \u{2014} {}", offer.artist, offer.title));
+            } else if sheet.asked.contains(&entry.was) {
+                ui.label(
+                    RichText::new("not in the iTunes Store at this length")
+                        .color(theme::dim())
+                        .size(theme::SMALL),
+                );
+            }
+            for store in Store::ALL {
+                if store == Store::ItunesStore && sheet.offers.contains_key(&entry.was) {
+                    continue;
+                }
+                let url = store.search_url(&entry.artist, &entry.title);
+                let about = match store.sells_files() {
+                    true => format!("Search {} for it, to buy a copy.", store.name()),
+                    false => format!(
+                        "Search {} for it, to listen. It sells no files, so it cannot fill \
+                         the hole.",
+                        store.name()
+                    ),
+                };
+                ui.hyperlink_to(RichText::new(store.name()).size(theme::SMALL), url)
+                    .on_hover_text(about);
+            }
+        });
+    });
+}
+
+/// The iTunes storefront to ask, from the locale: `en_GB` is `GB`. The US
+/// store where the locale says nothing.
+fn storefront() -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .find_map(|locale| {
+            let region = locale.split(['.', '@']).next()?.split('_').nth(1)?.to_string();
+            (region.len() == 2 && region.chars().all(|c| c.is_ascii_uppercase())).then_some(region)
+        })
+        .unwrap_or_else(|| "US".to_string())
 }
 
 /// A line of small, dim explanation under a choice.
@@ -15893,6 +16329,15 @@ impl App {
                         .map(|f| f.path().to_path_buf())
                         .collect()
                 }
+                Picking::MissingFile => block_on(
+                    dialog
+                        .set_title("The file for this track")
+                        .add_filter("audio", &booth_cli::discover::LIBRARY)
+                        .pick_file(),
+                )
+                .into_iter()
+                .map(|f| f.path().to_path_buf())
+                .collect(),
                 Picking::Rekordbox => block_on(
                     dialog
                         .set_title("rekordbox master.db")
@@ -15926,6 +16371,12 @@ impl App {
 
         match what {
             Picking::Music if !paths.is_empty() => self.import(paths),
+            Picking::MissingFile => {
+                let was = self.choosing_for.take();
+                if let (Some(was), Some(path)) = (was, paths.into_iter().next()) {
+                    self.settle_missing(&[(was, path)]);
+                }
+            }
             Picking::Rekordbox => {
                 if let Some(path) = paths.into_iter().next() {
                     self.importing = Some(ImportSheet::new(
@@ -17604,8 +18055,21 @@ mod tests {
             });
             let paths: Vec<_> = app.library.tracks.iter().map(|t| t.path.clone()).collect();
             assert_eq!(paths, [PathBuf::from("/music/a.flac")], "{said}");
-            assert!(said.contains("1 streaming track left out"), "{said}");
+            assert!(said.contains("1 streaming track in Missing tracks"), "{said}");
+            assert_eq!(app.library.wanted.len(), 1, "the stream waits to be found or bought");
+            assert_eq!(app.library.wanted[0].service, "Beatport");
             assert!(app.library.playlists.is_empty(), "playlists were not asked for");
+
+            // Imported again, it is not wanted twice.
+            app.merge_rekordbox(&job::Imported {
+                collection: Collection {
+                    tracks: vec![entry("2", "/v4/catalog/tracks/3661838/", Source::Streaming)],
+                    playlists: vec![],
+                },
+                analyses: Default::default(),
+                bring,
+            });
+            assert_eq!(app.library.wanted.len(), 1);
         }
 
         #[test]
@@ -17649,7 +18113,10 @@ mod tests {
                 harness.query_by_label("Import from rekordbox…").is_none(),
                 "no rekordbox here, so nothing offered"
             );
-            assert!(harness.state().want_pick == Some(Picking::Music), "a plain button");
+            harness.get_by_label("Missing tracks…");
+            harness.get_by_label("Folders…").click();
+            harness.run();
+            assert!(harness.state().want_pick == Some(Picking::Music));
 
             let mut found = app("add-music-rekordbox");
             found.rekordbox = Some(booth_cli::rekordbox::master::Installation {
@@ -17663,6 +18130,51 @@ mod tests {
             harness.run();
             let sheet = harness.state().importing.clone().expect("the sheet opens");
             assert_eq!(sheet.bring(), Bring::EVERYTHING, "everything unless told otherwise");
+        }
+
+        #[test]
+        fn the_missing_tracks_sheet_says_where_each_was_and_puts_a_find_back() {
+            let mut app = app("missing-sheet");
+            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let gone = app.library.add(Path::new("/Volumes/polyclef02/music/Sirens.flac"));
+            let track = app.library.get_mut(gone).unwrap();
+            track.artist = "Peverelist".into();
+            track.title = "Sirens".into();
+            track.tags.push("5\u{2605}".into());
+            app.library.wanted.push(crate::missing::Wanted {
+                artist: "Kerri Chandler".into(),
+                title: "Bar A Thym".into(),
+                was: "/v4/catalog/tracks/1/".into(),
+                ..Default::default()
+            });
+            app.open_missing();
+            let found = dir.join("Sirens.flac");
+            std::fs::write(&found, b"the file").unwrap();
+            let sheet = app.missing.as_mut().unwrap();
+            assert_eq!(sheet.queue.len(), 2);
+            assert_eq!(sheet.queue[0].title, "Sirens", "five stars first");
+            sheet.found.insert(
+                "/Volumes/polyclef02/music/Sirens.flac".into(),
+                crate::missing::Candidate {
+                    gap: crate::missing::Gap::Track(gone),
+                    path: found.clone(),
+                    sure: true,
+                },
+            );
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.missing_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("Plug in polyclef02, which has 1 track of these.");
+            harness.get_by_label_contains("Streamed from Beatport");
+            harness.get_by_label_contains("Look up 1 in the iTunes Store");
+            assert!(!harness.query_all_by_label("Beatport").collect::<Vec<_>>().is_empty());
+
+            harness.get_by_label("Use the sure finds (1)").click();
+            harness.run();
+            assert_eq!(harness.state().library.get(gone).unwrap().path, found);
+            assert_eq!(harness.state().missing.as_ref().unwrap().queue.len(), 1, "one left");
         }
 
         #[test]

@@ -26,6 +26,7 @@ pub mod identify;
 pub mod job;
 pub mod library;
 pub mod log;
+pub mod missing;
 pub mod player;
 pub mod query;
 pub mod recorder;

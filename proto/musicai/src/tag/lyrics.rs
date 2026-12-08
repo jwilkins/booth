@@ -581,7 +581,7 @@ fn parse_stamp(stamp: &str) -> Option<u32> {
 ///
 /// Written out rather than pulled in: the only thing needed is one parameter's
 /// worth, and a dependency for it would be a dependency to keep up to date.
-fn urlencoding(text: &str) -> String {
+pub(crate) fn urlencoding(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.as_bytes() {
         match byte {

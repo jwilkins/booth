@@ -1691,6 +1691,11 @@ pub struct Library {
     /// that should not find Quantize back on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<booth_cli::export::settings::Settings>,
+    /// Records another library had that there is no file for on this
+    /// computer — a rekordbox library's streaming entries — kept so they can
+    /// be found or bought and arrive with their prep. See [`crate::missing`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wanted: Vec<crate::missing::Wanted>,
     next_id: u32,
 }
 
