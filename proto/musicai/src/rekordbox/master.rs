@@ -40,6 +40,58 @@ pub struct Track {
     pub cues: Vec<Cue>,
     /// My Tags, which are rekordbox's nearest thing to this program's tags.
     pub my_tags: Vec<String>,
+    /// `AnalysisDataPath` as rekordbox wrote it: `/PIONEER/USBANLZ/…/ANLZ0000.DAT`,
+    /// relative to the `share` folder beside `master.db`. Empty when the track
+    /// was never analysed. [`Installation::analysis_files`] turns it into files.
+    pub analysis: String,
+    /// What kind of entry this is, which decides whether there is a file to
+    /// bring across at all.
+    pub source: Source,
+}
+
+/// Where a track in `master.db` actually lives.
+///
+/// Measured on a real rekordbox 7 library of 8,704 rows: 1,167 were Beatport
+/// streaming entries (`/v4/catalog/tracks/…`), 173 rekordbox's own cloud
+/// copies (`/contents_…`, `ServiceID` 3), dozens more `tidal:tracks:…`,
+/// `soundcloud:tracks:…` and `apple-music:tracks:…`, and 60 the Sampler's own
+/// one-shots under `~/Music/rekordbox/Sampler`. None of those is a record on
+/// this computer, and every one of them came across as a missing file before
+/// this was told apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// A file, whether or not it is where rekordbox last saw it.
+    #[default]
+    File,
+    /// A streaming or cloud entry, with no file anywhere on this computer.
+    Streaming,
+    /// One of the sounds rekordbox installs for its sampler decks.
+    Sampler,
+}
+
+impl Source {
+    /// Tell an entry's kind from what `master.db` says about it.
+    pub fn of(path: &Path, service: Option<f64>) -> Self {
+        if service.is_some_and(|service| service != 0.0) {
+            return Self::Streaming;
+        }
+        let text = path.to_string_lossy();
+        // `tidal:tracks:123` and its kind. A Windows drive letter is a colon
+        // too, but only ever after a single letter.
+        let scheme = text
+            .split(['/', '\\'])
+            .next()
+            .and_then(|first| first.find(':'))
+            .is_some_and(|colon| colon > 1);
+        let first_folder = text.trim_start_matches('/').split('/').next().unwrap_or_default();
+        if scheme || text.starts_with("/v4/catalog/") || first_folder.starts_with("contents_") {
+            return Self::Streaming;
+        }
+        if text.contains("/rekordbox/Sampler/") || text.contains("\\rekordbox\\Sampler\\") {
+            return Self::Sampler;
+        }
+        Self::File
+    }
 }
 
 /// A cue point, in the terms the rest of this program uses: nought is the
@@ -64,6 +116,99 @@ pub struct Playlist {
     /// Smart playlists come across as their contents at the moment of import,
     /// because their rules are a rekordbox dialect this program does not speak.
     pub was_smart: bool,
+}
+
+/// A rekordbox installation on this computer: where its library is, and so
+/// where its analysis files are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installation {
+    /// `master.db` itself.
+    pub db: PathBuf,
+}
+
+impl Installation {
+    /// Look for rekordbox on this computer, the way rekordbox itself does.
+    ///
+    /// First the path its agent writes down (`db-path` in
+    /// `rekordboxAgent/storage/options.json`), because a library can be moved
+    /// and that file is how rekordbox finds it again; then the place a library
+    /// is unless somebody moved it. Only a `master.db` counts: rekordbox 5
+    /// left `datafile.edb` in the same folder, which is not this format, and
+    /// an installation that has never been opened has neither.
+    pub fn find() -> Option<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+        Self::find_from(home.as_deref(), app_data.as_deref())
+    }
+
+    /// [`Installation::find`] with the two places it starts from passed in:
+    /// the home folder (macOS) and `%APPDATA%` (Windows).
+    pub fn find_from(home: Option<&Path>, app_data: Option<&Path>) -> Option<Self> {
+        let pioneer: Vec<PathBuf> = [
+            home.map(|home| home.join("Library/Application Support/Pioneer")),
+            app_data.map(|data| data.join("Pioneer")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let written_down = pioneer
+            .iter()
+            .filter_map(|dir| written_db_path(&dir.join("rekordboxAgent/storage/options.json")));
+        let usual = [
+            home.map(|home| home.join("Library/Pioneer/rekordbox/master.db")),
+            app_data.map(|data| data.join("Pioneer/rekordbox/master.db")),
+        ];
+        written_down
+            .chain(usual.into_iter().flatten())
+            .find(|db| db.is_file())
+            .map(|db| Self { db })
+    }
+
+    /// An installation from a `master.db`, or the folder holding one, that
+    /// somebody pointed at.
+    pub fn at(picked: &Path) -> Self {
+        match picked.is_dir() {
+            true => Self { db: picked.join("master.db") },
+            false => Self { db: picked.to_path_buf() },
+        }
+    }
+
+    /// The folder rekordbox keeps analysis files under. `AnalysisDataPath`
+    /// is relative to it — `/PIONEER/USBANLZ/797/a6d9f-…/ANLZ0000.DAT` is
+    /// `share/PIONEER/USBANLZ/797/a6d9f-…/ANLZ0000.DAT` beside `master.db`,
+    /// checked against a real installation.
+    pub fn share(&self) -> PathBuf {
+        self.db.parent().unwrap_or(Path::new("")).join("share")
+    }
+
+    /// A track's `.DAT` and `.EXT`, where it has a `.DAT` that is there.
+    ///
+    /// rekordbox 6 and 7 keep the grid in the `.DAT` and the phrases in the
+    /// `.EXT`, and **not** the cues: those live in `djmdCue` only, and the
+    /// analysis files of a real library hold none. So this is for the grid
+    /// and the phrases, and the cues come from [`read`].
+    pub fn analysis_files(&self, track: &Track) -> Option<(PathBuf, PathBuf)> {
+        let relative = track.analysis.trim().trim_start_matches(['/', '\\']);
+        if relative.is_empty() {
+            return None;
+        }
+        let dat = self.share().join(relative);
+        let ext = dat.with_extension("EXT");
+        dat.is_file().then_some((dat, ext))
+    }
+}
+
+/// `db-path` out of rekordbox's agent options, which is a list of pairs:
+/// `{"options": [["db-path", "/Users/…/master.db"], …]}`.
+fn written_db_path(options: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(options).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("options")?.as_array()?.iter().find_map(|pair| {
+        let pair = pair.as_array()?;
+        (pair.first()?.as_str()? == "db-path")
+            .then(|| pair.get(1)?.as_str().map(PathBuf::from))
+            .flatten()
+    })
 }
 
 /// Read a whole library out of an already-opened database.
@@ -148,7 +293,7 @@ impl Present {
     }
 }
 
-const TRACK_COLUMNS: [&str; 15] = [
+const TRACK_COLUMNS: [&str; 17] = [
     "ID",
     "FolderPath",
     "FileNameL",
@@ -164,6 +309,8 @@ const TRACK_COLUMNS: [&str; 15] = [
     "Commnt",
     "DJPlayCount",
     "StockDate",
+    "AnalysisDataPath",
+    "ServiceID",
 ];
 
 fn read_tracks(
@@ -198,6 +345,8 @@ fn read_tracks(
             text(12),
             number(13),
             text(14),
+            text(15),
+            number(16),
         ))
     })?;
 
@@ -219,6 +368,8 @@ fn read_tracks(
             comment,
             plays,
             _stock,
+            analysis,
+            service,
         ) = row;
         let Some(id) = id else { continue };
         let path = join_path(folder.as_deref(), filename.as_deref());
@@ -229,7 +380,7 @@ fn read_tracks(
             id.and_then(|id| table.get(&id).cloned()).unwrap_or_default()
         };
         tracks.push(Track {
-            path,
+            path: path.clone(),
             artist: lookup(artists, artist),
             title: title.unwrap_or_default(),
             album: lookup(albums, album),
@@ -244,6 +395,8 @@ fn read_tracks(
             play_count: plays.unwrap_or_default().max(0.0) as u32,
             cues: cues.remove(&id).unwrap_or_default(),
             my_tags: my_tags.remove(&id).unwrap_or_default(),
+            analysis: analysis.unwrap_or_default().trim().to_string(),
+            source: Source::of(&path, service),
             id,
         });
     }
@@ -299,17 +452,9 @@ fn cues_by_track(connection: &rusqlite::Connection) -> Result<HashMap<String, Ve
         if at < 0.0 {
             continue;
         }
-        // The convention the rest of this program uses, and the one the
-        // analysis files use: nought is the memory cue, one to eight are hot
-        // cues A to H. Anything outside that is something this does not
-        // understand, and is dropped rather than turned into a cue nobody put
-        // there.
-        let letter = kind.unwrap_or_default();
-        if !(0.0..=8.0).contains(&letter) {
-            continue;
-        }
+        let Some(letter) = letter_of_kind(kind.unwrap_or(-1.0)) else { continue };
         found.entry(content).or_default().push(Cue {
-            letter: letter as u8,
+            letter,
             time_ms: at as u32,
             label: comment.unwrap_or_default(),
             // rekordbox keeps -1 here for a cue, and the loop's end for a
@@ -319,9 +464,33 @@ fn cues_by_track(connection: &rusqlite::Connection) -> Result<HashMap<String, Ve
     }
     for cues in found.values_mut() {
         cues.sort_by_key(|cue| (cue.letter, cue.time_ms));
-        cues.dedup_by_key(|cue| cue.letter);
+        // One of each hot cue, but every memory cue: a track has as many of
+        // those as somebody placed, and they all share the letter nought.
+        cues.dedup_by(|later, earlier| later.letter != 0 && later.letter == earlier.letter);
     }
     Ok(found)
+}
+
+/// The letter a `djmdCue.Kind` stands for, in this program's terms: nought for
+/// a memory cue and one to eight for hot cues A to H.
+///
+/// **Not** the Kind itself. rekordbox skips 4: A, B and C are 1, 2 and 3, and
+/// D to H are 5 to 9. Measured on a real rekordbox 7 library, 8,700 tracks
+/// with up to eight hot cues each: Kinds 1, 2, 3 and 5 to 9 each appear on
+/// about 8,400 tracks, and Kind 4 on none. Reading the Kind as the letter put
+/// D on E, E on F, F on G, G on H, and threw H away.
+///
+/// Kinds 10 to 17 are rekordbox 7's second bank of eight, I to P, which the
+/// players this program writes for have no buttons for. They are left out
+/// rather than folded onto A to H, where they would land on top of cues that
+/// are already there.
+pub fn letter_of_kind(kind: f64) -> Option<u8> {
+    match kind as i64 {
+        0 => Some(0),
+        k @ 1..=3 => Some(k as u8),
+        k @ 5..=9 => Some(k as u8 - 1),
+        _ => None,
+    }
 }
 
 fn my_tags_by_track(connection: &rusqlite::Connection) -> Result<HashMap<String, Vec<String>>> {
@@ -482,6 +651,87 @@ fn playlist_contents(connection: &rusqlite::Connection) -> Result<HashMap<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_cue_kinds_skip_four_so_d_is_five_and_h_is_nine() {
+        assert_eq!(letter_of_kind(0.0), Some(0), "a memory cue");
+        assert_eq!(letter_of_kind(1.0), Some(1), "A");
+        assert_eq!(letter_of_kind(3.0), Some(3), "C");
+        assert_eq!(letter_of_kind(4.0), None, "rekordbox never writes 4");
+        assert_eq!(letter_of_kind(5.0), Some(4), "D");
+        assert_eq!(letter_of_kind(9.0), Some(8), "H");
+        assert_eq!(letter_of_kind(10.0), None, "I, which no player has a button for");
+        assert_eq!(letter_of_kind(-1.0), None);
+    }
+
+    #[test]
+    fn streaming_cloud_and_sampler_entries_are_told_apart_from_files() {
+        let of = |path: &str, service: Option<f64>| Source::of(Path::new(path), service);
+        assert_eq!(of("/Users/j/Music/a.flac", Some(0.0)), Source::File);
+        assert_eq!(of("/Volumes/USB/a.mp3", None), Source::File);
+        assert_eq!(of("C:/Users/j/Music/a.mp3", None), Source::File, "a drive letter");
+        assert_eq!(of("/v4/catalog/tracks/3661838/", Some(0.0)), Source::Streaming);
+        assert_eq!(of("tidal:tracks:71866290", Some(0.0)), Source::Streaming);
+        assert_eq!(of("apple-music:tracks:1", None), Source::Streaming);
+        assert_eq!(of("/contents_478273883/x/y.flac", Some(3.0)), Source::Streaming);
+        assert_eq!(of("/contents_478273883/x/y.flac", Some(0.0)), Source::Streaming);
+        assert_eq!(
+            of("/Users/j/Music/rekordbox/Sampler/OSC_SAMPLER/PRESET ONESHOT/NOISE.wav", None),
+            Source::Sampler
+        );
+    }
+
+    #[test]
+    fn an_installation_is_found_where_rekordbox_wrote_it_down_before_the_usual_place() {
+        let home = std::env::temp_dir().join(format!("rb-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(Installation::find_from(Some(&home), None), None, "nothing there");
+
+        let usual = home.join("Library/Pioneer/rekordbox");
+        std::fs::create_dir_all(&usual).unwrap();
+        std::fs::write(usual.join("datafile.edb"), b"rekordbox 5").unwrap();
+        assert_eq!(Installation::find_from(Some(&home), None), None, "rekordbox 5 is not this");
+        std::fs::write(usual.join("master.db"), b"x").unwrap();
+        assert_eq!(Installation::find_from(Some(&home), None).unwrap().db, usual.join("master.db"));
+
+        let moved = home.join("Elsewhere/master.db");
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::write(&moved, b"x").unwrap();
+        let storage = home.join("Library/Application Support/Pioneer/rekordboxAgent/storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(
+            storage.join("options.json"),
+            format!(r#"{{"options": [["language", "en"], ["db-path", "{}"]]}}"#, moved.display()),
+        )
+        .unwrap();
+        let found = Installation::find_from(Some(&home), None).unwrap();
+        assert_eq!(found.db, moved);
+        assert_eq!(found.share(), home.join("Elsewhere/share"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn analysis_files_are_under_share_beside_master_db() {
+        let root = std::env::temp_dir().join(format!("rb-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("share/PIONEER/USBANLZ/797/a6d9f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ANLZ0000.DAT"), b"x").unwrap();
+        let installation = Installation { db: root.join("master.db") };
+        let track = |analysis: &str| Track { analysis: analysis.to_string(), ..Track::default() };
+
+        let (dat, ext) =
+            installation.analysis_files(&track("/PIONEER/USBANLZ/797/a6d9f/ANLZ0000.DAT")).unwrap();
+        assert_eq!(dat, dir.join("ANLZ0000.DAT"));
+        assert_eq!(ext, dir.join("ANLZ0000.EXT"));
+        assert_eq!(installation.analysis_files(&track("")), None, "never analysed");
+        assert_eq!(
+            installation.analysis_files(&track("/PIONEER/USBANLZ/000/gone/ANLZ0000.DAT")),
+            None,
+            "a file that is not there"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_folder_path_that_is_already_the_whole_path_is_not_doubled() {

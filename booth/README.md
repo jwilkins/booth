@@ -1802,9 +1802,34 @@ of pointing at the file. The Settings field and `REKORDBOX_KEY` are there for
 the day AlphaTheta changes the key; the constant is `BUNDLED_KEY` in
 `proto/musicai/src/rekordbox/mod.rs`, and blanking it builds a program that asks for one.
 
-Settings → **Import a rekordbox library** brings across tracks, playlists and
-their folders, beat grids, hot cues and the loops saved on them, keys, ratings,
-play counts and My Tags.
+Where rekordbox is installed, **Add music** becomes a menu with **Import from
+rekordbox…** in it. Booth looks for the library the way rekordbox does: the
+`db-path` its agent writes in `rekordboxAgent/storage/options.json`, then
+`~/Library/Pioneer/rekordbox/master.db` (or `%APPDATA%\Pioneer\rekordbox` on
+Windows). Where there is none, the button is the plain button it always was.
+Settings → **Import a rekordbox library** does the same for a `master.db`
+somewhere else.
+
+The import offers three ways in:
+
+- **Everything** — the tracks, with rekordbox's beat grids (beat for beat,
+  read from the analysis files under `share/` beside `master.db`, so a grid
+  bent by hand comes across bent), keys, memory cues, hot cues A to H and the
+  loops saved on them, phrases, playlists and their folders, ratings, play
+  counts and My Tags.
+- **Tracks only** — the files, read and analysed here as if they had been
+  added from a folder.
+- **Advanced** — a tick for each of track info, beat grids, keys, cues and
+  loops, phrases and playlists.
+
+Streaming entries (Beatport, TIDAL, SoundCloud, Apple Music, rekordbox's own
+cloud copies) and the sampler's own sounds are left out: there is no file on
+this computer to bring. Hot cues I to P, rekordbox 7's second bank, stay behind
+too, because a player has buttons for A to H.
+
+What comes from rekordbox — grid, key, cues, phrases — is kept when Booth
+analyses the track for its waveform, loudness and energy. **Re-analyse** (shift)
+replaces it with Booth's own.
 On the command line, `booth-cli rekordbox read <path>` lists what is in one
 without changing anything.
 

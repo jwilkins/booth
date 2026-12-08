@@ -17,7 +17,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 
 use crate::config::{Config, OnExternal};
 use crate::job::{self, Adoptable, Job, Lane, Retag, Runner, Update};
-use crate::library::{now, plural, Drive, Library, Playlist, SavedQuery, Track, Written};
+use crate::library::{now, plural, Bring, Drive, Library, Playlist, SavedQuery, Track, Written};
 use crate::player::Player;
 use crate::query::{self, Context, Paint, Query};
 use crate::rows;
@@ -391,6 +391,13 @@ pub struct App {
     /// to now that what it was copied from has gone. Offered, never done on its
     /// own: renaming somebody's file is not a tidy-up to spring on them.
     renames: Vec<(u32, PathBuf)>,
+    /// The rekordbox library on this computer, where there is one. Looked for
+    /// once, when the window opens: **Add music** offers to import from it
+    /// only when it is there, rather than offering something that would only
+    /// say it found nothing.
+    rekordbox: Option<booth_cli::rekordbox::master::Installation>,
+    /// The import sheet, while it is open.
+    importing: Option<ImportSheet>,
     /// Set when a panel has been dragged and the new size is not written out
     /// yet. See [`App::save_layout`].
     layout_moved: bool,
@@ -997,6 +1004,38 @@ impl Row {
     }
 }
 
+/// The three ways to import from rekordbox.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ImportMode {
+    Everything,
+    TracksOnly,
+    Advanced,
+}
+
+/// What the import sheet is showing: which library, and what has been ticked.
+#[derive(Clone, Debug)]
+struct ImportSheet {
+    installation: booth_cli::rekordbox::master::Installation,
+    mode: ImportMode,
+    /// The ticks under Advanced. Kept while another mode is chosen, so going
+    /// to Everything and back does not lose them.
+    advanced: Bring,
+}
+
+impl ImportSheet {
+    fn new(installation: booth_cli::rekordbox::master::Installation) -> Self {
+        Self { installation, mode: ImportMode::Everything, advanced: Bring::EVERYTHING }
+    }
+
+    fn bring(&self) -> Bring {
+        match self.mode {
+            ImportMode::Everything => Bring::EVERYTHING,
+            ImportMode::TracksOnly => Bring::TRACKS_ONLY,
+            ImportMode::Advanced => self.advanced,
+        }
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Picking {
     Music,
@@ -1052,6 +1091,11 @@ impl App {
 
         let mut app = Self::assemble(library, library_path, config, config_path, status);
         app.let_go_of_apple_doubles(companions, "opening it");
+        app.rekordbox = booth_cli::rekordbox::master::Installation::find();
+        match &app.rekordbox {
+            Some(found) => crate::info!("rekordbox library at {}", found.db.display()),
+            None => crate::debug!("no rekordbox library on this computer"),
+        }
         // Where demucs will look for its weights, which is only worth knowing
         // where there is a demucs to run: without one, a separation says so,
         // and three hundred megabytes fetched first would be for nothing.
@@ -1162,6 +1206,8 @@ impl App {
             kept_drives: std::collections::HashMap::new(),
             history_read: std::collections::HashMap::new(),
             renames: Vec::new(),
+            rekordbox: None,
+            importing: None,
             layout_moved: false,
             pending_save: false,
             pending_rebuild: false,
@@ -2632,7 +2678,7 @@ impl App {
 
     // -- rekordbox -------------------------------------------------------
 
-    fn import_rekordbox(&mut self, path: PathBuf) {
+    fn import_rekordbox(&mut self, path: PathBuf, bring: Bring) {
         let key = match booth_cli::rekordbox::resolve(self.config.rekordbox_key()) {
             Ok(key) => key,
             Err(e) => {
@@ -2641,8 +2687,8 @@ impl App {
                 return;
             }
         };
-        crate::info!("reading {}", path.display());
-        self.start(Job::Rekordbox { path, key });
+        crate::info!("reading {} for {bring:?}", path.display());
+        self.start(Job::Rekordbox { path, key, bring });
     }
 
     /// Merge a rekordbox library into the collection.
@@ -2657,9 +2703,12 @@ impl App {
     /// names on an untitled file, cues where there are none, the play count and
     /// the rating and the My Tags, which this program has no other way to know.
     /// Files rekordbox knows about that are not here yet are added.
-    fn merge_rekordbox(&mut self, collection: &booth_cli::rekordbox::master::Collection) -> String {
+    fn merge_rekordbox(&mut self, imported: &job::Imported) -> String {
+        use booth_cli::rekordbox::master::Source;
         use std::collections::HashMap;
 
+        let collection = &imported.collection;
+        let bring = imported.bring;
         let mut by_path: HashMap<PathBuf, u32> =
             self.library.tracks.iter().map(|t| (t.path.clone(), t.id)).collect();
 
@@ -2667,6 +2716,8 @@ impl App {
         let mut filled = 0usize;
         let mut missing = 0usize;
         let mut companions = 0usize;
+        let mut streaming = 0usize;
+        let mut sampler = 0usize;
         // rekordbox id to this collection's id, so the playlists can be
         // rebuilt afterwards.
         let mut ours: HashMap<String, u32> = HashMap::new();
@@ -2677,6 +2728,18 @@ impl App {
             if crate::library::is_apple_double(&track.path, 0) {
                 companions += 1;
                 continue;
+            }
+            // Entries with no file on this computer to bring: see `Source`.
+            match track.source {
+                Source::File => {}
+                Source::Streaming => {
+                    streaming += 1;
+                    continue;
+                }
+                Source::Sampler => {
+                    sampler += 1;
+                    continue;
+                }
             }
             let id = match by_path.get(&track.path) {
                 Some(id) => *id,
@@ -2694,12 +2757,17 @@ impl App {
                 }
             };
             ours.insert(track.id.clone(), id);
-            if self.library.get_mut(id).is_some_and(|into| into.fill_from(track)) {
+            let analysis = imported.analyses.get(&track.id);
+            if self.library.get_mut(id).is_some_and(|into| into.fill_from(track, &bring, analysis))
+            {
                 filled += 1;
             }
         }
 
-        let playlists = self.merge_rekordbox_playlists(collection, &ours);
+        let playlists = match bring.playlists {
+            true => self.merge_rekordbox_playlists(collection, &ours),
+            false => 0,
+        };
 
         crate::info!(
             "rekordbox: added {added}, filled in {filled}, {playlists} playlists, \
@@ -2713,6 +2781,13 @@ impl App {
         );
         if missing > 0 {
             said.push_str(&format!(" · {missing} files not where rekordbox left them"));
+        }
+        if streaming > 0 {
+            crate::info!("rekordbox: left out {streaming} streaming entries");
+            said.push_str(&format!(" · {} left out", plural(streaming, "streaming track")));
+        }
+        if sampler > 0 {
+            crate::info!("rekordbox: left out {sampler} of its sampler's own sounds");
         }
         if companions > 0 {
             crate::info!("rekordbox: left out {companions} macOS ._ files");
@@ -2758,6 +2833,151 @@ impl App {
             brought += 1;
         }
         brought
+    }
+
+    /// **Add music**, which is a menu when there is a rekordbox library on
+    /// this computer to bring across, and a plain button when there is not.
+    ///
+    /// A plain button rather than a menu of one, so a computer without
+    /// rekordbox sees exactly what it always did, and an item that could only
+    /// say "nothing found" is never offered.
+    fn add_music_button(&mut self, ui: &mut Ui, idle: bool) {
+        let Some(found) = self.rekordbox.clone() else {
+            if ui.add_enabled(idle, egui::Button::new("Add music…")).clicked() {
+                self.want_pick = Some(Picking::Music);
+            }
+            return;
+        };
+        ui.add_enabled_ui(idle, |ui| {
+            ui.menu_button("Add music…", |ui| {
+                ui.set_min_width(220.0);
+                if ui.button("Folders…").on_hover_text("Pick folders of music to add.").clicked()
+                {
+                    self.want_pick = Some(Picking::Music);
+                    ui.close();
+                }
+                if ui
+                    .button("Import from rekordbox…")
+                    .on_hover_text(format!(
+                        "Bring across the rekordbox library at {}: its tracks, and as much of \
+                         its prep as you choose.",
+                        found.db.display()
+                    ))
+                    .clicked()
+                {
+                    self.importing = Some(ImportSheet::new(found.clone()));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(
+                "Add folders of music, or import the rekordbox library on this computer.",
+            );
+        });
+    }
+
+    /// The import sheet: everything, the tracks alone, or a tick per part.
+    fn import_sheet(&mut self, ctx: &egui::Context) {
+        let Some(mut sheet) = self.importing.clone() else { return };
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        let idle = !self.running();
+
+        egui::Window::new("Import from rekordbox")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(sheet_frame())
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    path_label(ui, &sheet.installation.db, theme::dim());
+                });
+                ui.add_space(8.0);
+                ui.radio_value(&mut sheet.mode, ImportMode::Everything, "Everything");
+                hint(
+                    ui,
+                    "The tracks, with rekordbox's beat grids, keys, cues and loops, phrases, \
+                     playlists, ratings, play counts and My Tags.",
+                );
+                ui.radio_value(&mut sheet.mode, ImportMode::TracksOnly, "Tracks only");
+                hint(
+                    ui,
+                    "The files and nothing rekordbox worked out about them. Booth reads and \
+                     analyses them as if they had been added from a folder.",
+                );
+                ui.radio_value(&mut sheet.mode, ImportMode::Advanced, "Advanced");
+                hint(ui, "Choose what comes with the tracks.");
+                if sheet.mode == ImportMode::Advanced {
+                    ui.indent("bring", |ui| {
+                        let bring = &mut sheet.advanced;
+                        ui.checkbox(&mut bring.info, "Track info").on_hover_text(
+                            "Titles, artists and albums where Booth has none, \
+                                            the year, ratings, play counts and My Tags.",
+                        );
+                        ui.checkbox(&mut bring.grids, "Beat grids").on_hover_text(
+                            "rekordbox's grid, beat for beat where it was bent, \
+                                            for tracks Booth has not gridded.",
+                        );
+                        ui.checkbox(&mut bring.keys, "Keys")
+                            .on_hover_text("rekordbox's key, for tracks Booth has no key for.");
+                        ui.checkbox(&mut bring.cues, "Cues and loops").on_hover_text(
+                            "Memory cues, hot cues A to H and saved loops, for \
+                                            tracks with no cues here. Hot cues I to P have no \
+                                            button on a player and stay behind.",
+                        );
+                        ui.checkbox(&mut bring.phrases, "Phrases").on_hover_text(
+                            "rekordbox's phrase analysis: intro, verse, chorus \
+                                            and the rest.",
+                        );
+                        ui.checkbox(&mut bring.playlists, "Playlists").on_hover_text(
+                            "With their folders. Smart playlists come across \
+                                            as what they hold today.",
+                        );
+                    });
+                }
+                ui.add_space(8.0);
+                hint(
+                    ui,
+                    "Nothing already in Booth is overwritten, and rekordbox's library is only \
+                     read. What comes from rekordbox is kept when Booth analyses the track; \
+                     hold shift for Re-analyse to replace it.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Import"))
+                        .on_hover_text(
+                            "Read the rekordbox library and bring across what is chosen.",
+                        )
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").on_hover_text("Close this and import nothing.").clicked()
+                    {
+                        cancel = true;
+                    }
+                    if !idle {
+                        ui.label(
+                            RichText::new("waiting for the job that is running")
+                                .color(theme::dim())
+                                .size(theme::SMALL),
+                        );
+                    }
+                });
+            });
+
+        if go {
+            self.importing = None;
+            self.import_rekordbox(sheet.installation.db.clone(), sheet.bring());
+        } else if cancel || !open {
+            self.importing = None;
+        } else {
+            self.importing = Some(sheet);
+        }
     }
 
     /// Re-encode these into a format the hardware opens.
@@ -2828,6 +3048,12 @@ impl App {
         if waiting.is_empty() {
             self.note("nothing showing to analyse", theme::dim());
             return;
+        }
+        // "Again, replacing what they have" includes what rekordbox gave them.
+        for id in &waiting {
+            if let Some(track) = self.library.get_mut(*id) {
+                track.from_rekordbox = crate::library::Kept::default();
+            }
         }
         self.analyze_tracks(&waiting);
     }
@@ -4075,8 +4301,8 @@ impl App {
                     }
                     changed = true;
                 }
-                Update::Rekordbox(collection) => {
-                    let brought = self.merge_rekordbox(&collection);
+                Update::Rekordbox(imported) => {
+                    let brought = self.merge_rekordbox(&imported);
                     self.note(brought, theme::go());
                     changed = true;
                 }
@@ -4123,25 +4349,7 @@ impl App {
                         if analyzed.genre.is_empty() { "none" } else { &analyzed.genre }
                     );
                     if let Some(track) = self.library.get_mut(analyzed.id) {
-                        track.bpm = analyzed.bpm;
-                        track.grid_confidence = analyzed.grid_confidence;
-                        track.has_grid = analyzed.has_grid;
-                        track.beats = analyzed.beats;
-                        track.beat_ms = analyzed.beat_ms.clone();
-                        track.key = analyzed.key.clone();
-                        track.key_confidence = analyzed.key_confidence;
-                        track.energy = analyzed.energy;
-                        track.intensity = analyzed.intensity;
-                        track.phrases = analyzed.phrases.clone();
-                        track.cues = analyzed.cues.clone();
-                        track.loudness_lufs = analyzed.loudness_lufs;
-                        track.peak_dbtp = analyzed.peak_dbtp;
-                        track.duration_secs = analyzed.duration_secs;
-                        track.sample_rate = analyzed.sample_rate;
-                        track.channels = analyzed.channels;
-                        track.bitrate_kbps = bitrate(track.bytes, analyzed.duration_secs);
-                        track.tempo_octave = analyzed.tempo_octave.clone();
-                        track.analyzed = true;
+                        take_analysis(track, &analyzed);
                     }
                     self.hear_genre(
                         analyzed.id,
@@ -5655,6 +5863,9 @@ impl eframe::App for App {
         if !self.renames.is_empty() {
             self.renames_sheet(ctx);
         }
+        if self.importing.is_some() {
+            self.import_sheet(ctx);
+        }
         if self.checked.is_some() {
             self.verify_sheet(ctx);
         }
@@ -6002,6 +6213,46 @@ const EXPANDED_ROWS: usize = 50;
 /// the body inside it is what keeps a long sheet closable on a small display.
 fn sheet_height(ctx: &egui::Context) -> f32 {
     (ctx.content_rect().height() - 72.0).max(240.0)
+}
+
+/// Fold an analysis into a track: everything it measured, except the parts
+/// that came from rekordbox and are kept (see `Track::from_rekordbox`).
+fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) {
+    let kept = track.from_rekordbox;
+    if !kept.grid {
+        track.bpm = analyzed.bpm;
+        track.grid_confidence = analyzed.grid_confidence;
+        track.has_grid = analyzed.has_grid;
+        track.beats = analyzed.beats;
+        track.beat_ms = analyzed.beat_ms.clone();
+    }
+    if !kept.key {
+        track.key = analyzed.key.clone();
+        track.key_confidence = analyzed.key_confidence;
+    }
+    track.energy = analyzed.energy;
+    track.intensity = analyzed.intensity;
+    if !kept.phrases {
+        track.phrases = analyzed.phrases.clone();
+    }
+    if !kept.cues {
+        track.cues = analyzed.cues.clone();
+    }
+    track.loudness_lufs = analyzed.loudness_lufs;
+    track.peak_dbtp = analyzed.peak_dbtp;
+    track.duration_secs = analyzed.duration_secs;
+    track.sample_rate = analyzed.sample_rate;
+    track.channels = analyzed.channels;
+    track.bitrate_kbps = bitrate(track.bytes, analyzed.duration_secs);
+    track.tempo_octave = analyzed.tempo_octave.clone();
+    track.analyzed = true;
+}
+
+/// A line of small, dim explanation under a choice.
+fn hint(ui: &mut Ui, text: &str) {
+    ui.indent(text, |ui| {
+        ui.label(RichText::new(text).color(theme::dim()).size(theme::SMALL));
+    });
 }
 
 fn sheet_frame() -> egui::Frame {
@@ -6979,9 +7230,7 @@ impl App {
         let unstemmed = self.acting_on(|track| track.stems.is_empty()).len();
 
         ui.horizontal(|ui| {
-            if ui.add_enabled(idle, egui::Button::new("Add music…")).clicked() {
-                self.want_pick = Some(Picking::Music);
-            }
+            self.add_music_button(ui, idle);
             // Shift turns every verb on this strip round, so that work already
             // done can be asked for again: one modifier beats five more
             // buttons. The labels follow it rather than only the hover text,
@@ -15679,7 +15928,9 @@ impl App {
             Picking::Music if !paths.is_empty() => self.import(paths),
             Picking::Rekordbox => {
                 if let Some(path) = paths.into_iter().next() {
-                    self.import_rekordbox(path);
+                    self.importing = Some(ImportSheet::new(
+                        booth_cli::rekordbox::master::Installation::at(&path),
+                    ));
                 }
             }
             Picking::Drive => {
@@ -17312,10 +17563,140 @@ mod tests {
                 playlists: vec![],
             };
 
-            let said = app.merge_rekordbox(&collection);
+            let said = app.merge_rekordbox(&job::Imported {
+                collection,
+                analyses: Default::default(),
+                bring: Bring::EVERYTHING,
+            });
             let paths: Vec<_> = app.library.tracks.iter().map(|t| t.path.clone()).collect();
             assert_eq!(paths, [real], "{said}");
             assert!(said.contains("1 macOS ._ file left out"), "{said}");
+        }
+
+        #[test]
+        fn a_rekordbox_import_leaves_out_streaming_and_sampler_entries_and_unasked_playlists() {
+            use booth_cli::rekordbox::master::{Collection, Playlist as Theirs, Source, Track};
+            let mut app = app("rekordbox-sources");
+            let entry = |id: &str, path: &str, source: Source| Track {
+                id: id.into(),
+                path: path.into(),
+                source,
+                ..Default::default()
+            };
+            let collection = Collection {
+                tracks: vec![
+                    entry("1", "/music/a.flac", Source::File),
+                    entry("2", "/v4/catalog/tracks/3661838/", Source::Streaming),
+                    entry("3", "/Users/j/Music/rekordbox/Sampler/NOISE.wav", Source::Sampler),
+                ],
+                playlists: vec![Theirs {
+                    name: "Warm up".into(),
+                    track_ids: vec!["1".into(), "2".into()],
+                    ..Default::default()
+                }],
+            };
+            let bring = Bring { playlists: false, ..Bring::EVERYTHING };
+
+            let said = app.merge_rekordbox(&job::Imported {
+                collection,
+                analyses: Default::default(),
+                bring,
+            });
+            let paths: Vec<_> = app.library.tracks.iter().map(|t| t.path.clone()).collect();
+            assert_eq!(paths, [PathBuf::from("/music/a.flac")], "{said}");
+            assert!(said.contains("1 streaming track left out"), "{said}");
+            assert!(app.library.playlists.is_empty(), "playlists were not asked for");
+        }
+
+        #[test]
+        fn analysing_an_imported_track_keeps_what_came_from_rekordbox_and_takes_the_rest() {
+            let mut track = Track::placeholder(1);
+            track.bpm = 128.0;
+            track.has_grid = true;
+            track.key = "8A".into();
+            track.from_rekordbox =
+                crate::library::Kept { grid: true, key: true, ..Default::default() };
+            let analyzed = job::Analyzed {
+                bpm: 64.0,
+                has_grid: true,
+                key: "3B".into(),
+                energy: 7,
+                loudness_lufs: Some(-8.0),
+                ..Default::default()
+            };
+
+            take_analysis(&mut track, &analyzed);
+            assert_eq!(track.bpm, 128.0, "rekordbox's grid stays");
+            assert_eq!(track.key, "8A", "and its key");
+            assert_eq!(track.energy, 7, "what rekordbox never had is taken");
+            assert_eq!(track.loudness_lufs, Some(-8.0));
+            assert!(track.analyzed);
+
+            track.from_rekordbox = crate::library::Kept::default();
+            take_analysis(&mut track, &analyzed);
+            assert_eq!(track.bpm, 64.0, "with nothing kept, the analysis is the answer");
+            assert_eq!(track.key, "3B");
+        }
+
+        #[test]
+        fn add_music_offers_rekordbox_only_where_there_is_a_library_to_import() {
+            let mut harness =
+                Harness::new_ui_state(|ui, app: &mut App| app.actions(ui), app("add-music-plain"));
+            harness.run();
+            harness.get_by_label("Add music…").click();
+            harness.run();
+            assert!(
+                harness.query_by_label("Import from rekordbox…").is_none(),
+                "no rekordbox here, so nothing offered"
+            );
+            assert!(harness.state().want_pick == Some(Picking::Music), "a plain button");
+
+            let mut found = app("add-music-rekordbox");
+            found.rekordbox = Some(booth_cli::rekordbox::master::Installation {
+                db: "/Users/dj/Library/Pioneer/rekordbox/master.db".into(),
+            });
+            let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.actions(ui), found);
+            harness.run();
+            harness.get_by_label("Add music…").click();
+            harness.run();
+            harness.get_by_label("Import from rekordbox…").click();
+            harness.run();
+            let sheet = harness.state().importing.clone().expect("the sheet opens");
+            assert_eq!(sheet.bring(), Bring::EVERYTHING, "everything unless told otherwise");
+        }
+
+        #[test]
+        fn the_import_sheet_offers_everything_tracks_only_or_a_tick_per_part() {
+            let mut app = app("import-sheet");
+            app.importing = Some(ImportSheet::new(booth_cli::rekordbox::master::Installation {
+                db: "/Users/dj/Library/Pioneer/rekordbox/master.db".into(),
+            }));
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.import_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("Everything");
+            assert!(
+                harness.query_by_label("Cues and loops").is_none(),
+                "ticks only under Advanced"
+            );
+
+            harness.get_by_label("Tracks only").click();
+            harness.run();
+            assert_eq!(harness.state().importing.as_ref().unwrap().bring(), Bring::TRACKS_ONLY);
+
+            harness.get_by_label("Advanced").click();
+            harness.run();
+            harness.get_by_label("Playlists").click();
+            harness.run();
+            let bring = harness.state().importing.as_ref().unwrap().bring();
+            assert!(!bring.playlists, "unticked");
+            assert!(bring.cues && bring.grids, "the rest still ticked");
+
+            harness.get_by_label("Cancel").click();
+            harness.run();
+            assert!(harness.state().importing.is_none());
+            assert!(!harness.state().running(), "cancelling starts nothing");
         }
 
         #[test]

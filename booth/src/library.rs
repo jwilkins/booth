@@ -542,22 +542,7 @@ pub fn take_prep(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis
     if let Some(bpm) = found.bpm() {
         track.bpm = bpm;
     }
-    if !found.grid.beats.is_empty() {
-        track.beats = found.grid.beats.len();
-        track.has_grid = true;
-        // A grid a tempo cannot describe is kept beat for beat. A player bends
-        // grids by hand and this is the only copy of that work: rebuilding it
-        // from the tempo on the way back out would hand the drive a flattened
-        // version of what it just gave us.
-        track.beat_ms = match found.grid.bends() {
-            true => found.grid.times_from_downbeat(),
-            false => Vec::new(),
-        };
-        // Where the drive says the one is. Phasing an even grid off the memory
-        // cue instead is a guess that happens to be right when the cue is on a
-        // downbeat, and silently wrong when it is not.
-        track.downbeat_ms = found.grid.times_from_downbeat().first().copied();
-    }
+    take_grid(track, found);
 
     track.cues = found
         .cues
@@ -576,29 +561,7 @@ pub fn take_prep(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis
         .collect();
     track.cues.sort_by_key(|cue| (cue.letter, cue.time_ms));
 
-    if let Some(structure) = &found.structure {
-        let ends = track.duration_secs.max(0.0) * 1000.0;
-        let mut phrases = Vec::with_capacity(structure.phrases.len());
-        for (index, phrase) in structure.phrases.iter().enumerate() {
-            let Some(kind) = booth_cli::analysis::structure::Kind::from_id(phrase.kind) else {
-                continue;
-            };
-            let Some(start_ms) = found.time_of(phrase.beat) else { continue };
-            // A section runs to the next one, and the last runs to wherever
-            // the phrases say the track ends — or to the end of the audio when
-            // the grid is shorter than the record, which it is for a track
-            // that fades out past its last beat.
-            let end_ms = structure
-                .phrases
-                .get(index + 1)
-                .and_then(|next| found.time_of(next.beat))
-                .or_else(|| found.time_of(structure.end_beat))
-                .unwrap_or(ends as u32)
-                .max(start_ms);
-            phrases.push(Phrase { start_ms, end_ms, kind: kind.label().to_string() });
-        }
-        track.phrases = phrases;
-    }
+    take_phrases(track, found);
 
     let changed = before
         != (
@@ -613,6 +576,106 @@ pub fn take_prep(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis
         track.edited = Some(now());
     }
     changed
+}
+
+/// The grid out of an analysis file, beat for beat where it bends. Returns
+/// whether there was one to take.
+fn take_grid(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis) -> bool {
+    if found.grid.beats.is_empty() {
+        return false;
+    }
+    track.beats = found.grid.beats.len();
+    track.has_grid = true;
+    // A grid a tempo cannot describe is kept beat for beat. A player bends
+    // grids by hand and this is the only copy of that work: rebuilding it
+    // from the tempo on the way back out would hand the drive a flattened
+    // version of what it just gave us.
+    track.beat_ms = match found.grid.bends() {
+        true => found.grid.times_from_downbeat(),
+        false => Vec::new(),
+    };
+    // Where the drive says the one is. Phasing an even grid off the memory
+    // cue instead is a guess that happens to be right when the cue is on a
+    // downbeat, and silently wrong when it is not.
+    track.downbeat_ms = found.grid.times_from_downbeat().first().copied();
+    true
+}
+
+/// The phrases out of an analysis file. Returns whether there were any.
+fn take_phrases(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis) -> bool {
+    let Some(structure) = &found.structure else { return false };
+    let ends = track.duration_secs.max(0.0) * 1000.0;
+    let mut phrases = Vec::with_capacity(structure.phrases.len());
+    for (index, phrase) in structure.phrases.iter().enumerate() {
+        let Some(kind) = booth_cli::analysis::structure::Kind::from_id(phrase.kind) else {
+            continue;
+        };
+        let Some(start_ms) = found.time_of(phrase.beat) else { continue };
+        // A section runs to the next one, and the last runs to wherever
+        // the phrases say the track ends — or to the end of the audio when
+        // the grid is shorter than the record, which it is for a track
+        // that fades out past its last beat.
+        let end_ms = structure
+            .phrases
+            .get(index + 1)
+            .and_then(|next| found.time_of(next.beat))
+            .or_else(|| found.time_of(structure.end_beat))
+            .unwrap_or(ends as u32)
+            .max(start_ms);
+        phrases.push(Phrase { start_ms, end_ms, kind: kind.label().to_string() });
+    }
+    track.phrases = phrases;
+    !track.phrases.is_empty()
+}
+
+/// Names, year, play count, My Tags and rating, wherever this track has less.
+fn fill_info(track: &mut Track, from: &booth_cli::rekordbox::master::Track) -> bool {
+    let mut touched = false;
+    let fill = |into: &mut String, value: &str| {
+        if into.trim().is_empty() && !value.trim().is_empty() {
+            *into = value.trim().to_string();
+            return true;
+        }
+        false
+    };
+    touched |= fill(&mut track.artist, &from.artist);
+    touched |= fill(&mut track.album, &from.album);
+    // A title is never empty here — the scan falls back to the file name —
+    // so it is only replaced when this one is still that fallback.
+    let untitled = track.title.trim().is_empty()
+        || track.path.file_stem().is_some_and(|stem| *stem == *track.title);
+    if untitled && !from.title.trim().is_empty() {
+        track.title = from.title.trim().to_string();
+        touched = true;
+    }
+    if track.year.is_none() {
+        track.year = from.year;
+        touched |= from.year.is_some();
+    }
+
+    // These have no equivalent anywhere else, so they are taken whenever
+    // rekordbox has more of them: a play count is a fact about history
+    // that this program was not around for.
+    if from.play_count > track.play_count {
+        track.play_count = from.play_count;
+        touched = true;
+    }
+    for tag in &from.my_tags {
+        if !track.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            track.tags.push(tag.clone());
+            touched = true;
+        }
+    }
+    if from.rating > 0 {
+        let star = format!("{}\u{2605}", from.rating);
+        if !track.tags.contains(&star) {
+            track.tags.push(star);
+            touched = true;
+        }
+    }
+    track.tags.sort();
+    track.tags.dedup();
+    touched
 }
 
 /// A cue point, as the waveform draws it and the export writes it.
@@ -903,6 +966,79 @@ pub struct Track {
     /// Nothing here can convert one, so it is worth saying early.
     #[serde(default)]
     pub protected: bool,
+    /// Which parts of this track's prep came from rekordbox, so that analysing
+    /// it here does not throw them away.
+    ///
+    /// An analysis replaces the grid, the key, the phrases and the cues — that
+    /// is what it is for. But a library brought across from rekordbox is still
+    /// worth analysing here, for the waveform, the loudness and the energy,
+    /// and if that analysis replaced the grid somebody nudged into place and
+    /// the cues they set, "use the existing analysis" would have lasted until
+    /// the first press of Analyse. **Re-analyse** (shift) is asking for this
+    /// program's answer instead, and clears it.
+    #[serde(default, skip_serializing_if = "Kept::is_empty")]
+    pub from_rekordbox: Kept,
+}
+
+/// Parts of a track's prep that an analysis leaves as they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    #[serde(default)]
+    pub grid: bool,
+    #[serde(default)]
+    pub key: bool,
+    #[serde(default)]
+    pub cues: bool,
+    #[serde(default)]
+    pub phrases: bool,
+}
+
+impl Kept {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Which parts of a rekordbox library to bring across.
+///
+/// The files always come; each of these is something on top of them. They
+/// are the categories the import offers ticks for, so each is one thing a DJ
+/// would want or not want as a whole — the grid and the tempo it was written
+/// at are one, because a tempo without its grid is a number to argue with,
+/// and the cues and their loops are one, because a loop is a cue with an end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bring {
+    /// Names, year, rating, play count and My Tags.
+    pub info: bool,
+    /// The beat grid, or the tempo where there is no analysis file to read.
+    pub grids: bool,
+    pub keys: bool,
+    /// Hot cues, memory cues and saved loops.
+    pub cues: bool,
+    /// The phrase analysis: intro, verse, chorus and the rest.
+    pub phrases: bool,
+    pub playlists: bool,
+}
+
+impl Bring {
+    pub const EVERYTHING: Self =
+        Self { info: true, grids: true, keys: true, cues: true, phrases: true, playlists: true };
+    /// The files and nothing rekordbox thought about them: they are read here
+    /// and analysed here as if they had been added from a folder.
+    pub const TRACKS_ONLY: Self = Self {
+        info: false,
+        grids: false,
+        keys: false,
+        cues: false,
+        phrases: false,
+        playlists: false,
+    };
+
+    /// Whether any of this needs the analysis files, which are thousands of
+    /// small reads and not worth doing when nothing will use them.
+    pub fn reads_analysis(&self) -> bool {
+        self.grids || self.phrases
+    }
 }
 
 impl Track {
@@ -994,10 +1130,12 @@ impl Track {
             identified: false,
             identified_surely: None,
             protected: false,
+            from_rekordbox: Kept::default(),
         }
     }
 
-    /// Take from a rekordbox record whatever this one does not already have.
+    /// Take from a rekordbox record whatever this one does not already have,
+    /// of the parts `bring` asks for.
     ///
     /// The rule throughout is that nothing already here is overwritten.
     /// rekordbox's opinion of a file is not better for being older, and where
@@ -1005,30 +1143,31 @@ impl Track {
     /// the waveform was drawn from and the cues were placed against — half of
     /// each would be worse than either. What comes across is what is *missing*.
     ///
+    /// `analysis` is the track's analysis file, where there is one: it holds
+    /// the grid beat for beat and the phrases, which `master.db` does not.
+    /// What is taken of the grid, key, cues and phrases is marked in
+    /// [`Track::from_rekordbox`], so an analysis here keeps it.
+    ///
     /// Returns whether anything changed.
-    pub fn fill_from(&mut self, from: &booth_cli::rekordbox::master::Track) -> bool {
+    pub fn fill_from(
+        &mut self,
+        from: &booth_cli::rekordbox::master::Track,
+        bring: &Bring,
+        analysis: Option<&booth_cli::rekordbox::anlz::Analysis>,
+    ) -> bool {
         let track = self;
         let mut touched = false;
-        let fill = |into: &mut String, value: &str| {
-            if into.trim().is_empty() && !value.trim().is_empty() {
-                *into = value.trim().to_string();
-                return true;
-            }
-            false
-        };
-        touched |= fill(&mut track.artist, &from.artist);
-        touched |= fill(&mut track.album, &from.album);
-        // A title is never empty here — the scan falls back to the file name —
-        // so it is only replaced when this one is still that fallback.
-        let untitled = track.title.trim().is_empty()
-            || track.path.file_stem().is_some_and(|stem| *stem == *track.title);
-        if untitled && !from.title.trim().is_empty() {
-            track.title = from.title.trim().to_string();
+
+        // How long the file is, which is a fact about it rather than an
+        // opinion, and what the last phrase runs to when the phrases do not
+        // say. The scan measures it again; this is for until it does.
+        if track.duration_secs <= 0.0 && from.duration_secs > 0.0 {
+            track.duration_secs = from.duration_secs;
             touched = true;
         }
-        if track.year.is_none() {
-            track.year = from.year;
-            touched |= from.year.is_some();
+
+        if bring.info {
+            touched |= fill_info(track, from);
         }
 
         // Taken only when there is no grid here at all. Keyed on the grid
@@ -1037,16 +1176,26 @@ impl Track {
         // rather have rekordbox's grid than none, and keying on `analyzed`
         // means the condition is still true after the grid has been taken —
         // so a second import would report a change it did not make.
-        if !track.has_grid && from.bpm > 0.0 {
-            track.bpm = from.bpm;
-            track.has_grid = true;
-            touched = true;
+        if bring.grids && !track.has_grid {
+            let tempo = analysis.and_then(|found| found.bpm()).unwrap_or(from.bpm);
+            if tempo > 0.0 {
+                track.bpm = tempo;
+                // The whole grid where the analysis file has it, which is the
+                // only way a grid somebody bent comes across as they bent it.
+                // A tempo alone is what is left when there is no file to read.
+                if !analysis.is_some_and(|found| take_grid(track, found)) {
+                    track.has_grid = true;
+                }
+                track.from_rekordbox.grid = true;
+                touched = true;
+            }
         }
-        if track.key.trim().is_empty() && !from.key.trim().is_empty() {
+        if bring.keys && track.key.trim().is_empty() && !from.key.trim().is_empty() {
             track.key = from.key.trim().to_string();
+            track.from_rekordbox.key = true;
             touched = true;
         }
-        if track.cues.is_empty() && !from.cues.is_empty() {
+        if bring.cues && track.cues.is_empty() && !from.cues.is_empty() {
             track.cues = from
                 .cues
                 .iter()
@@ -1058,31 +1207,17 @@ impl Track {
                     loop_end_ms: cue.loop_end_ms,
                 })
                 .collect();
+            track.from_rekordbox.cues = true;
             touched = true;
         }
-
-        // These have no equivalent anywhere else, so they are taken whenever
-        // rekordbox has more of them: a play count is a fact about history
-        // that this program was not around for.
-        if from.play_count > track.play_count {
-            track.play_count = from.play_count;
-            touched = true;
-        }
-        for tag in &from.my_tags {
-            if !track.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-                track.tags.push(tag.clone());
-                touched = true;
+        if bring.phrases && track.phrases.is_empty() {
+            if let Some(found) = analysis {
+                if take_phrases(track, found) {
+                    track.from_rekordbox.phrases = true;
+                    touched = true;
+                }
             }
         }
-        if from.rating > 0 {
-            let star = format!("{}\u{2605}", from.rating);
-            if !track.tags.contains(&star) {
-                track.tags.push(star);
-                touched = true;
-            }
-        }
-        track.tags.sort();
-        track.tags.dedup();
         touched
     }
 
@@ -2775,14 +2910,74 @@ mod tests {
                 loop_end_ms: None,
             }],
             my_tags: vec!["peak time".into()],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn tracks_only_brings_the_file_and_nothing_rekordbox_worked_out() {
+        let mut track = Track::placeholder(1);
+        track.path = "/music/a.flac".into();
+        track.fill_from(&rekordbox_track(), &Bring::TRACKS_ONLY, None);
+
+        assert_eq!(track.artist, "", "names are read from the file here, not taken");
+        assert!(!track.has_grid);
+        assert!(track.key.is_empty());
+        assert!(track.cues.is_empty());
+        assert!(track.tags.is_empty());
+        assert_eq!(track.play_count, 0);
+        assert!(track.from_rekordbox.is_empty(), "nothing for an analysis to keep");
+    }
+
+    #[test]
+    fn each_tick_brings_its_own_part_and_marks_it_kept() {
+        let mut track = Track::placeholder(1);
+        track.path = "/music/a.flac".into();
+        let cues_only = Bring { cues: true, ..Bring::TRACKS_ONLY };
+        track.fill_from(&rekordbox_track(), &cues_only, None);
+
+        assert_eq!(track.cues.len(), 1);
+        assert!(!track.has_grid, "the grid was not asked for");
+        assert!(track.key.is_empty(), "nor the key");
+        assert_eq!(track.from_rekordbox, Kept { cues: true, ..Kept::default() });
+    }
+
+    #[test]
+    fn a_grid_in_the_analysis_file_comes_across_beat_for_beat_with_its_phrases() {
+        use booth_cli::export::{BeatGrid, Mood, Phrase as TheirPhrase, SongStructure};
+        let mut track = Track::placeholder(1);
+        track.path = "/music/a.flac".into();
+        // A grid that bends, which a tempo alone could never say.
+        let times: Vec<u32> =
+            (0..64u32).map(|beat| 500 + beat * 469 + if beat > 32 { 40 } else { 0 }).collect();
+        let analysis = booth_cli::rekordbox::anlz::Analysis {
+            grid: BeatGrid::from_beat_times(&times),
+            structure: Some(SongStructure {
+                phrases: vec![
+                    TheirPhrase { beat: 1, kind: 1, ..Default::default() },
+                    TheirPhrase { beat: 33, kind: 2, ..Default::default() },
+                ],
+                end_beat: 64,
+                mood: Mood::High,
+                bank: 0,
+            }),
+            ..Default::default()
+        };
+        track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, Some(&analysis));
+
+        assert!(track.has_grid);
+        assert_eq!(track.beats, 64);
+        assert!(!track.beat_ms.is_empty(), "a bent grid is kept beat for beat");
+        assert_eq!(track.downbeat_ms, Some(500));
+        assert_eq!(track.phrases.len(), 2);
+        assert_eq!(track.from_rekordbox, Kept { grid: true, key: true, cues: true, phrases: true });
     }
 
     #[test]
     fn an_import_fills_in_what_is_missing_and_nothing_else() {
         let mut track = Track::placeholder(1);
         track.path = "/music/a.flac".into();
-        assert!(track.fill_from(&rekordbox_track()));
+        assert!(track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None));
 
         assert_eq!(track.artist, "Peverelist");
         assert_eq!(track.title, "Roll With The Punches");
@@ -2822,7 +3017,7 @@ mod tests {
             loop_end_ms: None,
         }];
 
-        track.fill_from(&rekordbox_track());
+        track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None);
 
         assert_eq!(track.artist, "Someone Else");
         assert_eq!(track.title, "A Better Title");
@@ -2840,7 +3035,7 @@ mod tests {
     fn a_grid_is_taken_only_when_nothing_here_has_measured_one() {
         // Not analysed: rekordbox's grid is better than no grid.
         let mut track = Track::placeholder(1);
-        assert!(track.fill_from(&rekordbox_track()));
+        assert!(track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None));
         assert!((track.bpm - 128.02).abs() < 1e-9);
         assert!(track.has_grid);
     }
@@ -2852,7 +3047,7 @@ mod tests {
         let mut track = Track::placeholder(1);
         track.path = "/music/01 - track.flac".into();
         track.title = "01 - track".into();
-        track.fill_from(&rekordbox_track());
+        track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None);
         assert_eq!(track.title, "Roll With The Punches");
     }
 
@@ -2860,9 +3055,12 @@ mod tests {
     fn importing_the_same_library_twice_changes_nothing_the_second_time() {
         let mut track = Track::placeholder(1);
         track.path = "/music/a.flac".into();
-        assert!(track.fill_from(&rekordbox_track()));
+        assert!(track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None));
         let once = track.clone();
-        assert!(!track.fill_from(&rekordbox_track()), "the second pass has nothing to do");
+        assert!(
+            !track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None),
+            "the second pass has nothing to do"
+        );
         assert_eq!(track, once, "and it changed nothing");
     }
 
