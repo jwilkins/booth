@@ -189,7 +189,10 @@ impl App {
             // Matches have no "off": the threshold is how sure a match has to
             // be to fill in a track with no names, and turning it off would be
             // a different feature. Unticking puts it out of reach instead.
-            Kind::Match => self.config.autotag_score = threshold.map(f64::from).unwrap_or(1.01),
+            Kind::Match => {
+                self.config.autotag_score =
+                    threshold.map(f64::from).unwrap_or(crate::config::ALWAYS_ASK)
+            }
             Kind::Genre => self.config.genre_auto = threshold,
             Kind::Words => self.config.words_auto = threshold,
             Kind::Naming | Kind::Rename => return,
@@ -841,7 +844,8 @@ impl App {
                     let threshold = on.then_some(at);
                     match kind {
                         Kind::Match => {
-                            self.config.autotag_score = threshold.map(f64::from).unwrap_or(1.01)
+                            self.config.autotag_score =
+                                threshold.map(f64::from).unwrap_or(crate::config::ALWAYS_ASK)
                         }
                         Kind::Genre => self.config.genre_auto = threshold,
                         Kind::Words => self.config.words_auto = threshold,
@@ -1099,6 +1103,7 @@ mod tests {
     #[test]
     fn a_match_applied_by_the_threshold_is_listed_with_what_the_track_had() {
         let mut app = window("match-auto");
+        app.config.autotag_score = 0.9;
         let a = track(&mut app, "a");
         app.consider(
             a,
@@ -1131,8 +1136,33 @@ mod tests {
         assert_eq!(harness.state().config.genre_auto, None);
     }
 
+    /// A match as sure as AcoustID gets, for a track with no names: the case
+    /// a threshold would take.
+    fn certain(app: &mut App, id: u32) {
+        app.consider(
+            id,
+            crate::identify::Match {
+                score: 1.0,
+                artist: "Batu".into(),
+                title: "Marrow".into(),
+                recording_mbid: "x".into(),
+                ..Default::default()
+            },
+        );
+    }
+
     #[test]
-    fn unticking_matches_in_settings_leaves_every_match_to_be_asked_about() {
+    fn out_of_the_box_even_a_certain_match_waits_to_be_asked_about() {
+        let mut app = window("match-default");
+        let a = track(&mut app, "a");
+        certain(&mut app, a);
+        assert!(app.applied.is_empty());
+        assert_eq!(app.questions.len(), 1);
+        assert_eq!(app.library.get(a).unwrap().artist, "");
+    }
+
+    #[test]
+    fn ticking_matches_in_settings_applies_them_and_unticking_asks_again() {
         let mut harness = Harness::new_ui_state(
             |ui, app: &mut App| {
                 app.threshold_settings(ui);
@@ -1142,20 +1172,19 @@ mod tests {
         harness.run();
         harness.get_by_label("Matches").click();
         harness.run();
+        assert_eq!(harness.state().config.autotag_score, f64::from(FIRST_CUT));
         let app = harness.state_mut();
         let a = track(app, "a");
-        app.consider(
-            a,
-            crate::identify::Match {
-                score: 1.0,
-                artist: "Batu".into(),
-                title: "Marrow".into(),
-                recording_mbid: "x".into(),
-                ..Default::default()
-            },
-        );
-        assert!(app.applied.is_empty());
-        assert_eq!(app.questions.len(), 1);
+        certain(app, a);
+        assert_eq!(app.applied.len(), 1);
+
+        harness.get_by_label("Matches").click();
+        harness.run();
+        let app = harness.state_mut();
+        let b = track(app, "b");
+        certain(app, b);
+        assert_eq!(app.applied.len(), 1, "unticked, a match should be asked about");
+        assert_eq!(app.questions.iter().map(|q| q.id).collect::<Vec<_>>(), [b]);
     }
 
     #[test]

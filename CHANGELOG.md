@@ -81,8 +81,10 @@ window of their own.
   puts it off until after the rest.
 - Matches, genres and found words show where their confidences sit, with
   **Accept the N at … or above**, and a threshold that answers new results
-  without asking. Genres and words start with none; matches keep their 90%,
-  now in Settings under **Answer without asking** and possible to turn off.
+  without asking, set in Settings under **Answer without asking** or from the
+  inbox. All three start off: a new install asks about every match, where it
+  used to apply anything at 90% or above. A settings file that already has a
+  threshold keeps it.
   Everything a threshold answers is listed with what it replaced.
 - A **Next** line above the list names the most useful thing to do now, with
   its button. The running job's line on the query bar opens what is queued,

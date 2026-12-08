@@ -450,6 +450,9 @@ impl StemsLocation {
     }
 }
 
+/// An `autotag_score` no match can reach: every one is asked about.
+pub const ALWAYS_ASK: f64 = 1.01;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -524,6 +527,9 @@ pub struct Config {
     ///
     /// Below it, and for anything that disagrees with the file's own tags, the
     /// match becomes a question instead.
+    ///
+    /// Above 1, as [`ALWAYS_ASK`] is and as a new settings file starts, no
+    /// score is ever enough and every match waits in the review inbox.
     pub autotag_score: f64,
     /// The model activation at or above which a genre the model heard is
     /// taken over the one a track has, without asking. `None`, the default,
@@ -962,9 +968,13 @@ impl Default for Config {
             stem_pace: None,
             identify: true,
             acoustid_key: String::new(),
-            // High, because the cost of being wrong is a library that quietly
-            // renamed somebody's records. Anything less certain is a question.
-            autotag_score: 0.9,
+            // Off. Booth changes a library only when somebody has said yes,
+            // and a threshold is a yes given in advance: it is for the person
+            // to give, from the review inbox or Settings, not for the program
+            // to have given on their behalf. Decided by Jonathan, 2026-12-08;
+            // it used to be 0.9. A settings file that already says 0.9 keeps
+            // it.
+            autotag_score: ALWAYS_ASK,
             genre_auto: None,
             words_auto: None,
             write_tags: WriteTags::default(),
@@ -1341,12 +1351,11 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_for_writing_a_name_in_unasked_is_high() {
+    fn out_of_the_box_no_match_is_written_in_without_asking() {
         // Being wrong here renames somebody's records without them noticing,
-        // so the default sits well above the floor questions start at.
+        // and a threshold is a yes given in advance, which is theirs to give.
         let config = Config::default();
-        assert!(config.autotag_score >= 0.9);
-        assert!(config.autotag_score > crate::identify::FLOOR);
+        assert!(config.autotag_score > 1.0);
         assert!(config.identify, "a fingerprint is most of what fills a bare file in");
     }
 

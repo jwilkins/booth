@@ -115,8 +115,8 @@ lines already heard off the track that turn up in the found words. Each of
 those groups shows where its numbers sit, a line to set, and **Accept the N at
 … or above**, which answers yes to each exactly as a click would. The tick
 under it, or **Answer without asking** in Settings, turns that line into a
-threshold for new results. Genres and words start with none; matches keep the
-90% they have always had, now visible and possible to turn off. A threshold
+threshold for new results. All three start with none, matches included: a
+threshold is a yes given in advance, and it is yours to give. A threshold
 never overrules a name or genre somebody typed or chose, and a file's tags are
 only ever written as the **Tags** setting says. Everything a threshold answers
 is listed under **Applied on its own**, with what it replaced.
@@ -386,18 +386,20 @@ than everybody's.
 What happens to a match depends on how sure it is and on what the track already
 claims:
 
-- **No names of its own** — applied at or above the threshold, otherwise asked.
-- **Named off its file name** — a file name is a guess, so a confident match
-  replaces it.
+- **No names of its own** — applied at or above the threshold, if you have set
+  one, otherwise asked.
+- **Named off its file name** — a file name is a guess, so a match at or above
+  the threshold, if you have set one, replaces it.
 - **Named from the file's own tags** — that is somebody's answer already, so a
   disagreement is always a question, at any confidence.
 - **Agrees with what is there** — nothing to ask; the album and year get filled
   in if they were missing.
 - **Below 50%** — never offered at all.
 
-The threshold is under **Answer without asking** in Settings, defaulting to 90%:
-being wrong here renames somebody's records without them noticing. Unticking it
-leaves every match to be asked about. Questions wait in **To review** showing
+The threshold is under **Answer without asking** in Settings, and starts off:
+being wrong here renames somebody's records without them noticing, so until you
+set one every match is asked about. 90% is where the slider starts when you
+tick it. Questions wait in **To review** showing
 both sides and the score. Answering one changes the collection only — never a
 file, unless you have turned on the tag write-back.
 
