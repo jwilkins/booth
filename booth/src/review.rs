@@ -290,9 +290,9 @@ impl Saved {
                         "the review inbox could not be read ({e}); it was kept as {}",
                         aside.display()
                     ),
-                    Err(moved) => format!(
-                        "the review inbox could not be read ({e}) or moved aside ({moved})"
-                    ),
+                    Err(moved) => {
+                        format!("the review inbox could not be read ({e}) or moved aside ({moved})")
+                    }
                 };
                 (Saved::default(), Some(said))
             }
@@ -364,7 +364,8 @@ pub struct Entry {
 /// goes after everything that was not, in the order it was put off — later
 /// means "after the rest", not "gone".
 pub fn order(entries: &mut [Entry], later: &[(Kind, u32)]) {
-    let deferred = |entry: &Entry| later.iter().position(|&(k, id)| k == entry.kind && id == entry.id);
+    let deferred =
+        |entry: &Entry| later.iter().position(|&(k, id)| k == entry.kind && id == entry.id);
     entries.sort_by(|a, b| {
         let (da, db) = (deferred(a), deferred(b));
         da.is_some()
@@ -597,7 +598,8 @@ mod tests {
 
     #[test]
     fn a_match_is_the_one_kind_whose_yes_writes_nothing_to_disk() {
-        let on_disk: Vec<Kind> = Kind::ALL.into_iter().filter(|k| k.lands().touches_files()).collect();
+        let on_disk: Vec<Kind> =
+            Kind::ALL.into_iter().filter(|k| k.lands().touches_files()).collect();
         assert_eq!(on_disk, [Kind::Genre, Kind::Words, Kind::Naming, Kind::Rename]);
     }
 }

@@ -525,6 +525,20 @@ pub struct Config {
     /// Below it, and for anything that disagrees with the file's own tags, the
     /// match becomes a question instead.
     pub autotag_score: f64,
+    /// The model activation at or above which a genre the model heard is
+    /// taken over the one a track has, without asking. `None`, the default,
+    /// asks every time.
+    ///
+    /// Only ever set from the review inbox or Settings, by somebody choosing
+    /// to. Never over a genre a person chose, and the file's own tag is only
+    /// written the way [`Config::write_tags`] says, which by default leaves a
+    /// filled-in tag alone.
+    #[serde(default)]
+    pub genre_auto: Option<f32>,
+    /// The share of heard lines that have to turn up in found words for them
+    /// to be taken without asking. `None`, the default, asks every time.
+    #[serde(default)]
+    pub words_auto: Option<f32>,
     /// How much of what the collection knows reaches the files themselves.
     pub write_tags: WriteTags,
     /// The SQLCipher key rekordbox's own libraries are encrypted with.
@@ -951,6 +965,8 @@ impl Default for Config {
             // High, because the cost of being wrong is a library that quietly
             // renamed somebody's records. Anything less certain is a question.
             autotag_score: 0.9,
+            genre_auto: None,
+            words_auto: None,
             write_tags: WriteTags::default(),
             rekordbox_key: String::new(),
             onelibrary_key: String::new(),

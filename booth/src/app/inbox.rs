@@ -1,0 +1,1078 @@
+//! The review inbox, as the window draws it and answers it.
+//!
+//! What is kept and how it is written down is [`crate::review`]. This is the
+//! pane that replaces the five sheets that used to open over the window, one
+//! per kind of question, whenever a job came back with something to ask.
+//!
+//! The answering itself is not new. Every button here pushes the same
+//! [`Pending`] the old sheets pushed, or calls the same method, so a match is
+//! taken exactly as it was taken before. What changed is when the person is
+//! asked: when they choose to look, not when the job happens to finish.
+
+use super::*;
+use crate::review::{self, Entry, Kind, Saved};
+
+/// The cut a bulk accept starts at, for a kind with no threshold set.
+///
+/// High, because the first thing a slider is used for is seeing how many it
+/// would take, and starting low would offer to take most of a batch before
+/// anyone had looked at it.
+const FIRST_CUT: f32 = 0.9;
+
+/// One of the answers a question can be given from the inbox.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Reply {
+    /// The change the question proposes.
+    Yes,
+    /// Leave things as they are.
+    No,
+    /// For a match only: take the names the file's path gives instead.
+    Path,
+    /// For found words only: take them, then open them for correcting.
+    Edit,
+}
+
+impl App {
+    /// Read the inbox from beside the collection, dropping anything about a
+    /// track the collection no longer has.
+    pub(super) fn load_review(&mut self) {
+        let (saved, said) = Saved::load(&self.review_path);
+        if let Some(said) = said {
+            crate::warn!("{said}");
+            self.status = said;
+        }
+        let known = |id: &u32| self.library.get(*id).is_some();
+        self.questions = saved.matches.into_iter().filter(|q| known(&q.id)).collect();
+        self.genre_questions = saved.genres.into_iter().filter(|q| known(&q.id)).collect();
+        self.wondering = saved
+            .words
+            .iter()
+            .filter(|w| known(&w.id))
+            .map(|w| Wondering { id: w.id, found: w.found() })
+            .collect();
+        self.unlike = saved.namings.iter().filter(|r| known(&r.id)).map(|r| r.retag()).collect();
+        self.later = saved.later.into_iter().filter(|(_, id)| known(id)).collect();
+        self.applied = saved.applied;
+        self.answered = saved.answered;
+        self.review_signature = self.review_signature_now();
+        let waiting = self.review_count();
+        if waiting > 0 {
+            crate::info!("{} waiting from last time", plural(waiting, "question"));
+        }
+    }
+
+    /// The inbox as it would be written down.
+    fn review_saved(&self) -> Saved {
+        Saved {
+            matches: self.questions.clone(),
+            genres: self.genre_questions.clone(),
+            words: self
+                .wondering
+                .iter()
+                .map(|w| review::SavedWords::from_found(w.id, &w.found))
+                .collect(),
+            namings: self.unlike.iter().map(review::SavedRetag::from_retag).collect(),
+            later: self.later.clone(),
+            applied: self.applied.clone(),
+            answered: self.answered,
+        }
+    }
+
+    /// A cheap fingerprint of what the inbox holds, so it is written when it
+    /// changes rather than on every frame.
+    fn review_signature_now(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for id in self.questions.iter().map(|q| q.id) {
+            (0u8, id).hash(&mut hash);
+        }
+        for id in self.genre_questions.iter().map(|q| q.id) {
+            (1u8, id).hash(&mut hash);
+        }
+        for id in self.wondering.iter().map(|w| w.id) {
+            (2u8, id).hash(&mut hash);
+        }
+        for id in self.unlike.iter().map(|r| r.id) {
+            (3u8, id).hash(&mut hash);
+        }
+        self.later.hash(&mut hash);
+        self.applied.len().hash(&mut hash);
+        self.applied.last().map(|a| (a.at, a.id)).hash(&mut hash);
+        self.answered.hash(&mut hash);
+        hash.finish()
+    }
+
+    /// Write the inbox if anything in it has changed since it was last
+    /// written.
+    pub(super) fn save_review_if_changed(&mut self) {
+        let now = self.review_signature_now();
+        if now == self.review_signature {
+            return;
+        }
+        self.save_review();
+        self.review_signature = now;
+    }
+
+    pub(super) fn save_review(&mut self) {
+        if let Err(e) = self.review_saved().save(&self.review_path) {
+            self.note(format!("could not save the review inbox: {e:#}"), theme::alert());
+        }
+    }
+
+    /// Everything waiting, in the order the inbox lists it.
+    pub(super) fn review_entries(&self) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = Vec::new();
+        entries.extend(self.questions.iter().map(|q| Entry {
+            kind: Kind::Match,
+            id: q.id,
+            confidence: Some(q.candidate.score as f32),
+        }));
+        entries.extend(self.genre_questions.iter().map(|q| Entry {
+            kind: Kind::Genre,
+            id: q.id,
+            confidence: Some(q.confidence),
+        }));
+        entries.extend(self.wondering.iter().map(|w| Entry {
+            kind: Kind::Words,
+            id: w.id,
+            confidence: self.words_agree(w.id, &w.found),
+        }));
+        entries.extend(self.unlike.iter().map(|r| Entry {
+            kind: Kind::Naming,
+            id: r.id,
+            confidence: None,
+        }));
+        entries.extend(self.renames.iter().map(|(id, _)| Entry {
+            kind: Kind::Rename,
+            id: *id,
+            confidence: None,
+        }));
+        review::order(&mut entries, &self.later);
+        entries
+    }
+
+    pub(super) fn review_count(&self) -> usize {
+        self.questions.len()
+            + self.genre_questions.len()
+            + self.wondering.len()
+            + self.unlike.len()
+            + self.renames.len()
+    }
+
+    /// How much of what was heard off a track turns up in words found for it:
+    /// the confidence a lyrics question is shown and sorted with.
+    ///
+    /// `None` where nothing has been heard to compare with, which is not the
+    /// same as nothing agreeing and is not treated as a low score.
+    pub(super) fn words_agree(
+        &self,
+        id: u32,
+        found: &booth_cli::tag::lyrics::Found,
+    ) -> Option<f32> {
+        let track = self.library.get(id)?;
+        booth_cli::tag::lyrics::how_much_agrees(found, &crate::library::transcript(&track.lyrics))
+            .map(|share| share as f32)
+    }
+
+    /// The threshold set for a kind, if one is: what lets an answer through
+    /// without asking. Matches have always had one; the others start unset.
+    pub(super) fn automation(&self, kind: Kind) -> Option<f32> {
+        match kind {
+            Kind::Match => Some(self.config.autotag_score as f32),
+            Kind::Genre => self.config.genre_auto,
+            Kind::Words => self.config.words_auto,
+            Kind::Naming | Kind::Rename => None,
+        }
+    }
+
+    fn set_automation(&mut self, kind: Kind, threshold: Option<f32>) {
+        match kind {
+            // Matches have no "off": the threshold is how sure a match has to
+            // be to fill in a track with no names, and turning it off would be
+            // a different feature. Unticking puts it out of reach instead.
+            Kind::Match => self.config.autotag_score = threshold.map(f64::from).unwrap_or(1.01),
+            Kind::Genre => self.config.genre_auto = threshold,
+            Kind::Words => self.config.words_auto = threshold,
+            Kind::Naming | Kind::Rename => return,
+        }
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.note(format!("could not save the settings: {e:#}"), theme::alert());
+        }
+    }
+
+    /// Note that a threshold answered something on its own.
+    pub(super) fn note_applied(
+        &mut self,
+        id: u32,
+        kind: Kind,
+        was: String,
+        now: String,
+        confidence: f32,
+    ) {
+        let threshold = self.automation(kind).unwrap_or(0.0);
+        crate::info!(
+            "#{id} {}: {was:?} became {now:?} without asking, at {confidence:.2} (threshold {threshold:.2})",
+            kind.singular()
+        );
+        let mut saved = Saved { applied: std::mem::take(&mut self.applied), ..Default::default() };
+        saved.note_applied(review::Applied {
+            at: review::now(),
+            id,
+            kind,
+            was,
+            now,
+            confidence,
+            threshold,
+        });
+        self.applied = saved.applied;
+    }
+
+    /// Answer one question.
+    pub(super) fn reply(&mut self, kind: Kind, id: u32, reply: Reply) {
+        self.later.retain(|&(k, i)| !(k == kind && i == id));
+        let mut saved = Saved { answered: self.answered, ..Default::default() };
+        saved.count_answer(review::today());
+        self.answered = saved.answered;
+        match kind {
+            Kind::Match => {
+                let answer = match reply {
+                    Reply::Yes | Reply::Edit => crate::identify::Answer::Fingerprint,
+                    Reply::No => crate::identify::Answer::Mine,
+                    Reply::Path => crate::identify::Answer::Path,
+                };
+                self.pending.push(Pending::AnswerMatch { id, answer });
+            }
+            Kind::Genre => {
+                let answer = match reply {
+                    Reply::Yes | Reply::Edit | Reply::Path => crate::identify::GenreAnswer::Heard,
+                    Reply::No => crate::identify::GenreAnswer::File,
+                };
+                self.pending.push(Pending::AnswerGenre { id, answer });
+            }
+            Kind::Words => {
+                let Some(at) = self.wondering.iter().position(|w| w.id == id) else { return };
+                let wondering = self.wondering.remove(at);
+                match reply {
+                    Reply::No => crate::info!("#{id}: the found words were not this record"),
+                    Reply::Yes | Reply::Path => {
+                        self.pending.push(Pending::TakeFoundWords(id, Box::new(wondering.found)))
+                    }
+                    Reply::Edit => {
+                        self.pending.push(Pending::TakeFoundWords(id, Box::new(wondering.found)));
+                        self.pending.push(Pending::EditWords(id));
+                    }
+                }
+            }
+            Kind::Naming => {
+                let write = matches!(reply, Reply::Yes | Reply::Edit | Reply::Path);
+                self.pending.push(Pending::AnswerNaming { id, write });
+            }
+            Kind::Rename => {
+                let Some(at) = self.renames.iter().position(|(i, _)| *i == id) else { return };
+                let offer = self.renames.remove(at);
+                if matches!(reply, Reply::Yes | Reply::Edit | Reply::Path) {
+                    self.rename_files(&[offer]);
+                }
+            }
+        }
+    }
+
+    /// Put a question after the rest.
+    fn put_off(&mut self, kind: Kind, id: u32) {
+        self.later.retain(|&(k, i)| !(k == kind && i == id));
+        self.later.push((kind, id));
+    }
+
+    /// Show a question's track in the inspector and under the waveform, so
+    /// it can be listened to before it is answered.
+    fn focus_review(&mut self, entry: Entry) {
+        self.review_focus = Some((entry.kind, entry.id));
+        if self.selected != Some(entry.id) {
+            self.pending.push(Pending::Select(entry.id));
+        }
+    }
+
+    /// The keys the inbox answers to, while it is showing and nothing is
+    /// being typed: up and down to move, return for yes, K to keep what is
+    /// there, L for later.
+    pub(super) fn review_keys(&mut self, i: &mut egui::InputState) {
+        let entries = self.review_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let at = self
+            .review_focus
+            .and_then(|(k, id)| entries.iter().position(|e| e.kind == k && e.id == id))
+            .unwrap_or(0);
+        let entry = entries[at];
+        if i.key_pressed(egui::Key::ArrowDown) {
+            self.focus_review(entries[(at + 1).min(entries.len() - 1)]);
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            self.focus_review(entries[at.saturating_sub(1)]);
+        }
+        let mut answered = false;
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            self.reply(entry.kind, entry.id, Reply::Yes);
+            answered = true;
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::K) {
+            self.reply(entry.kind, entry.id, Reply::No);
+            answered = true;
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::L) {
+            self.put_off(entry.kind, entry.id);
+            answered = true;
+        }
+        // Onto the next one, which is where the one just answered was: a long
+        // review is a run of single key presses, not a key and a click each.
+        if answered {
+            let next =
+                entries.get(at + 1).or_else(|| at.checked_sub(1).and_then(|p| entries.get(p)));
+            match next {
+                Some(next) => self.focus_review(*next),
+                None => self.review_focus = None,
+            }
+        }
+    }
+
+    /// The inbox, in place of the track list.
+    pub(super) fn review_pane(&mut self, ui: &mut Ui) {
+        let entries = self.review_entries();
+        let today = review::today();
+        let answered = match self.answered.0 == today {
+            true => self.answered.1,
+            false => 0,
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("To review").font(theme::sans(theme::HEADING)).color(theme::text()),
+            );
+            ui.add_space(8.0);
+            let mut said = format!("{} waiting", entries.len());
+            if answered > 0 {
+                said.push_str(&format!(", {answered} answered today"));
+            }
+            ui.label(RichText::new(said).color(theme::dim()).size(theme::SMALL));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Back to the list").clicked() {
+                    self.reviewing = false;
+                }
+            });
+        });
+        ui.label(
+            RichText::new(
+                "Nothing here changes until you answer it. Close Booth whenever you like: \
+                 what is left is still here next time.",
+            )
+            .color(theme::dim())
+            .size(theme::SMALL),
+        );
+        ui.add_space(6.0);
+
+        if entries.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Nothing is waiting for you.").color(theme::text()));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "When Identify, a genre guess or a lyrics lookup finds something it is \
+                         not sure of, it waits here for a yes or a no.",
+                    )
+                    .color(theme::dim())
+                    .size(theme::SMALL),
+                );
+            });
+            self.applied_list(ui);
+            return;
+        }
+
+        let focus = self
+            .review_focus
+            .filter(|(k, id)| entries.iter().any(|e| e.kind == *k && e.id == *id))
+            .or_else(|| entries.first().map(|e| (e.kind, e.id)));
+        self.review_focus = focus;
+
+        egui::ScrollArea::vertical().id_salt("review").auto_shrink([false, false]).show(ui, |ui| {
+            for kind in Kind::ALL {
+                let group: Vec<Entry> =
+                    entries.iter().copied().filter(|e| e.kind == kind).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                self.review_group_head(ui, kind, &group);
+                for entry in &group {
+                    let open = focus == Some((entry.kind, entry.id));
+                    self.review_row(ui, *entry, open);
+                }
+                ui.add_space(10.0);
+            }
+            self.applied_list(ui);
+        });
+    }
+
+    /// A kind's heading: how many, and for a kind with a confidence, where
+    /// they sit and how many a bulk accept would take.
+    fn review_group_head(&mut self, ui: &mut Ui, kind: Kind, group: &[Entry]) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(kind.plural()).color(theme::text()).strong());
+            ui.label(
+                RichText::new(group.len().to_string())
+                    .font(theme::mono(theme::SMALL))
+                    .color(theme::dim()),
+            );
+            ui.label(
+                RichText::new(format!("changes {}", kind.lands().describe()))
+                    .color(theme::dim())
+                    .size(theme::SMALL),
+            );
+        });
+
+        let scores: Vec<f32> = group.iter().filter_map(|e| e.confidence).collect();
+        if kind.scored() && !scores.is_empty() {
+            let first = self.automation(kind).unwrap_or(FIRST_CUT).min(1.0);
+            let mut cut = *self.review_cuts.entry(kind).or_insert(first);
+            ui.horizontal(|ui| {
+                confidence_strip(ui, &review::histogram(scores.iter().copied()), cut);
+                ui.add(
+                    egui::Slider::new(&mut cut, 0.0..=1.0)
+                        .show_value(false)
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .on_hover_text("Where a bulk accept starts. Moving it changes nothing by itself.");
+                ui.label(
+                    RichText::new(confidence_text(kind, cut))
+                        .font(theme::mono(theme::SMALL))
+                        .color(theme::text()),
+                );
+                let taking = review::at_or_above(scores.iter().copied(), cut);
+                let label =
+                    format!("Accept the {taking} at {} or above", confidence_text(kind, cut));
+                if ui
+                    .add_enabled(taking > 0, egui::Button::new(label))
+                    .on_hover_text(
+                        "Answers yes to each of them, exactly as if each had been clicked.",
+                    )
+                    .clicked()
+                {
+                    for entry in group.iter().filter(|e| e.confidence.is_some_and(|c| c >= cut)) {
+                        self.reply(entry.kind, entry.id, Reply::Yes);
+                    }
+                }
+            });
+            self.review_cuts.insert(kind, cut);
+
+            let set = self.automation(kind).filter(|t| *t <= 1.0);
+            let mut on = set.is_some();
+            let about = match set {
+                Some(t) => format!(
+                    "From now on, apply {} at {} or above without asking",
+                    kind.plural().to_lowercase(),
+                    confidence_text(kind, t)
+                ),
+                None => format!(
+                    "From now on, apply {} at {} or above without asking",
+                    kind.plural().to_lowercase(),
+                    confidence_text(kind, cut)
+                ),
+            };
+            if ui
+                .checkbox(&mut on, RichText::new(about).size(theme::SMALL).color(theme::dim()))
+                .on_hover_text(
+                    "Only for new results. Never over anything you typed or chose, and the file \
+                     itself is only written as Settings says. Everything applied this way is \
+                     listed at the bottom of this pane.",
+                )
+                .changed()
+            {
+                self.set_automation(kind, on.then_some(cut));
+            }
+            if kind == Kind::Genre {
+                ui.label(
+                    RichText::new(
+                        "A genre's number is the model's activation, not a chance: 0.3 can be the \
+                         model fairly sure of a style it rarely hears.",
+                    )
+                    .color(theme::dim())
+                    .size(theme::SMALL),
+                );
+            }
+        } else if !kind.scored() {
+            ui.label(
+                RichText::new("No confidence to go on, so each one is yours to decide.")
+                    .color(theme::dim())
+                    .size(theme::SMALL),
+            );
+        }
+        ui.add_space(2.0);
+    }
+
+    /// One question: a line when closed, the evidence and the answers when
+    /// open.
+    fn review_row(&mut self, ui: &mut Ui, entry: Entry, open: bool) {
+        let later = self.later.iter().any(|&(k, id)| k == entry.kind && id == entry.id);
+        let cut = self.review_cuts.get(&entry.kind).copied().unwrap_or(FIRST_CUT);
+        let (summary, detail) = self.review_words(entry);
+
+        let frame = egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .corner_radius(4.0)
+            .fill(if open { theme::booth_2() } else { Color32::TRANSPARENT });
+        let response = frame
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (score, colour) = match entry.confidence {
+                        Some(c) => (
+                            confidence_text(entry.kind, c),
+                            if c >= cut { theme::go() } else { theme::amber() },
+                        ),
+                        None => ("\u{2014}".to_string(), theme::dim()),
+                    };
+                    ui.add_sized(
+                        [44.0, 16.0],
+                        egui::Label::new(
+                            RichText::new(score).font(theme::mono(theme::SMALL)).color(colour),
+                        ),
+                    );
+                    ui.label(RichText::new(summary).color(if later {
+                        theme::dim()
+                    } else {
+                        theme::text()
+                    }));
+                    if later {
+                        ui.label(RichText::new("later").color(theme::dim()).size(theme::SMALL));
+                    }
+                });
+                if !open {
+                    return;
+                }
+                ui.indent("detail", |ui| {
+                    for line in &detail {
+                        ui.label(RichText::new(line).color(theme::dim()).size(theme::SMALL));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| self.review_buttons(ui, entry));
+                });
+            })
+            .response;
+        if !open && response.interact(egui::Sense::click()).clicked() {
+            self.focus_review(entry);
+        }
+    }
+
+    /// What a question says, as a line and as the evidence under it.
+    fn review_words(&self, entry: Entry) -> (String, Vec<String>) {
+        let named = |id: u32| {
+            self.library
+                .get(id)
+                .map(|t| match t.artist.trim().is_empty() {
+                    true => t.display_title(),
+                    false => format!("{} \u{2014} {}", t.artist, t.display_title()),
+                })
+                .unwrap_or_default()
+        };
+        let lands = format!("Changes {}.", entry.kind.lands().describe());
+        match entry.kind {
+            Kind::Match => {
+                let Some(q) = self.questions.iter().find(|q| q.id == entry.id) else {
+                    return Default::default();
+                };
+                let mut detail =
+                    vec![format!("Now \u{201c}{}\u{201d}, from {}.", q.current, q.source)];
+                if let Some(path) = &q.from_path {
+                    detail.push(format!("The file's path says {}.", path.describe()));
+                }
+                detail.push(lands);
+                (q.candidate.describe(), detail)
+            }
+            Kind::Genre => {
+                let Some(q) = self.genre_questions.iter().find(|q| q.id == entry.id) else {
+                    return Default::default();
+                };
+                let has = if q.guessed { "It has" } else { "The file says" };
+                (
+                    format!("{} \u{2014} heard {}", named(q.id), q.heard),
+                    vec![format!("{has} {}.", q.file_says), lands],
+                )
+            }
+            Kind::Words => {
+                let Some(w) = self.wondering.iter().find(|w| w.id == entry.id) else {
+                    return Default::default();
+                };
+                let found = &w.found;
+                let mut detail = vec![format!(
+                    "A lyrics server has words for \u{201c}{} \u{2014} {}\u{201d}, {}.",
+                    found.artist,
+                    found.title,
+                    time_text((found.duration_secs * 1000.0) as u32)
+                )];
+                if let Some(track) = self.library.get(w.id) {
+                    let apart = found.apart_from(track.duration_secs);
+                    if apart >= 10.0 {
+                        detail.push(format!(
+                            "That is {} from this track, so it may be another pressing.",
+                            roughly(apart)
+                        ));
+                    }
+                }
+                detail.push(match entry.confidence {
+                    Some(share) => format!(
+                        "{:.0}% of the lines heard off this track turn up in them.",
+                        share * 100.0
+                    ),
+                    None => {
+                        "Nothing has been heard off this track to compare them with.".to_string()
+                    }
+                });
+                let lines: Vec<&str> = match found.synced.lines.is_empty() {
+                    true => found.plain.iter().map(String::as_str).collect(),
+                    false => found.synced.lines.iter().map(|l| l.text.as_str()).collect(),
+                };
+                for line in lines.iter().take(4) {
+                    detail.push(format!("  {line}"));
+                }
+                if lines.len() > 4 {
+                    detail.push(format!("  and {} more", plural(lines.len() - 4, "line")));
+                }
+                detail.push(lands);
+                (format!("{} \u{2014} words found", named(w.id)), detail)
+            }
+            Kind::Naming => {
+                let Some(r) = self.unlike.iter().find(|r| r.id == entry.id) else {
+                    return Default::default();
+                };
+                let file = r.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                (
+                    format!("{} \u{2014} {} into {file}", r.artist, r.title),
+                    vec![
+                        "The file is named nothing like these tags, which is usually a fingerprint \
+                         that found the wrong record."
+                            .to_string(),
+                        lands,
+                    ],
+                )
+            }
+            Kind::Rename => {
+                let Some((id, plain)) = self.renames.iter().find(|(id, _)| *id == entry.id) else {
+                    return Default::default();
+                };
+                let from = self.library.get(*id).map(|t| t.path.clone()).unwrap_or_default();
+                let name =
+                    |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                (
+                    format!("{} \u{2192} {}", name(&from), name(plain)),
+                    vec![
+                        "The file it was copied from has gone, so the plain name is free again."
+                            .to_string(),
+                        lands,
+                    ],
+                )
+            }
+        }
+    }
+
+    /// The answers an open question offers, the change it proposes first.
+    fn review_buttons(&mut self, ui: &mut Ui, entry: Entry) {
+        let (yes, no) = match entry.kind {
+            Kind::Match => ("Use this", "Keep mine"),
+            Kind::Genre => ("Use what was heard", "Keep the genre it has"),
+            Kind::Words => ("These are the words", "Not this record"),
+            Kind::Naming => ("Write the tags", "Leave the file"),
+            Kind::Rename => ("Rename the file", "Leave the name"),
+        };
+        let primary = egui::Button::new(RichText::new(yes).color(theme::booth()).strong())
+            .fill(theme::amber());
+        if ui.add(primary).on_hover_text("Return").clicked() {
+            self.reply(entry.kind, entry.id, Reply::Yes);
+        }
+        if ui.button(no).on_hover_text("K").clicked() {
+            self.reply(entry.kind, entry.id, Reply::No);
+        }
+        if entry.kind == Kind::Match
+            && self.questions.iter().any(|q| q.id == entry.id && q.from_path.is_some())
+            && ui.button("Use the path").clicked()
+        {
+            self.reply(entry.kind, entry.id, Reply::Path);
+        }
+        if entry.kind == Kind::Words
+            && ui
+                .button("Edit\u{2026}")
+                .on_hover_text("Takes them, then opens the words for correcting by hand.")
+                .clicked()
+        {
+            self.reply(entry.kind, entry.id, Reply::Edit);
+        }
+        if ui
+            .button("Later")
+            .on_hover_text("L. Moves it after the rest; nothing is lost.")
+            .clicked()
+        {
+            self.put_off(entry.kind, entry.id);
+        }
+    }
+
+    /// What thresholds answered on their own, newest first.
+    fn applied_list(&mut self, ui: &mut Ui) {
+        if self.applied.is_empty() {
+            return;
+        }
+        ui.add_space(14.0);
+        egui::CollapsingHeader::new(
+            RichText::new(format!("Applied on its own ({})", self.applied.len()))
+                .color(theme::text()),
+        )
+        .id_salt("applied")
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "Answered by a threshold you set. What each track had before is kept here so \
+                     it can be put back.",
+                )
+                .color(theme::dim())
+                .size(theme::SMALL),
+            );
+            for applied in self.applied.iter().rev().take(200) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        [44.0, 16.0],
+                        egui::Label::new(
+                            RichText::new(confidence_text(applied.kind, applied.confidence))
+                                .font(theme::mono(theme::SMALL))
+                                .color(theme::go()),
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(applied.kind.singular())
+                            .color(theme::dim())
+                            .size(theme::SMALL),
+                    );
+                    let was = match applied.was.trim() {
+                        "" => "nothing".to_string(),
+                        was => format!("\u{201c}{was}\u{201d}"),
+                    };
+                    ui.label(
+                        RichText::new(format!("{was} became \u{201c}{}\u{201d}", applied.now))
+                            .color(theme::text())
+                            .size(theme::SMALL),
+                    );
+                });
+            }
+        });
+    }
+}
+
+/// A confidence as a kind shows it: a percentage for a match or for words,
+/// the model's own number for a genre, which is an activation and reads as a
+/// percentage it is not.
+pub(super) fn confidence_text(kind: Kind, confidence: f32) -> String {
+    match kind {
+        Kind::Genre => format!("{confidence:.2}"),
+        _ => format!("{:.0}%", confidence * 100.0),
+    }
+}
+
+/// Ten bars, one per tenth, with the cut drawn across them: where a batch's
+/// confidences sit, and how much of it a bulk accept takes.
+fn confidence_strip(ui: &mut Ui, buckets: &[usize; 10], cut: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(90.0, 18.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let tallest = buckets.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let width = rect.width() / 10.0;
+    for (at, count) in buckets.iter().enumerate() {
+        if *count == 0 {
+            continue;
+        }
+        let height = (rect.height() - 2.0) * (*count as f32 / tallest);
+        let left = rect.left() + width * at as f32;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(left + 1.0, rect.bottom() - height.max(2.0)),
+            egui::pos2(left + width - 1.0, rect.bottom()),
+        );
+        let taken = (at as f32 + 1.0) / 10.0 > cut;
+        painter.rect_filled(bar, 1.0, if taken { theme::go() } else { theme::dim() });
+    }
+    let x = rect.left() + rect.width() * cut.clamp(0.0, 1.0);
+    painter.line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        (1.5, theme::amber()),
+    );
+    response.on_hover_text(format!(
+        "{} waiting, by confidence. Green is what a bulk accept at this cut would take.",
+        buckets.iter().sum::<usize>()
+    ));
+}
+
+impl App {
+    /// The inbox with room kept for the prep editor under it, the way the
+    /// track list keeps it, so moving between the two does not move the
+    /// waveform.
+    pub(super) fn review_list(&mut self, ui: &mut Ui) {
+        let height = (ui.available_height() - self.prep_height).max(160.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+            ui.set_min_height(height);
+            self.review_pane(ui);
+        });
+        ui.add_space(4.0);
+    }
+
+    /// **To review** in the Collection list.
+    ///
+    /// Always there, with its count: a feature reached only when it has
+    /// something in it is a feature nobody finds out about until the day it
+    /// matters. The count is amber when it is not zero, because amber is what
+    /// this window uses for "this wants you".
+    pub(super) fn review_row_in_sidebar(&mut self, ui: &mut Ui) {
+        let waiting = self.review_count();
+        ui.horizontal(|ui| {
+            let colour = if self.reviewing { theme::amber() } else { theme::text() };
+            if ui
+                .add(
+                    egui::Label::new(RichText::new("To review").color(colour))
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(
+                    "Suggestions waiting for a yes or a no. Nothing changes until you answer.",
+                )
+                .clicked()
+            {
+                self.reviewing = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let colour = if waiting > 0 { theme::amber() } else { theme::dim() };
+                ui.label(
+                    RichText::new(waiting.to_string())
+                        .font(theme::mono(theme::SMALL))
+                        .color(colour),
+                );
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    /// A window over a scratch collection, with tags never written, so no
+    /// test here can reach a file it did not make.
+    fn window(name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("booth-inbox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = Config::default();
+        config.write_tags = crate::config::WriteTags::Never;
+        App::assemble(
+            Library::new(),
+            dir.join("library.json"),
+            config,
+            dir.join("config.json"),
+            String::new(),
+        )
+    }
+
+    fn track(app: &mut App, name: &str) -> u32 {
+        app.library.add(Path::new(&format!("/music/{name}.flac")))
+    }
+
+    fn ask_match(app: &mut App, id: u32, score: f64) {
+        app.questions.push(crate::identify::Question {
+            id,
+            current: "track01".into(),
+            source: "the file name".into(),
+            candidate: crate::identify::Match {
+                score,
+                artist: "Batu".into(),
+                title: format!("Marrow {id}"),
+                ..Default::default()
+            },
+            from_path: None,
+        });
+    }
+
+    fn reopened(app: &App) -> App {
+        let library = app.library.clone();
+        App::assemble(
+            library,
+            app.library_path.clone(),
+            app.config.clone(),
+            app.config_path.clone(),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn questions_left_unanswered_are_still_there_after_booth_is_closed_and_opened() {
+        let mut app = window("restart");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.8);
+        app.hear_genre(b, "Dub Techno", 0.4, "Techno");
+        app.put_off(Kind::Match, a);
+        app.save_review_if_changed();
+
+        let again = reopened(&app);
+        assert_eq!(again.questions.len(), 1);
+        assert_eq!(again.genre_questions.len(), 1);
+        assert_eq!(again.later, vec![(Kind::Match, a)]);
+    }
+
+    #[test]
+    fn a_question_about_a_track_the_collection_no_longer_has_is_not_brought_back() {
+        let mut app = window("forgotten");
+        let a = track(&mut app, "a");
+        ask_match(&mut app, a, 0.8);
+        app.save_review_if_changed();
+        app.library.tracks.clear();
+        assert!(reopened(&app).questions.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_inbox_with_escape_answers_nothing() {
+        let mut app = window("escape");
+        let a = track(&mut app, "a");
+        ask_match(&mut app, a, 0.8);
+        app.reviewing = true;
+        assert!(app.close_top_sheet());
+        assert!(!app.reviewing);
+        assert_eq!(app.questions.len(), 1, "leaving should not have dropped the question");
+    }
+
+    #[test]
+    fn a_bulk_accept_answers_yes_to_exactly_the_ones_at_or_above_the_cut() {
+        let mut app = window("bulk");
+        let ids: Vec<u32> = ["a", "b", "c"].iter().map(|n| track(&mut app, n)).collect();
+        for (id, score) in ids.iter().zip([0.95, 0.9, 0.7]) {
+            ask_match(&mut app, *id, score);
+        }
+        app.reviewing = true;
+        app.review_cuts.insert(Kind::Match, 0.9);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut App| app.review_pane(ui), app);
+        harness.run();
+        harness.get_by_label_contains("Accept the 2 at 90% or above").click();
+        harness.run();
+        let answered: Vec<u32> = harness
+            .state()
+            .pending
+            .iter()
+            .filter_map(|p| match p {
+                Pending::AnswerMatch { id, answer: crate::identify::Answer::Fingerprint } => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered, ids[..2]);
+    }
+
+    #[test]
+    fn return_answers_the_open_question_and_opens_the_next() {
+        let mut app = window("keys");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.95);
+        ask_match(&mut app, b, 0.7);
+        app.reviewing = true;
+        let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_state(
+            |ctx, app: &mut App| {
+                ctx.input_mut(|i| app.review_keys(i));
+                egui::CentralPanel::default().show(ctx, |ui| app.review_pane(ui));
+            },
+            app,
+        );
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(matches!(
+            harness.state().pending.first(),
+            Some(Pending::AnswerMatch { id, answer: crate::identify::Answer::Fingerprint }) if *id == a
+        ));
+        assert_eq!(harness.state().review_focus, Some((Kind::Match, b)));
+    }
+
+    #[test]
+    fn later_moves_a_question_after_the_rest_without_dropping_it() {
+        let mut app = window("later");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.95);
+        ask_match(&mut app, b, 0.7);
+        app.put_off(Kind::Match, a);
+        let order: Vec<u32> = app.review_entries().iter().map(|e| e.id).collect();
+        assert_eq!(order, [b, a]);
+        assert_eq!(app.review_count(), 2);
+    }
+
+    #[test]
+    fn without_a_threshold_a_genre_that_would_replace_a_tag_is_asked_about() {
+        let mut app = window("genre-ask");
+        let a = track(&mut app, "a");
+        app.hear_genre(a, "Dub Techno", 0.9, "Techno");
+        assert_eq!(app.genre_questions.len(), 1);
+        assert!(app.applied.is_empty());
+    }
+
+    #[test]
+    fn a_genre_threshold_applies_a_sure_hearing_notes_it_and_does_not_call_it_chosen() {
+        let mut app = window("genre-auto");
+        app.config.genre_auto = Some(0.5);
+        let (sure, unsure) = (track(&mut app, "a"), track(&mut app, "b"));
+        app.hear_genre(sure, "Dub Techno", 0.6, "Techno");
+        app.hear_genre(unsure, "Dub Techno", 0.3, "Techno");
+
+        let taken = app.library.get(sure).unwrap();
+        assert_eq!(taken.genre, "Dub Techno");
+        assert!(!taken.genre_chosen, "nobody chose it, so a later answer may still replace it");
+        assert_eq!(app.applied.len(), 1);
+        assert_eq!(
+            (app.applied[0].was.as_str(), app.applied[0].now.as_str()),
+            ("Techno", "Dub Techno")
+        );
+        assert_eq!(app.genre_questions.iter().map(|q| q.id).collect::<Vec<_>>(), [unsure]);
+    }
+
+    #[test]
+    fn a_threshold_never_overrules_a_genre_somebody_chose() {
+        let mut app = window("genre-chosen");
+        app.config.genre_auto = Some(0.1);
+        let a = track(&mut app, "a");
+        let chosen = app.library.get_mut(a).unwrap();
+        chosen.genre = "Techno".into();
+        chosen.genre_chosen = true;
+        app.hear_genre(a, "Dub Techno", 0.99, "Techno");
+        assert_eq!(app.library.get(a).unwrap().genre, "Techno");
+        assert!(app.applied.is_empty());
+    }
+
+    #[test]
+    fn a_match_applied_by_the_threshold_is_listed_with_what_the_track_had() {
+        let mut app = window("match-auto");
+        let a = track(&mut app, "a");
+        app.consider(
+            a,
+            crate::identify::Match {
+                score: 0.97,
+                artist: "Batu".into(),
+                title: "Marrow".into(),
+                recording_mbid: "x".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.applied.len(), 1, "{:?}", app.questions);
+        assert_eq!(app.applied[0].kind, Kind::Match);
+    }
+
+    #[test]
+    fn the_sidebar_offers_the_inbox_with_its_count_even_when_it_is_empty() {
+        let mut harness =
+            Harness::new_ui_state(|ui, app: &mut App| app.sidebar(ui), window("sidebar"));
+        harness.run();
+        harness.get_by_label("To review").click();
+        harness.run();
+        assert!(harness.state().reviewing);
+    }
+}

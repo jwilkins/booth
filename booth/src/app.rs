@@ -25,6 +25,8 @@ use crate::sync::{self, Level, Plan};
 use crate::theme;
 use crate::wave;
 
+mod inbox;
+
 /// What the log window is showing.
 ///
 /// Behind an `Arc` because the window is a viewport of its own, drawn by a
@@ -442,8 +444,25 @@ pub struct App {
     /// A batch of separations waiting to be agreed to. See [`App::stems_sheet`].
     stems_ahead: Option<StemsAhead>,
     /// Lyrics a server offered that are not certain enough to write in
-    /// unasked. See [`App::wondering_sheet`].
+    /// unasked. They wait in the review inbox: see `inbox.rs`.
     wondering: Vec<Wondering>,
+    /// What the review inbox keeps beside the questions themselves: which
+    /// were put off, what thresholds answered on their own, how many were
+    /// answered today. The questions are the vectors above. See
+    /// [`crate::review`] and `inbox.rs`.
+    later: Vec<(crate::review::Kind, u32)>,
+    applied: Vec<crate::review::Applied>,
+    answered: (u64, u32),
+    review_path: PathBuf,
+    /// What the inbox held when it was last written, so it is written when
+    /// that changes and not on every frame.
+    review_signature: u64,
+    /// Whether the middle is showing the inbox rather than the track list.
+    reviewing: bool,
+    /// The question open in the inbox.
+    review_focus: Option<(crate::review::Kind, u32)>,
+    /// Where each kind's bulk-accept slider sits, for this session.
+    review_cuts: std::collections::HashMap<crate::review::Kind, f32>,
     /// A track's words, open for correcting. See [`App::words_sheet`].
     editing_words: Option<EditingWords>,
     /// Whether the grid controls are showing. See [`App::grid_tools`].
@@ -1164,6 +1183,7 @@ impl App {
             rows::Column::Order => rows::Sort::default(),
             _ => config.sort,
         };
+        let library_path_for_review = library_path.clone();
         let mut app = Self {
             library,
             library_path,
@@ -1252,6 +1272,14 @@ impl App {
             listen_anyway: std::collections::HashSet::new(),
             stems_ahead: None,
             wondering: Vec::new(),
+            later: Vec::new(),
+            applied: Vec::new(),
+            answered: (0, 0),
+            review_path: crate::review::Saved::path_beside(&library_path_for_review),
+            review_signature: 0,
+            reviewing: false,
+            review_focus: None,
+            review_cuts: std::collections::HashMap::new(),
             editing_words: None,
             editing_grid: false,
             clashes: Vec::new(),
@@ -1269,6 +1297,7 @@ impl App {
             wake: Arc::new(|| {}),
             wake_installed: false,
         };
+        app.load_review();
         app.rebuild();
         app
     }
@@ -1623,6 +1652,7 @@ impl App {
     fn centre(&mut self, ui: &mut Ui) {
         match (self.is_out(Pane::Browser), self.is_out(Pane::Prep)) {
             (false, false) => self.browser(ui),
+            (false, true) if self.reviewing => self.review_pane(ui),
             (false, true) => self.track_list(ui, false),
             (true, false) => self.prep(ui),
             (true, true) => self.everything_elsewhere(ui),
@@ -2542,6 +2572,24 @@ impl App {
             // ours.
             GenreDecision::Replace => policy.map(|_| booth_cli::tag::OnExisting::Overwrite),
             GenreDecision::Agrees => None,
+            // A threshold somebody set lets a sure enough hearing through.
+            // Taken the way a blank genre is filled — not marked as chosen,
+            // since nobody chose it, and into the file only as the setting
+            // says, which by default leaves a filled-in tag alone.
+            GenreDecision::Ask if self.config.genre_auto.is_some_and(|t| confidence >= t) => {
+                let was = track.genre.clone();
+                track.genre = heard.to_string();
+                track.genre_confidence = confidence;
+                let was = if was.trim().is_empty() { tagged.to_string() } else { was };
+                self.note_applied(
+                    id,
+                    crate::review::Kind::Genre,
+                    was,
+                    heard.to_string(),
+                    confidence,
+                );
+                policy
+            }
             GenreDecision::Ask => {
                 if !self.genre_questions.iter().any(|q| q.id == id) {
                     self.genre_questions.push(crate::identify::GenreQuestion {
@@ -2620,6 +2668,16 @@ impl App {
                     }
                     _ => self
                         .note(format!("{name}: heard {heard}, which it already has"), theme::dim()),
+                }
+            }
+            GuessDecision::Ask if self.config.genre_auto.is_some_and(|t| confidence >= t) => {
+                if let Some(track) = self.library.get_mut(id) {
+                    track.genre = heard.clone();
+                    track.genre_confidence = confidence;
+                }
+                self.note_applied(id, crate::review::Kind::Genre, has, heard, confidence);
+                if let Some(on_existing) = self.config.write_tags.on_existing() {
+                    self.write_genre(id, on_existing);
                 }
             }
             GuessDecision::Ask => {
@@ -3813,10 +3871,30 @@ impl App {
             // Plausible and not certain. The one thing not to do is write it
             // in quietly: wrong words on a cue are worse than no words,
             // because they look right.
-            Verdict::Ask => {
-                self.wondering.push(Wondering { id, found });
-                false
-            }
+            // Unless a threshold somebody set says this much agreement is
+            // enough, measured the same way the inbox shows it.
+            Verdict::Ask => match (self.config.words_auto, self.words_agree(id, &found)) {
+                (Some(threshold), Some(share)) if share >= threshold => {
+                    let took = self.take_found_words(id, &found);
+                    if took {
+                        answered.changed = true;
+                        self.save_words_beside(id);
+                        let now = format!("words for {} \u{2014} {}", found.artist, found.title);
+                        self.note_applied(
+                            id,
+                            crate::review::Kind::Words,
+                            String::new(),
+                            now,
+                            share,
+                        );
+                    }
+                    took
+                }
+                _ => {
+                    self.wondering.push(Wondering { id, found });
+                    false
+                }
+            },
             Verdict::No => false,
         };
         let instrumental = self.library.get(id).is_some_and(|track| track.instrumental);
@@ -6170,24 +6248,16 @@ impl eframe::App for App {
         if self.weights_ahead.is_some() {
             self.weights_sheet(ctx);
         }
-        if !self.wondering.is_empty() {
-            self.wondering_sheet(ctx);
-        }
-        // Over the sheet that opens it, so answering one leads into the other.
+        // The questions jobs come back with are not sheets any more: they wait
+        // in the review inbox until somebody chooses to look. See `inbox.rs`.
         if self.editing_words.is_some() {
             self.words_sheet(ctx);
         }
-        self.questions_sheet(ctx);
-        self.genre_questions_sheet(ctx);
-        self.naming_sheet(ctx);
         if self.help {
             self.help_sheet(ctx);
         }
         if self.duplicates.is_some() {
             self.duplicates_sheet(ctx);
-        }
-        if !self.renames.is_empty() {
-            self.renames_sheet(ctx);
         }
         if self.importing.is_some() {
             self.import_sheet(ctx);
@@ -6206,6 +6276,7 @@ impl eframe::App for App {
         self.save_layout(ctx);
         self.apply_pending(ctx);
         self.flush_retags();
+        self.save_review_if_changed();
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -6213,6 +6284,7 @@ impl eframe::App for App {
         // the set was and where it went, the same as pressing stop.
         self.stop_recording();
         self.save();
+        self.save_review();
     }
 }
 
@@ -6730,10 +6802,6 @@ impl App {
         if self.checked.take().is_some() {
             return true;
         }
-        if !self.renames.is_empty() {
-            self.renames.clear();
-            return true;
-        }
         if self.duplicates.take().is_some() {
             return true;
         }
@@ -6748,10 +6816,6 @@ impl App {
         }
         // Escape is "not now", which is the safe answer: nothing has started.
         if self.editing_words.take().is_some() {
-            return true;
-        }
-        if !self.wondering.is_empty() {
-            self.wondering.remove(0);
             return true;
         }
         if self.stems_ahead.take().is_some() {
@@ -6776,7 +6840,9 @@ impl App {
         if std::mem::take(&mut self.details) {
             return true;
         }
-        std::mem::take(&mut self.sheet)
+        // Out of the inbox and back to the list. Leaving it answers nothing:
+        // every question is still there.
+        std::mem::take(&mut self.sheet) || std::mem::take(&mut self.reviewing)
     }
 
     /// The keys that make the browser a browser: arrows to dig, and to open
@@ -6798,6 +6864,13 @@ impl App {
             }
             // Everything showing. Consumed rather than merely read, so that
             // nothing downstream reads the same press as something else.
+            if self.reviewing {
+                self.review_keys(i);
+                if i.key_pressed(egui::Key::Escape) {
+                    self.close_top_sheet();
+                }
+                return;
+            }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::A) {
                 self.mark_showing();
             }
@@ -7245,6 +7318,7 @@ impl App {
         self.view_row(ui, View::All, "All tracks", all, theme::dim());
         self.view_row(ui, View::Unprepared, "Unprepared", unprepared, theme::dim());
         self.view_row(ui, View::Attention, "Needs attention", attention, theme::alert());
+        self.review_row_in_sidebar(ui);
 
         // Offered when there is either something to show or something to look
         // through. A row reading zero when everything has been checked is a
@@ -7602,6 +7676,7 @@ impl App {
                 .clicked()
             {
                 self.view = view;
+                self.reviewing = false;
                 self.rebuild();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7645,7 +7720,10 @@ impl App {
     /// The list with the prep editor under it, which is what the middle of the
     /// window is when neither has been sent anywhere.
     fn browser(&mut self, ui: &mut Ui) {
-        self.track_list(ui, true);
+        match self.reviewing {
+            true => self.review_list(ui),
+            false => self.track_list(ui, true),
+        }
         ui.separator();
         self.prep(ui);
     }
@@ -10313,7 +10391,22 @@ impl App {
         };
 
         match decision {
-            crate::identify::Decision::Apply => self.apply_match(id, &found),
+            crate::identify::Decision::Apply => {
+                // Logged where the review inbox can show it: a threshold
+                // answering is still an answer, and one nobody watched.
+                let was = match crate::identify::source_of(track) {
+                    "nothing" => String::new(),
+                    _ => format!("{} \u{2014} {}", track.artist, track.title),
+                };
+                self.note_applied(
+                    id,
+                    crate::review::Kind::Match,
+                    was,
+                    found.describe(),
+                    found.score as f32,
+                );
+                self.apply_match(id, &found)
+            }
             crate::identify::Decision::Ask => {
                 let question = crate::identify::Question {
                     id,
@@ -11236,451 +11329,6 @@ impl App {
         );
     }
 
-    /// What the fingerprints found that a person has to decide.
-    ///
-    /// One row per track: what it says now and where that came from, against
-    /// what the audio was identified as and how sure that is. Both are shown in
-    /// full, because the whole reason this is a question is that they disagree.
-    /// Files whose names say nothing about what is about to be written into
-    /// them.
-    ///
-    /// Not the same question as the match sheet, and deliberately a separate
-    /// one: that sheet is about what a track *is*, and answering it changes
-    /// only the collection. This one is about writing to somebody's files, and
-    /// the answer is spent immediately.
-    fn naming_sheet(&mut self, ctx: &egui::Context) {
-        let held = self.unlike.clone();
-        if held.is_empty() {
-            return;
-        }
-        let mut open = true;
-
-        egui::Window::new(format!("{} to check before tagging", plural(held.len(), "file")))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(760.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "These files are named nothing like the tags about to go into them.                          That is usually a fingerprint that found the wrong record — and                          tagging is the one thing here that writes to your files.",
-                    )
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for write in &held {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{} — {}", write.artist, write.title))
-                                        .color(theme::text()),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "file: {}",
-                                        write
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                    ))
-                                    .font(theme::mono(10.0))
-                                    .color(theme::amber()),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .button("Leave it")
-                                        .on_hover_text("Keep the name the collection has. Nothing is written to the file.")
-                                        .clicked()
-                                    {
-                                        self.pending.push(Pending::AnswerNaming {
-                                            id: write.id,
-                                            write: false,
-                                        });
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Tag it anyway")
-                                                    .color(theme::booth())
-                                                    .strong(),
-                                            )
-                                            .fill(theme::amber()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.pending.push(Pending::AnswerNaming {
-                                            id: write.id,
-                                            write: true,
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Tag them all")
-                        .on_hover_text("Write the collection's names into every one of these files' tags.")
-                        .clicked()
-                    {
-                        for write in &held {
-                            self.pending
-                                .push(Pending::AnswerNaming { id: write.id, write: true });
-                        }
-                    }
-                    if ui
-                        .button("Leave them all")
-                        .on_hover_text("Answer no to every one. Nothing changes, here or on disk.")
-                        .clicked()
-                    {
-                        for write in &held {
-                            self.pending
-                                .push(Pending::AnswerNaming { id: write.id, write: false });
-                        }
-                    }
-                    ui.label(
-                        RichText::new("Leaving one alone changes nothing, here or on disk.")
-                            .color(theme::dim())
-                            .size(theme::SMALL),
-                    );
-                });
-            });
-
-        // Closing the sheet is not an answer either way, so nothing is written
-        // and nothing is lost: the files stay in the queue.
-        if !open {
-            self.unlike.clear();
-            crate::info!("left the files whose names did not match as they are");
-        }
-    }
-
-    fn questions_sheet(&mut self, ctx: &egui::Context) {
-        let questions = self.questions.clone();
-        if questions.is_empty() {
-            return;
-        }
-        let threshold = self.config.autotag_score;
-        let mut open = true;
-
-        egui::Window::new(format!("{} to check", plural(questions.len(), "match")))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(760.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Identified by fingerprint. Anything at {:.0}% or above is applied \
-                         without asking, unless it disagrees with the file's own tags — those \
-                         are somebody's answer already.",
-                        threshold * 100.0
-                    ))
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for question in &questions {
-                        let confident = question.candidate.score >= threshold;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:.0}%", question.candidate.score * 100.0))
-                                    .font(theme::mono(11.0))
-                                    .color(if confident { theme::go() } else { theme::amber() }),
-                            );
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(question.candidate.describe())
-                                        .color(theme::text()),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "now: {} — from {}",
-                                        question.current, question.source
-                                    ))
-                                    .font(theme::mono(10.0))
-                                    .color(theme::dim()),
-                                );
-                                // Only when the path says something else. Two
-                                // answers that both look right is the case a
-                                // person is here to settle.
-                                if let Some(from_path) = &question.from_path {
-                                    ui.label(
-                                        RichText::new(format!("path: {}", from_path.describe()))
-                                            .font(theme::mono(10.0))
-                                            .color(theme::amber()),
-                                    );
-                                }
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .button("Keep mine")
-                                        .on_hover_text("Keep the names the collection already has for this track.")
-                                        .clicked()
-                                    {
-                                        self.pending.push(Pending::AnswerMatch {
-                                            id: question.id,
-                                            answer: crate::identify::Answer::Mine,
-                                        });
-                                    }
-                                    if question.from_path.is_some()
-                                        && ui
-                                            .button("Use the path")
-                                            .on_hover_text("Take the artist and title read out of the file's own name.")
-                                            .clicked()
-                                    {
-                                        self.pending.push(Pending::AnswerMatch {
-                                            id: question.id,
-                                            answer: crate::identify::Answer::Path,
-                                        });
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Use this")
-                                                    .color(theme::booth())
-                                                    .strong(),
-                                            )
-                                            .fill(theme::amber()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.pending.push(Pending::AnswerMatch {
-                                            id: question.id,
-                                            answer: crate::identify::Answer::Fingerprint,
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Use all")
-                        .on_hover_text("Take the fingerprint's answer for every question here.")
-                        .clicked()
-                    {
-                        for question in &questions {
-                            self.pending.push(Pending::AnswerMatch {
-                                id: question.id,
-                                answer: crate::identify::Answer::Fingerprint,
-                            });
-                        }
-                    }
-                    if ui
-                        .button("Keep all of mine")
-                        .on_hover_text("Leave every one of these tracks named as the collection has it.")
-                        .clicked()
-                    {
-                        for question in &questions {
-                            self.pending.push(Pending::AnswerMatch {
-                                id: question.id,
-                                answer: crate::identify::Answer::Mine,
-                            });
-                        }
-                    }
-                    ui.label(
-                        RichText::new("Nothing is written to any file by answering these.")
-                            .color(theme::dim())
-                            .size(theme::SMALL),
-                    );
-                });
-            });
-
-        if !open {
-            self.questions.clear();
-        }
-    }
-
-    /// Tracks whose file says one genre while the model heard another.
-    ///
-    /// The same shape as the match questions, for the same reason: a tag is
-    /// somebody's answer, so a disagreement with it is put to a person rather
-    /// than settled by rule, however sure the model is.
-    fn genre_questions_sheet(&mut self, ctx: &egui::Context) {
-        let questions = self.genre_questions.clone();
-        if questions.is_empty() {
-            return;
-        }
-        let writes = self.config.write_tags != crate::config::WriteTags::Never;
-        // A guess is asked over the genre the track has, which may be the
-        // file's tag or an answer given before, rather than over the tag alone.
-        let guessing = questions.iter().any(|question| question.guessed);
-        let mut open = true;
-
-        egui::Window::new(format!("{} to check", plural(questions.len(), "genre")))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(640.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(match guessing {
-                        false => {
-                            "The file's own genre tag says one thing and the model heard another. \
-                             A tag is somebody's answer, so it is not replaced without asking, and \
-                             whichever you choose is kept: analysing the track again does not ask \
-                             again. The number is the model's activation for what it heard: 0.3 is \
-                             it being fairly sure of a style it rarely hears, not a thirty per cent \
-                             chance."
-                        }
-                        true => {
-                            "The model heard a different genre from the one the track has, which \
-                             is its file's tag or an answer given before, and neither is replaced \
-                             without asking. Whichever you choose is kept: analysing the track \
-                             again does not ask again. The number is the model's activation for \
-                             what it heard, not a chance."
-                        }
-                    })
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for question in &questions {
-                        let named = self
-                            .library
-                            .get(question.id)
-                            .map(|track| format!("{} — {}", track.artist, track.title))
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:.2}", question.confidence))
-                                    .font(theme::mono(11.0))
-                                    .color(theme::amber()),
-                            );
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("heard: {}", question.heard))
-                                        .color(theme::text()),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}: {} — {named}",
-                                        if question.guessed { "has" } else { "file says" },
-                                        question.file_says
-                                    ))
-                                    .font(theme::mono(10.0))
-                                    .color(theme::dim()),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let (keep, about) = match question.guessed {
-                                        false => (
-                                            "Keep the file's",
-                                            "The collection takes the file's genre too, and the \
-                                             file is left as it is.",
-                                        ),
-                                        true => (
-                                            "Keep what it has",
-                                            "The genre stays as it is, in the collection and in \
-                                             the file.",
-                                        ),
-                                    };
-                                    if ui.button(keep).on_hover_text(about).clicked() {
-                                        self.pending.push(Pending::AnswerGenre {
-                                            id: question.id,
-                                            answer: crate::identify::GenreAnswer::File,
-                                        });
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Use what was heard")
-                                                    .color(theme::booth())
-                                                    .strong(),
-                                            )
-                                            .fill(theme::amber()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.pending.push(Pending::AnswerGenre {
-                                            id: question.id,
-                                            answer: crate::identify::GenreAnswer::Heard,
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Use all heard")
-                        .on_hover_text("Take the model's genre for every track here.")
-                        .clicked()
-                    {
-                        for question in &questions {
-                            self.pending.push(Pending::AnswerGenre {
-                                id: question.id,
-                                answer: crate::identify::GenreAnswer::Heard,
-                            });
-                        }
-                    }
-                    let (keep, about) = match guessing {
-                        false => {
-                            ("Keep all the files'", "Leave every one of these as its file has it.")
-                        }
-                        true => ("Keep all as they are", "Leave every one of these as it is."),
-                    };
-                    if ui.button(keep).on_hover_text(about).clicked() {
-                        for question in &questions {
-                            self.pending.push(Pending::AnswerGenre {
-                                id: question.id,
-                                answer: crate::identify::GenreAnswer::File,
-                            });
-                        }
-                    }
-                    ui.label(
-                        RichText::new(if writes {
-                            "Taking what was heard also writes it into the file."
-                        } else {
-                            "Nothing is written to any file: tags are set to never."
-                        })
-                        .color(theme::dim())
-                        .size(theme::SMALL),
-                    );
-                });
-            });
-
-        if !open {
-            self.genre_questions.clear();
-        }
-    }
-
     /// The same recordings, more than once, and the offer to be rid of them.
     ///
     /// A tick means keep this one. Every group opens with exactly one ticked —
@@ -12190,94 +11838,6 @@ impl App {
         }
         if look {
             self.hash_unchecked();
-        }
-    }
-
-    /// The offer to put a copier's name right, once what it was copied from
-    /// has gone.
-    ///
-    /// An offer rather than something done on the way past. The file is
-    /// somebody's, its name may be what a playlist somewhere else refers to,
-    /// and `track_04 (1).flac` is a perfectly working name — the only argument
-    /// for changing it is tidiness, which is not an argument for doing it
-    /// without being asked.
-    fn renames_sheet(&mut self, ctx: &egui::Context) {
-        let offers = self.renames.clone();
-        let mut open = true;
-        let mut rename: Option<Vec<(u32, PathBuf)>> = None;
-
-        egui::Window::new("Names a copier wrote")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(680.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "These were kept, and the files they were copied from have gone — so \
-                         the plain name is free again.",
-                    )
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .max_height(sheet_height(ctx) - 150.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (id, plain) in &offers {
-                            let Some(track) = self.library.get(*id) else { continue };
-                            let from = track.path.clone();
-                            ui.horizontal_top(|ui| {
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        path_label(ui, &from, theme::dim());
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add_space(10.0);
-                                        ui.label(
-                                            RichText::new("\u{2192}")
-                                                .font(theme::mono(10.0))
-                                                .color(theme::go()),
-                                        );
-                                        path_label(ui, plain, theme::go());
-                                    });
-                                });
-                            });
-                            ui.add_space(6.0);
-                        }
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("Rename {}", plural(offers.len(), "file")))
-                                    .strong(),
-                            )
-                            .fill(theme::booth_2()),
-                        )
-                        .on_hover_text("Renames the files on disk, and follows them here")
-                        .clicked()
-                    {
-                        rename = Some(offers.clone());
-                    }
-                    if ui.button("Leave them").on_hover_text("The names stay as they are").clicked()
-                    {
-                        rename = Some(Vec::new());
-                    }
-                });
-            });
-
-        if let Some(doing) = rename {
-            self.rename_files(&doing);
-            self.renames.clear();
-        } else if !open {
-            self.renames.clear();
         }
     }
 
@@ -14888,153 +14448,6 @@ impl App {
             ),
             theme::dim(),
         );
-    }
-
-    /// Words a server offered that nobody has agreed to yet.
-    ///
-    /// One track at a time, because this is a judgement rather than a batch:
-    /// what is on screen is what was found against what is known, and the only
-    /// person who can say whether a remix really is built on that record is
-    /// the one who owns it.
-    fn wondering_sheet(&mut self, ctx: &egui::Context) {
-        let Some(wondering) = self.wondering.first() else { return };
-        let id = wondering.id;
-        let found = wondering.found.clone();
-        let Some(track) = self.library.get(id).cloned() else {
-            self.wondering.remove(0);
-            return;
-        };
-        let agrees = booth_cli::tag::lyrics::how_much_agrees(
-            &found,
-            &crate::library::transcript(&track.lyrics),
-        );
-
-        let mut open = true;
-        let mut decided = false;
-        egui::Window::new("Are these the words?")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(620.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("{} \u{2014} {}", track.artist, track.display_title()))
-                        .color(theme::text()),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "A lyrics server has words for \u{201c}{} \u{2014} {}\u{201d}, {}. {}",
-                        found.artist,
-                        found.title,
-                        time_text((found.duration_secs * 1000.0) as u32),
-                        match found.apart_from(track.duration_secs) {
-                            apart if apart < 10.0 => "The same length as this track.".to_string(),
-                            apart => format!(
-                                "That is {} from this track, so it is another pressing \u{2014} \
-                                 an edit, an extended mix, or a different record with the same \
-                                 name.",
-                                roughly(apart)
-                            ),
-                        }
-                    ))
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(match agrees {
-                        Some(share) => format!(
-                            "{:.0}% of the lines already heard off this track turn up in them.",
-                            share * 100.0
-                        ),
-                        None => "Nothing has been heard off this track to compare them with."
-                            .to_string(),
-                    })
-                    .color(theme::amber())
-                    .size(theme::SMALL),
-                );
-
-                ui.add_space(10.0);
-                pane_label(ui, "What was found");
-                egui::ScrollArea::vertical().max_height(200.0).id_salt("found").show(ui, |ui| {
-                    let shown: Vec<&str> = match found.synced.lines.is_empty() {
-                        true => found.plain.iter().map(String::as_str).collect(),
-                        false => found.synced.lines.iter().map(|l| l.text.as_str()).collect(),
-                    };
-                    for line in shown {
-                        ui.label(RichText::new(line).color(theme::text()).size(theme::SMALL));
-                    }
-                });
-
-                if !track.lyrics.is_empty() {
-                    ui.add_space(10.0);
-                    pane_label(ui, "What was heard off the stem");
-                    egui::ScrollArea::vertical().max_height(120.0).id_salt("heard").show(
-                        ui,
-                        |ui| {
-                            for line in &track.lyrics {
-                                ui.label(
-                                    RichText::new(&line.text)
-                                        .color(theme::dim())
-                                        .size(theme::SMALL),
-                                );
-                            }
-                        },
-                    );
-                }
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(theme::label_text("These are the words"))
-                                    .size(11.0)
-                                    .color(theme::booth())
-                                    .strong(),
-                            )
-                            .fill(theme::amber()),
-                        )
-                        .on_hover_text(
-                            "Takes them and re-cues the track. Where it has a vocal stem they \
-                             are placed against it, since the times came from another pressing.",
-                        )
-                        .clicked()
-                    {
-                        self.pending.push(Pending::TakeFoundWords(id, Box::new(found.clone())));
-                        decided = true;
-                    }
-                    if ui
-                        .button("Not this record")
-                        .on_hover_text(
-                            "Leaves the track as it is. Its words are still read off the stem \
-                             the ordinary way.",
-                        )
-                        .clicked()
-                    {
-                        decided = true;
-                    }
-                    if ui
-                        .button("Edit…")
-                        .on_hover_text(
-                            "Takes them, then opens the words for correcting by hand \u{2014} \
-                             for a remix that keeps some of a lyric and not the rest.",
-                        )
-                        .clicked()
-                    {
-                        self.pending.push(Pending::TakeFoundWords(id, Box::new(found.clone())));
-                        self.pending.push(Pending::EditWords(id));
-                        decided = true;
-                    }
-                });
-            });
-
-        if decided || !open {
-            self.wondering.remove(0);
-        }
     }
 
     /// A track's words, open for correcting by hand.
@@ -22059,23 +21472,25 @@ mod tests {
                 }
 
                 #[test]
-                fn the_sheet_asking_about_found_words_shows_both_sets_and_takes_them() {
+                fn the_inbox_shows_found_words_beside_how_much_agrees_and_takes_them() {
                     let (mut app, id) = sung("wondering", &[(40_000, "hold me closer now")]);
                     let offered = found(&[(1_000, "hold me closer now"), (9_000, "all night")]);
                     app.wondering.push(Wondering { id, found: offered });
+                    app.reviewing = true;
 
-                    let mut harness =
-                        Harness::new_state(|ctx, app: &mut App| app.wondering_sheet(ctx), app);
+                    let mut harness = Harness::builder()
+                        .with_size(egui::vec2(900.0, 700.0))
+                        .build_ui_state(|ui, app: &mut App| app.review_pane(ui), app);
                     harness.run();
                     // Both sides of the judgement, because the judgement is
                     // whether these two are the same record.
                     harness.get_by_label_contains("all night");
-                    harness.get_by_label_contains("The same length as this track");
+                    harness.get_by_label_contains("of the lines heard off this track turn up");
 
-                    harness.get_by_label(&theme::label_text("These are the words")).click();
+                    harness.get_by_label("These are the words").click();
                     harness.run();
 
-                    assert!(harness.state().wondering.is_empty(), "the sheet went unanswered");
+                    assert!(harness.state().wondering.is_empty(), "the question went unanswered");
                     assert!(
                         matches!(
                             harness.state().pending.first(),
