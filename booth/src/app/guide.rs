@@ -140,7 +140,11 @@ impl App {
             ui.label(RichText::new("Next").color(theme::amber()).strong());
             ui.label(RichText::new(first.sentence()).color(theme::text()));
             if let Some(label) = first.button() {
-                if ui.add(egui::Button::new(RichText::new(label).strong())).clicked() {
+                if ui
+                    .add(egui::Button::new(RichText::new(label).strong()))
+                    .on_hover_text("Does what the same button elsewhere in the window does")
+                    .clicked()
+                {
                     self.take_step(&first);
                 }
             }

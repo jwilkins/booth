@@ -19,7 +19,7 @@ two out of date is the kind of wrong nobody notices from a diff.
 |---|---|
 | `booth.png` | The whole window, with a track selected. |
 | `booth-sync.png` | The sync sheet: what goes on the drive and what comes off. |
-| `booth-words.png` | The sheet asking whether a lyric a server found is this record's. |
+| `booth-words.png` | The To review inbox, open on whether a lyric a server found is this record's. |
 | `booth-stems-ahead.png` | The sheet that prices a batch of separations before it starts. |
 | `words-panel.png` | Crop: the inspector's *what it keeps saying* panel. |
 | `waveform-phrases.png` | Crop: the waveform, its cue markers and the phrase bar. |

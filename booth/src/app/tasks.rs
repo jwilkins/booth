@@ -120,7 +120,13 @@ impl App {
         // Kept repainting so the line goes when its time is up, rather than
         // whenever the mouse next moves.
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-        if asked > 0 && !self.reviewing && ui.small_button("Review").clicked() {
+        if asked > 0
+            && !self.reviewing
+            && ui
+                .small_button("Review")
+                .on_hover_text("Open To review, where what the job asked about is waiting")
+                .clicked()
+        {
             self.reviewing = true;
             self.finished = None;
         }

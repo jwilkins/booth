@@ -171,7 +171,6 @@ impl App {
     ) -> Option<f32> {
         let track = self.library.get(id)?;
         booth_cli::tag::lyrics::how_much_agrees(found, &crate::library::transcript(&track.lyrics))
-            .map(|share| share as f32)
     }
 
     /// The threshold set for a kind, if one is: what lets an answer through
@@ -356,7 +355,11 @@ impl App {
             }
             ui.label(RichText::new(said).color(theme::dim()).size(theme::SMALL));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Back to the list").clicked() {
+                if ui
+                    .button("Back to the list")
+                    .on_hover_text("Shows the tracks again. Every question stays here.")
+                    .clicked()
+                {
                     self.reviewing = false;
                 }
             });
@@ -575,7 +578,6 @@ impl App {
                 })
                 .unwrap_or_default()
         };
-        let lands = format!("Changes {}.", entry.kind.lands().describe());
         match entry.kind {
             Kind::Match => {
                 let Some(q) = self.questions.iter().find(|q| q.id == entry.id) else {
@@ -586,7 +588,6 @@ impl App {
                 if let Some(path) = &q.from_path {
                     detail.push(format!("The file's path says {}.", path.describe()));
                 }
-                detail.push(lands);
                 (q.candidate.describe(), detail)
             }
             Kind::Genre => {
@@ -596,7 +597,7 @@ impl App {
                 let has = if q.guessed { "It has" } else { "The file says" };
                 (
                     format!("{} \u{2014} heard {}", named(q.id), q.heard),
-                    vec![format!("{has} {}.", q.file_says), lands],
+                    vec![format!("{has} {}.", q.file_says)],
                 )
             }
             Kind::Words => {
@@ -638,7 +639,6 @@ impl App {
                 if lines.len() > 4 {
                     detail.push(format!("  and {} more", plural(lines.len() - 4, "line")));
                 }
-                detail.push(lands);
                 (format!("{} \u{2014} words found", named(w.id)), detail)
             }
             Kind::Naming => {
@@ -652,7 +652,6 @@ impl App {
                         "The file is named nothing like these tags, which is usually a fingerprint \
                          that found the wrong record."
                             .to_string(),
-                        lands,
                     ],
                 )
             }
@@ -665,11 +664,8 @@ impl App {
                     |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 (
                     format!("{} \u{2192} {}", name(&from), name(plain)),
-                    vec![
-                        "The file it was copied from has gone, so the plain name is free again."
-                            .to_string(),
-                        lands,
-                    ],
+                    vec!["The file it was copied from has gone, so the plain name is free again."
+                        .to_string()],
                 )
             }
         }
@@ -821,13 +817,18 @@ impl App {
             };
             let mut at = set.unwrap_or(FIRST_CUT).max(floor);
             ui.horizontal(|ui| {
-                let tick = ui.checkbox(&mut on, kind.plural());
-                let slider = ui.add_enabled(
-                    on,
-                    egui::Slider::new(&mut at, floor..=1.0)
-                        .show_value(false)
-                        .clamping(egui::SliderClamping::Always),
+                let tick = ui.checkbox(&mut on, kind.plural()).on_hover_text(
+                    "Answer these without asking when they are at least this sure. New \
+                     results only.",
                 );
+                let slider = ui
+                    .add_enabled(
+                        on,
+                        egui::Slider::new(&mut at, floor..=1.0)
+                            .show_value(false)
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .on_hover_text("How sure one has to be to be answered for you");
                 ui.label(
                     RichText::new(match on {
                         true => format!("at {} or above", confidence_text(kind, at)),
@@ -1111,6 +1112,50 @@ mod tests {
         );
         assert_eq!(app.applied.len(), 1, "{:?}", app.questions);
         assert_eq!(app.applied[0].kind, Kind::Match);
+    }
+
+    #[test]
+    fn settings_turns_a_genre_threshold_on_at_the_cut_shown_and_off_again() {
+        let mut harness = Harness::new_ui_state(
+            |ui, app: &mut App| {
+                app.threshold_settings(ui);
+            },
+            window("settings"),
+        );
+        harness.run();
+        harness.get_by_label("Genres").click();
+        harness.run();
+        assert_eq!(harness.state().config.genre_auto, Some(FIRST_CUT));
+        harness.get_by_label("Genres").click();
+        harness.run();
+        assert_eq!(harness.state().config.genre_auto, None);
+    }
+
+    #[test]
+    fn unticking_matches_in_settings_leaves_every_match_to_be_asked_about() {
+        let mut harness = Harness::new_ui_state(
+            |ui, app: &mut App| {
+                app.threshold_settings(ui);
+            },
+            window("settings-matches"),
+        );
+        harness.run();
+        harness.get_by_label("Matches").click();
+        harness.run();
+        let app = harness.state_mut();
+        let a = track(app, "a");
+        app.consider(
+            a,
+            crate::identify::Match {
+                score: 1.0,
+                artist: "Batu".into(),
+                title: "Marrow".into(),
+                recording_mbid: "x".into(),
+                ..Default::default()
+            },
+        );
+        assert!(app.applied.is_empty());
+        assert_eq!(app.questions.len(), 1);
     }
 
     #[test]

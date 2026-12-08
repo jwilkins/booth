@@ -53,4 +53,5 @@ echo "taking them into $out"
 shot booth BOOTH_SELECT_FIRST=1
 shot booth-sync BOOTH_OPEN_SYNC=1
 shot booth-settings BOOTH_OPEN_SETTINGS=1
+shot booth-review BOOTH_SELECT_FIRST=1 BOOTH_OPEN_SHEET=review
 echo "done"

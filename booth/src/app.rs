@@ -1468,6 +1468,7 @@ impl App {
                         });
                         app.reviewing = true;
                         app.review_focus = Some((crate::review::Kind::Words, track.id));
+                        app.review_path = std::env::temp_dir().join("booth-shot-review.json");
                     }
                 }
                 // The inbox with something of each kind in it, at the spread
@@ -1516,6 +1517,9 @@ impl App {
                     }
                     app.answered = (crate::review::today(), 6);
                     app.reviewing = true;
+                    // Written somewhere of its own, or every shot taken after
+                    // this one would open on these questions too.
+                    app.review_path = std::env::temp_dir().join("booth-shot-review.json");
                 }
                 _ => app.sheet = true,
             }
