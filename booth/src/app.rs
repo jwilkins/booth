@@ -10321,7 +10321,7 @@ impl App {
                         "nothing" => "not named".to_string(),
                         _ => format!("{} — {}", track.artist, track.title),
                     },
-                    source: crate::identify::source_of(track),
+                    source: crate::identify::source_of(track).to_string(),
                     candidate: found,
                     from_path: clash.then_some(from_path),
                 };

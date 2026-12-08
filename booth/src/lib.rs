@@ -30,6 +30,7 @@ pub mod missing;
 pub mod player;
 pub mod query;
 pub mod recorder;
+pub mod review;
 pub mod rows;
 pub mod storage;
 pub mod sync;

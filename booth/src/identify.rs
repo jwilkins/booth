@@ -12,7 +12,7 @@
 use crate::library::Track;
 
 /// One possible identification, as AcoustID and MusicBrainz report it.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Match {
     /// Confidence, 0 to 1.
     pub score: f64,
@@ -138,13 +138,16 @@ fn simplify(text: &str) -> String {
 }
 
 /// A track and the match to put to the user.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Written down with the review inbox, so a question outlives the session
+/// that asked it: see [`crate::review`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Question {
     pub id: u32,
     /// What the track says now.
     pub current: String,
     /// Where that came from, in words.
-    pub source: &'static str,
+    pub source: String,
     pub candidate: Match,
     /// What the file's own path says, when that is worth having and disagrees
     /// with the fingerprint. Two answers that both look right is exactly the
@@ -275,7 +278,7 @@ pub fn decide_guess(has: &str, heard: &str) -> GuessDecision {
 }
 
 /// A track whose genre says one thing while the model heard another.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GenreQuestion {
     pub id: u32,
     /// What the file's tag says, or for a guess, the genre the track has.
