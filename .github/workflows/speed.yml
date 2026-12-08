@@ -59,6 +59,13 @@ jobs:
         env:
           BOOTH_SPEED_MEDIUM: "a GitHub-hosted Ubuntu runner's disk (not a USB stick)"
 
+      # main moves while this runs: the build alone is six minutes, and pull
+      # requests merged together land seconds apart. The first run that got
+      # this far (48059933057) measured, then had its push refused because two
+      # merges had landed since the checkout. The commit touches nothing but
+      # site/speed.json, so it is replayed on whatever main has become. If
+      # main changed that same file meanwhile — a measurement taken by hand
+      # against a real stick — the step fails rather than overwrite it.
       - name: Commit the measurement
         run: |
           git config user.name "booth speed"
@@ -72,8 +79,20 @@ jobs:
 
           Taken by the speed workflow on a GitHub-hosted runner, from
           ${GITHUB_SHA}. The page at site/speed.html shows it."
-          git push
-          echo "committed=yes" >> "$GITHUB_OUTPUT"
+          # Three tries, because a merge can also land between the pull and
+          # the push.
+          for try in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "committed=yes" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git pull --rebase origin main || {
+              echo "site/speed.json changed on main during the measurement; not overwriting it" >&2
+              exit 1
+            }
+          done
+          echo "main moved three times during the push; the measurement was not committed" >&2
+          exit 1
         id: commit
 
       - name: Publish the site
