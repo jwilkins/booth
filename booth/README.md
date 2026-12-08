@@ -1823,8 +1823,9 @@ The import offers three ways in:
   loops, phrases and playlists.
 
 Streaming entries (Beatport, TIDAL, SoundCloud, Apple Music, rekordbox's own
-cloud copies) and the sampler's own sounds are left out: there is no file on
-this computer to bring. Hot cues I to P, rekordbox 7's second bank, stay behind
+cloud copies) have no file on this computer, so they wait in **Missing tracks**
+with their cues, key, tempo, rating and playlists, and arrive with all of it
+once a file is found or bought. The sampler's own sounds are left out. Hot cues I to P, rekordbox 7's second bank, stay behind
 too, because a player has buttons for A to H.
 
 What comes from rekordbox — grid, key, cues, phrases — is kept when Booth
@@ -1847,6 +1848,33 @@ My Tags, which become tags; and the star rating, which becomes a tag like `4★`
 because there are no stars here and losing it entirely would be worse.
 
 Importing the same library twice changes nothing the second time.
+
+## Missing tracks
+
+**Add music → Missing tracks…** lists every track with no file on this
+computer, best rated first and then most played, because a library with two
+thousand holes in it is filled from the top. Each says where it was and so
+what would bring it back:
+
+- **On a drive that is not plugged in** (`/Volumes/NAME/…`): plug it in. The
+  sheet counts how many tracks each absent drive would bring back.
+- **On a USB drive rekordbox wrote** (`/Contents/…`): plug it in and search.
+- **On another computer** (another person's home folder, or a Windows drive
+  letter): copy the files over, or plug in a drive that has them, and search.
+- **Only ever streamed**: there was never a file, so it has to be bought.
+
+**Search this computer** walks Music, Downloads, the library folder and every
+drive plugged in. A file with the same name and size as the one that was read
+is a sure find, and **Use the sure finds** takes them all at once; a file whose
+name has the artist and the title is a lead, offered one at a time.
+
+**Look up in the iTunes Store** asks Apple's public Search API about the next
+25 tracks not found, matched by artist, title and length to within four
+seconds so the radio edit is not offered for the extended mix, and shows the
+price. Every row also links to its search on Beatport, Bandcamp, Juno Download
+and Traxsource. Spotify and Apple Music are linked for listening only: they
+sell no files, so they cannot fill the hole. Nothing is bought from inside
+Booth; **Choose file…** points the track at the file once you have it.
 
 ## OneLibrary, and what it would take
 

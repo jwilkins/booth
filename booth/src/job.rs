@@ -65,6 +65,11 @@ pub enum Job {
     Convert(Vec<Convertible>),
     /// Bring tracks to the loudness target, however the settings say to.
     Normalize { tracks: Vec<Convertible>, how: crate::config::Normalize },
+    /// Look on this computer for the files of missing tracks.
+    SearchMissing { queue: Vec<crate::missing::Missing>, roots: Vec<PathBuf> },
+    /// Ask the iTunes Store for each of these, as (where it was, artist,
+    /// title, length).
+    StoreLookup { wanted: Vec<(String, String, String, f64)>, country: String },
     /// Read a rekordbox library and bring across the parts `bring` asks for.
     Rekordbox { path: PathBuf, key: String, bring: crate::library::Bring },
     /// Render stem kits.
@@ -208,6 +213,8 @@ impl Job {
             Job::Adopt { .. } => "copying",
             Job::Convert(_) => "converting",
             Job::Rekordbox { .. } => "reading rekordbox",
+            Job::SearchMissing { .. } => "looking for missing files",
+            Job::StoreLookup { .. } => "asking the iTunes Store",
             Job::Retag(_) => "tagging",
             Job::Decode { .. } => "loading",
             Job::StemEnvelopes { .. } => "measuring stems",
@@ -364,6 +371,17 @@ impl Retag {
 pub enum Update {
     /// A rekordbox library, read and ready to be merged in.
     Rekordbox(Box<Imported>),
+    /// Files on this computer that could be missing tracks, and how many
+    /// audio files were looked at.
+    MissingFound {
+        candidates: Vec<crate::missing::Candidate>,
+        looked_at: usize,
+    },
+    /// What the iTunes Store said about one missing track, by where it was.
+    Offer {
+        was: String,
+        offer: Option<booth_cli::tag::stores::Offer>,
+    },
     /// A file was re-encoded, and the collection should follow it.
     Converted {
         id: u32,
@@ -1293,6 +1311,42 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         Job::Adopt { tracks, config } => adopt(&tracks, &config, reporter),
         Job::Convert(tracks) => convert(&tracks, reporter),
         Job::Normalize { tracks, how } => normalize(&tracks, how, reporter),
+        Job::SearchMissing { queue, roots } => {
+            let files = crate::missing::walk(&roots, &|| reporter.cancelled());
+            crate::info!(
+                "looked through {} audio files under {} folders for {} missing",
+                files.len(),
+                roots.len(),
+                queue.len()
+            );
+            let candidates = crate::missing::match_up(&queue, &files);
+            let _ = reporter.tx.send(Update::MissingFound { candidates, looked_at: files.len() });
+            (reporter.wake)();
+            Ok(())
+        }
+        Job::StoreLookup { wanted, country } => {
+            let mut http = booth_cli::tag::stores::itunes_client();
+            let total = wanted.len();
+            for (done, (was, artist, title, length)) in wanted.into_iter().enumerate() {
+                if reporter.cancelled() {
+                    break;
+                }
+                let length = (length > 0.0).then_some(length);
+                let offer = match booth_cli::tag::stores::itunes(
+                    &mut http, &artist, &title, length, &country,
+                ) {
+                    Ok(offer) => offer,
+                    Err(e) => {
+                        crate::warn!("iTunes Store, {artist} - {title}: {e:#}");
+                        None
+                    }
+                };
+                let _ = reporter.tx.send(Update::Offer { was, offer });
+                let _ = reporter.tx.send(Update::Progress { done: done + 1, total });
+                (reporter.wake)();
+            }
+            Ok(())
+        }
         Job::Rekordbox { path, key, bring } => {
             let installation = booth_cli::rekordbox::master::Installation::at(&path);
             let connection = booth_cli::rekordbox::open(&installation.db, &key)?;
