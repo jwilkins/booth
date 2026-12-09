@@ -4790,12 +4790,13 @@ impl App {
                                 sheet.found.insert(was, candidate);
                             }
                         }
-                        let sure = sheet.found.values().filter(|c| c.sure).count();
+                        let found = sheet.found.len();
+                        let relinked = self.relink_confident();
                         let said = format!(
-                            "looked through {}: {} found, {} sure",
+                            "looked through {}: {} found, {} relinked without asking",
                             plural(looked_at, "audio file"),
-                            sheet.found.len(),
-                            sure
+                            found,
+                            relinked
                         );
                         self.note(said, theme::go());
                     }
@@ -6795,12 +6796,9 @@ fn missing_row(
         if let Some(found) = sheet.found.get(&entry.was) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(match found.sure {
-                        true => "found:",
-                        false => "maybe:",
-                    })
-                    .color(if found.sure { theme::go() } else { theme::amber() })
-                    .size(theme::SMALL),
+                    RichText::new(found.describe())
+                        .color(if found.sure { theme::go() } else { theme::amber() })
+                        .size(theme::SMALL),
                 );
                 path_label(ui, &found.path, theme::text());
                 if ui
@@ -17726,6 +17724,8 @@ mod tests {
                     gap: crate::missing::Gap::Track(gone),
                     path: found.clone(),
                     sure: true,
+                    confidence: 0.99,
+                    why: "the same name, the same size".into(),
                 },
             );
 
@@ -17784,46 +17784,66 @@ mod tests {
         }
 
         #[test]
-        fn a_search_relinks_only_sure_finds_and_puts_leads_and_new_music_before_the_person() {
-            let mut app = app("find-missing-found");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
-            let sure = app.library.add(Path::new("/old/Sirens.flac"));
-            let lead = app.library.add(Path::new("/old/track03.mp3"));
-            let (sure_file, lead_file) = (dir.join("Sirens.flac"), dir.join("Bar A Thym.mp3"));
-            std::fs::write(&sure_file, b"the file").unwrap();
-            std::fs::write(&lead_file, b"perhaps").unwrap();
+        fn with_no_threshold_a_search_relinks_nothing_and_every_find_waits_with_its_confidence() {
+            let (mut app, dir, (sure, lead), finds) = found_twice("find-missing-asks");
             let (release, held) = std::sync::mpsc::channel::<()>();
             app.start(Job::Hold { lane: Lane::Background, until: held });
-
-            let found = |gap, path: &Path, sure| crate::missing::Candidate {
-                gap: crate::missing::Gap::Track(gap),
-                path: path.to_path_buf(),
-                sure,
-            };
-            app.found_in(
-                &dir,
-                vec![
-                    ("/old/Sirens.flac".into(), found(sure, &sure_file, true)),
-                    ("/old/track03.mp3".into(), found(lead, &lead_file, false)),
-                ],
-                vec![dir.join("New One.flac")],
-                3,
-            );
+            app.found_in(&dir, finds, vec![dir.join("New One.flac")], 3);
             let imported = app.queued.iter().find_map(|job| match job {
                 Job::Import { paths, .. } => Some(paths.clone()),
                 _ => None,
             });
             drop(release);
 
-            assert_eq!(app.library.get(sure).unwrap().path, sure_file, "relinked");
-            assert_eq!(
-                app.library.get(lead).unwrap().path,
-                Path::new("/old/track03.mp3"),
-                "a name alone is not enough to change the collection"
-            );
-            let sheet = app.missing.as_ref().expect("Missing tracks opens on the lead");
-            assert_eq!(sheet.found.get("/old/track03.mp3").map(|c| &c.path), Some(&lead_file));
-            assert_eq!(imported, Some(vec![dir.join("New One.flac")]));
+            for id in [sure, lead] {
+                assert!(app.library.get(id).unwrap().path.starts_with("/old"), "#{id} moved");
+            }
+            let sheet = app.missing.as_ref().expect("Missing tracks opens on the finds");
+            assert_eq!(sheet.found.len(), 2);
+            assert!(app.applied.is_empty());
+            assert_eq!(imported, Some(vec![dir.join("New One.flac")]), "other music still added");
+        }
+
+        #[test]
+        fn a_threshold_relinks_the_finds_over_it_writes_each_down_and_leaves_the_rest_to_ask() {
+            let (mut app, dir, (sure, lead), finds) = found_twice("find-missing-threshold");
+            app.config.relink_auto = Some(0.95);
+            app.found_in(&dir, finds, Vec::new(), 3);
+
+            assert_eq!(app.library.get(sure).unwrap().path, dir.join("Sirens.flac"), "relinked");
+            assert_eq!(app.library.get(lead).unwrap().path, Path::new("/old/track03.mp3"));
+            let sheet = app.missing.as_ref().expect("open on what is left to ask");
+            assert_eq!(sheet.found.keys().collect::<Vec<_>>(), ["/old/track03.mp3"]);
+            assert_eq!(app.applied.len(), 1, "what a threshold did is written down");
+            assert_eq!(app.applied[0].kind, crate::review::Kind::Relink);
+            assert_eq!(app.applied[0].was, "/old/Sirens.flac");
+        }
+
+        /// Two tracks gone from `/old`, and a find for each: one 99% sure,
+        /// one 20%.
+        #[allow(clippy::type_complexity)]
+        fn found_twice(
+            name: &str,
+        ) -> (App, PathBuf, (u32, u32), Vec<(String, crate::missing::Candidate)>) {
+            let mut app = app(name);
+            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let sure = app.library.add(Path::new("/old/Sirens.flac"));
+            let lead = app.library.add(Path::new("/old/track03.mp3"));
+            let (sure_file, lead_file) = (dir.join("Sirens.flac"), dir.join("Bar A Thym.mp3"));
+            std::fs::write(&sure_file, b"the file").unwrap();
+            std::fs::write(&lead_file, b"perhaps").unwrap();
+            let found = |gap, path: &Path, confidence| crate::missing::Candidate {
+                gap: crate::missing::Gap::Track(gap),
+                path: path.to_path_buf(),
+                sure: confidence > 0.9,
+                confidence,
+                why: String::new(),
+            };
+            let finds = vec![
+                ("/old/Sirens.flac".into(), found(sure, &sure_file, 0.99)),
+                ("/old/track03.mp3".into(), found(lead, &lead_file, 0.2)),
+            ];
+            (app, dir, (sure, lead), finds)
         }
 
         #[test]

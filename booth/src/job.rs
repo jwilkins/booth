@@ -1338,7 +1338,8 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
                 roots.len(),
                 queue.len()
             );
-            let candidates = crate::missing::match_up(&queue, &files);
+            let mut candidates = crate::missing::match_up(&queue, &files);
+            weigh_found(&queue, &mut candidates, reporter);
             let _ = reporter.tx.send(Update::MissingFound { candidates, looked_at: files.len() });
             (reporter.wake)();
             Ok(())
@@ -1349,7 +1350,11 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             if reporter.cancelled() {
                 return Ok(());
             }
-            let candidates = crate::missing::match_up(&queue, &files);
+            let mut candidates = crate::missing::match_up(&queue, &files);
+            weigh_found(&queue, &mut candidates, reporter);
+            if reporter.cancelled() {
+                return Ok(());
+            }
             let others = match others {
                 true => crate::missing::others(&known, &files, &candidates),
                 false => Vec::new(),
@@ -1561,6 +1566,25 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Read each found file's tags, and hash its audio where that could settle
+/// it, and weigh it again on what they say.
+fn weigh_found(
+    queue: &[crate::missing::Missing],
+    candidates: &mut [crate::missing::Candidate],
+    reporter: &Channel,
+) {
+    crate::missing::refine(
+        queue,
+        candidates,
+        &|path| {
+            let tags = booth_cli::tag::read_metadata(path).ok()?;
+            Some((tags.artist.unwrap_or_default(), tags.title.unwrap_or_default()))
+        },
+        &|path| booth_cli::hash::audio_sha256(path).ok(),
+        &|| reporter.cancelled(),
+    );
 }
 
 fn import(paths: &[PathBuf], recursive: bool, reporter: &Channel) -> anyhow::Result<()> {
@@ -3273,6 +3297,72 @@ mod tests {
         assert_eq!(finds[0].0, "/old/Peverelist/Sirens.flac");
         assert!(finds[0].1.sure, "the same name and size");
         assert_eq!(others, [inside.join("Somebody - New One.mp3")]);
+    }
+
+    #[test]
+    fn a_retagged_and_renamed_copy_is_found_by_its_audio_and_weighed_over_ninety_nine_percent() {
+        use booth_cli::audio::encode::{write_file, Codec, EncodeOptions};
+        let dir = std::env::temp_dir().join(format!("booth-find-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("drive")).unwrap();
+        let original = dir.join("Peverelist - Sirens.flac");
+        let samples: Vec<f32> = (0..44_100)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / 44_100.0).sin())
+            .collect();
+        let tone = booth_cli::audio::Audio::new(44_100, vec![samples.clone(), samples]).unwrap();
+        write_file(&original, &tone, Codec::Flac, &EncodeOptions::default()).unwrap();
+        let read = read_record(0, &original, true);
+
+        // The copy that turns up: renamed by somebody's tagger, with the artist
+        // and title written into it, so neither the name nor the size match.
+        let copy = dir.join("drive/01 Peverelist - Sirens.flac");
+        std::fs::copy(&original, &copy).unwrap();
+        let tags = booth_cli::tag::Metadata {
+            artist: Some("Peverelist".into()),
+            title: Some("Sirens".into()),
+            album: Some("Jarvik Mindstate, a much longer album name than before".into()),
+            ..Default::default()
+        };
+        booth_cli::tag::write_tags(&copy, &tags, booth_cli::tag::OnExisting::Overwrite, None)
+            .unwrap();
+        std::fs::remove_file(&original).unwrap();
+
+        let mut library = crate::library::Library::new();
+        let id = library.add(&original);
+        let track = library.get_mut(id).unwrap();
+        (track.bytes, track.audio_hash) = (read.bytes, read.audio_hash.clone());
+        (track.artist, track.title) = ("Peverelist".into(), "Sirens".into());
+        let queue =
+            crate::missing::queue(&library, &crate::missing::Here::default(), |p| p.exists());
+        let (tx, rx) = channel();
+        let reporter =
+            Channel { tx, cancel: Arc::new(AtomicBool::new(false)), wake: Arc::new(|| {}) };
+        run(
+            Job::FindMissingIn {
+                queue,
+                folder: dir.join("drive"),
+                known: Vec::new(),
+                others: false,
+            },
+            &reporter,
+        )
+        .unwrap();
+        drop(reporter);
+        let copied_bytes = std::fs::metadata(&copy).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let finds = rx
+            .iter()
+            .find_map(|update| match update {
+                Update::FoundIn { finds, .. } => Some(finds),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(finds.len(), 1, "found by the artist and title in its name");
+        let found = &finds[0].1;
+        assert_ne!(copied_bytes, read.bytes, "the tags really did change the size");
+        assert!(found.why.contains("the same audio"), "{}", found.why);
+        assert!(found.confidence > 0.99, "{}", found.describe());
     }
 
     #[test]

@@ -15,12 +15,19 @@
 //! in advance: one relinks records the collection already has, the other adds
 //! records it never had, and that is the person's call each time.
 //!
-//! The search runs in the background. Only a find with the same name and size
-//! as the file that was read is relinked, which [`crate::missing::match_up`]
-//! takes as the same file. A find on the name alone goes to Missing tracks,
-//! where each is looked at before it is used.
+//! The search runs in the background, and every find comes back with how sure
+//! it is that it is the track's file ([`crate::missing::weigh`]). Unless a
+//! threshold has been set, nothing is relinked on its own: every find waits in
+//! Missing tracks with its confidence and the reasons for it. With one, the
+//! finds at or above it are relinked and written down as done without asking,
+//! like every other threshold in Booth, and the rest still wait.
 
 use super::*;
+
+/// Where the threshold starts when it is first ticked: about where the old
+/// rule's sure finds (the same name and size) land, and over where a name with
+/// the right words in it and nothing else can reach.
+const RELINK_FIRST_CUT: f32 = 0.95;
 
 /// What the find dialog has been told so far.
 #[derive(Clone, Debug, Default)]
@@ -71,9 +78,16 @@ impl App {
         let mut choose = false;
         let tracks = self.library.tracks.iter().filter(|t| t.parent.is_none()).count();
         let ready = sheet.folder.is_some();
-        let up_to = match sheet.missing {
-            0 => "none: every track has its file".to_string(),
-            n => format!("up to {}", plural(n, "track")),
+        let up_to = match (sheet.missing, self.config.relink_auto) {
+            (0, _) => "none: every track has its file".to_string(),
+            (_, None) => "only those you say yes to".to_string(),
+            (n, Some(cut)) => {
+                format!("finds {:.0}% sure or more, of up to {}", cut * 100.0, plural(n, "track"))
+            }
+        };
+        let rest = match self.config.relink_auto {
+            None => "Every find waits in Missing tracks with how sure it is and why.",
+            Some(_) => "Finds under that wait in Missing tracks with how sure each is and why.",
         };
         let first = "Choose a folder to look in first.";
         let lines = [
@@ -90,10 +104,7 @@ impl App {
             )
             .added("relink", up_to.clone())
             .same("add", "nothing new")
-            .context(
-                "Only a file with the same name and size as the one that was read is used. A \
-                 file with the right name and another size waits in Missing tracks for you.",
-            )
+            .context(rest)
             .enabled(ready),
             Choice::change(
                 "Missing files and any other music",
@@ -141,6 +152,12 @@ impl App {
                 hint(ui, "That folder and every folder inside it, and nowhere else.");
                 ui.add_space(8.0);
                 answer = choice_lines(ui, &lines);
+                ui.add_space(8.0);
+                if self.relink_threshold(ui) {
+                    if let Err(e) = self.config.save(&self.config_path) {
+                        self.note(format!("could not save the settings: {e:#}"), theme::alert());
+                    }
+                }
             });
 
         if !open || answer == Some(0) {
@@ -181,9 +198,76 @@ impl App {
         self.start(Job::FindMissingIn { queue, folder, known, others });
     }
 
-    /// What a search of one folder came back with: the sure finds relinked,
-    /// the leads put in front of the person in Missing tracks, and the other
-    /// music, where that was asked for, read in as an import.
+    /// The tick and slider for relinking without asking, where the person is
+    /// about to search: the same setting as the one in Settings. Returns
+    /// whether it changed, for the caller to save.
+    pub(super) fn relink_threshold(&mut self, ui: &mut Ui) -> bool {
+        let mut on = self.config.relink_auto.is_some();
+        let mut at = self.config.relink_auto.unwrap_or(RELINK_FIRST_CUT);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut on, "Relink without asking when at least")
+                .on_hover_text(
+                    "A find this sure is used at once and written down as done without asking. \
+                     Off, every find waits for you.",
+                )
+                .changed();
+            changed |= ui
+                .add_enabled(
+                    on,
+                    egui::Slider::new(&mut at, 0.5..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}", v * 100.0))
+                        .suffix("%")
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .on_hover_text("How sure a find has to be to be used without asking")
+                .changed();
+            ui.label(RichText::new("sure").color(theme::dim()));
+        });
+        if changed {
+            self.config.relink_auto = on.then_some(at);
+            self.review_cuts.remove(&crate::review::Kind::Relink);
+        }
+        changed
+    }
+
+    /// Relink every find in Missing tracks at or above the threshold set for
+    /// them, and write each down as done without asking. Returns how many.
+    ///
+    /// With no threshold, the default, nothing: every find waits to be looked
+    /// at, however sure.
+    pub(super) fn relink_confident(&mut self) -> usize {
+        let (Some(cut), Some(sheet)) = (self.config.relink_auto, &self.missing) else {
+            return 0;
+        };
+        let take: Vec<(String, crate::missing::Candidate)> = sheet
+            .found
+            .iter()
+            .filter(|(_, c)| c.confidence >= cut)
+            .map(|(was, c)| (was.clone(), c.clone()))
+            .collect();
+        if take.is_empty() {
+            return 0;
+        }
+        let pairs: Vec<(String, PathBuf)> =
+            take.iter().map(|(was, c)| (was.clone(), c.path.clone())).collect();
+        self.settle_missing(&pairs);
+        let mut relinked = 0;
+        for (was, candidate) in take {
+            let id = self.library.tracks.iter().find(|t| t.path == candidate.path).map(|t| t.id);
+            if let Some(id) = id {
+                let now = candidate.path.display().to_string();
+                self.note_applied(id, crate::review::Kind::Relink, was, now, candidate.confidence);
+                relinked += 1;
+            }
+        }
+        relinked
+    }
+
+    /// What a search of one folder came back with: every find put in Missing
+    /// tracks, those over the threshold (if one is set) relinked from there,
+    /// and the other music, where that was asked for, read in as an import.
     pub(super) fn found_in(
         &mut self,
         folder: &Path,
@@ -191,25 +275,27 @@ impl App {
         others: Vec<PathBuf>,
         looked_at: usize,
     ) {
-        let (sure, leads): (Vec<_>, Vec<_>) = finds.into_iter().partition(|(_, c)| c.sure);
-        let relink: Vec<(String, PathBuf)> =
-            sure.iter().map(|(was, c)| (was.clone(), c.path.clone())).collect();
-        if !relink.is_empty() {
-            self.settle_missing(&relink);
+        let found = finds.len();
+        let was_open = self.missing.is_some();
+        if found > 0 && !was_open {
+            self.open_missing();
         }
-        if !leads.is_empty() {
-            if self.missing.is_none() {
-                self.open_missing();
-            }
-            if let Some(sheet) = &mut self.missing {
-                for (was, candidate) in leads.iter().cloned() {
-                    sheet.found.insert(was, candidate);
-                }
-            }
+        if let Some(sheet) = &mut self.missing {
+            sheet.found.extend(finds);
         }
-        let mut said = vec![format!("{} relinked", relink.len())];
-        if !leads.is_empty() {
-            said.push(format!("{} to look at in Missing tracks", leads.len()));
+        let relinked = self.relink_confident();
+        let left = self.missing.as_ref().map_or(0, |sheet| sheet.found.len());
+        // Opened for these finds and every one of them settled: nothing in it
+        // is waiting, and a sheet that only says so is one more to close.
+        if !was_open && left == 0 {
+            self.missing = None;
+        }
+        let mut said = vec![format!("{found} found")];
+        if relinked > 0 {
+            said.push(format!("{relinked} relinked without asking"));
+        }
+        if left > 0 {
+            said.push(format!("{left} to look at in Missing tracks"));
         }
         if !others.is_empty() {
             said.push(format!("{} being added", plural(others.len(), "other file")));

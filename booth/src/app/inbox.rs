@@ -180,6 +180,7 @@ impl App {
             Kind::Match => Some(self.config.autotag_score as f32),
             Kind::Genre => self.config.genre_auto,
             Kind::Words => self.config.words_auto,
+            Kind::Relink => self.config.relink_auto,
             Kind::Naming | Kind::Rename => None,
         }
     }
@@ -195,6 +196,7 @@ impl App {
             }
             Kind::Genre => self.config.genre_auto = threshold,
             Kind::Words => self.config.words_auto = threshold,
+            Kind::Relink => self.config.relink_auto = threshold,
             Kind::Naming | Kind::Rename => return,
         }
         if let Err(e) = self.config.save(&self.config_path) {
@@ -269,6 +271,8 @@ impl App {
                 let write = matches!(reply, Reply::Yes | Reply::Edit | Reply::Path);
                 self.pending.push(Pending::AnswerNaming { id, write });
             }
+            // Answered in Missing tracks, so never in the inbox to be replied to.
+            Kind::Relink => {}
             Kind::Rename => {
                 let Some(at) = self.renames.iter().position(|(i, _)| *i == id) else { return };
                 let offer = self.renames.remove(at);
@@ -671,6 +675,7 @@ impl App {
                         .to_string()],
                 )
             }
+            Kind::Relink => Default::default(),
         }
     }
 
@@ -682,6 +687,7 @@ impl App {
             Kind::Words => ("These are the words", "Not this record"),
             Kind::Naming => ("Write the tags", "Leave the file"),
             Kind::Rename => ("Rename the file", "Leave the name"),
+            Kind::Relink => ("Use this file", "Leave it missing"),
         };
         let primary = egui::Button::new(RichText::new(yes).color(theme::booth()).strong())
             .fill(theme::amber());
@@ -849,6 +855,7 @@ impl App {
                         }
                         Kind::Genre => self.config.genre_auto = threshold,
                         Kind::Words => self.config.words_auto = threshold,
+                        Kind::Relink => self.config.relink_auto = threshold,
                         Kind::Naming | Kind::Rename => {}
                     }
                     self.review_cuts.remove(&kind);
