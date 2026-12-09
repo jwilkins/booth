@@ -91,11 +91,11 @@ impl App {
         };
         let first = "Choose a folder to look in first.";
         let lines = [
-            Choice::now("Leave it", "Close this and look nowhere.")
+            choice::Line::now("Leave it", "Close this and look nowhere.")
                 .same("tracks", plural(tracks, "track"))
                 .same("with no file", sheet.missing.to_string())
                 .context("Nothing is looked at, and nothing changes."),
-            Choice::change(
+            choice::Line::change(
                 "Only missing files",
                 match ready {
                     true => "Look in the folder, in the background, for missing tracks' files.",
@@ -106,7 +106,7 @@ impl App {
             .same("add", "nothing new")
             .context(rest)
             .enabled(ready),
-            Choice::change(
+            choice::Line::change(
                 "Missing files and any other music",
                 match ready {
                     true => "Look in the folder, in the background, and add what else is there.",
@@ -119,18 +119,10 @@ impl App {
             .enabled(ready),
         ];
 
-        // Movable: a starting place and no anchor, keyed by an id of its own
-        // so that dragging it is remembered whatever the title says.
-        egui::Window::new("Find missing files")
-            .id(egui::Id::new(("sheet", "find-missing")))
+        choice::sheet(ctx, "find-missing", "Find missing files")
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
-            .movable(true)
-            .constrain(true)
             .default_width(560.0)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
             .frame(sheet_frame())
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -151,7 +143,7 @@ impl App {
                 });
                 hint(ui, "That folder and every folder inside it, and nowhere else.");
                 ui.add_space(8.0);
-                answer = choice_lines(ui, &lines);
+                answer = choice::lines(ui, &lines);
                 ui.add_space(8.0);
                 if self.relink_threshold(ui) {
                     if let Err(e) = self.config.save(&self.config_path) {
@@ -313,143 +305,4 @@ impl App {
             self.import(others);
         }
     }
-}
-
-/// One line of a choice, drawn the way Booth's other choices are: the first
-/// line is how things are, with `=` in its gutter and the answer that changes
-/// nothing; each line under it is an answer that changes something, with `+`
-/// in its gutter and what it changes picked out in the colour of an added line
-/// in a diff.
-///
-/// Local to this sheet because the shared one is not on main yet; it has the
-/// same shape (`now`, `change`, `same`, `added`, `context`) so that moving
-/// over is a rename.
-#[derive(Clone, Debug)]
-pub(super) struct Choice {
-    now: bool,
-    answer: String,
-    hover: String,
-    parts: Vec<(String, String, bool)>,
-    context: Vec<String>,
-    enabled: bool,
-}
-
-impl Choice {
-    fn new(now: bool, answer: &str, hover: &str) -> Self {
-        Self {
-            now,
-            answer: answer.to_string(),
-            hover: hover.to_string(),
-            parts: Vec::new(),
-            context: Vec::new(),
-            enabled: true,
-        }
-    }
-
-    pub fn now(answer: &str, hover: &str) -> Self {
-        Self::new(true, answer, hover)
-    }
-
-    pub fn change(answer: &str, hover: &str) -> Self {
-        Self::new(false, answer, hover)
-    }
-
-    /// A value the answer leaves as it is.
-    pub fn same(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.parts.push((name.to_string(), value.into(), false));
-        self
-    }
-
-    /// A value the answer brings about.
-    pub fn added(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.parts.push((name.to_string(), value.into(), true));
-        self
-    }
-
-    pub fn context(mut self, text: &str) -> Self {
-        self.context.push(text.to_string());
-        self
-    }
-
-    pub fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-}
-
-/// Draw the lines one under another and say which answer was pressed.
-fn choice_lines(ui: &mut Ui, lines: &[Choice]) -> Option<usize> {
-    // Every answer the same width, so the values start at one edge and run
-    // down the sheet the way a diff does.
-    let width = lines
-        .iter()
-        .map(|line| {
-            egui::WidgetText::from(RichText::new(&line.answer))
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Button,
-                )
-                .size()
-                .x
-        })
-        .fold(0.0_f32, f32::max)
-        + ui.spacing().button_padding.x * 2.0;
-    let mut pressed = None;
-    for (n, line) in lines.iter().enumerate() {
-        let added = theme::go().gamma_multiply(0.16);
-        let frame = egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(6, 3))
-            .corner_radius(3.0)
-            .fill(if line.now { Color32::TRANSPARENT } else { added });
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                let (gutter, colour) = match line.now {
-                    true => ("=", theme::dim()),
-                    false => ("+", theme::go()),
-                };
-                ui.add_sized(
-                    [12.0, 18.0],
-                    egui::Label::new(RichText::new(gutter).font(theme::mono(12.0)).color(colour)),
-                );
-                let button =
-                    egui::Button::new(RichText::new(&line.answer)).min_size(egui::vec2(width, 0.0));
-                if ui
-                    .add_enabled(line.enabled, button)
-                    .on_hover_text(&line.hover)
-                    .on_disabled_hover_text(&line.hover)
-                    .clicked()
-                {
-                    pressed = Some(n);
-                }
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (at, (name, value, changed)) in line.parts.iter().enumerate() {
-                            if at > 0 {
-                                ui.label("   ");
-                            }
-                            ui.label(
-                                RichText::new(format!("{}\u{a0} ", name.replace(' ', "\u{a0}")))
-                                    .size(theme::SMALL)
-                                    .color(theme::dim()),
-                            );
-                            let text = RichText::new(value);
-                            ui.label(match (line.now, changed) {
-                                (true, _) => text.color(theme::text()),
-                                (false, false) => text.color(theme::dim()),
-                                (false, true) => text.color(theme::go()).background_color(added),
-                            });
-                        }
-                    });
-                    for context in &line.context {
-                        ui.label(RichText::new(context).size(theme::SMALL).color(theme::dim()));
-                    }
-                });
-            });
-        });
-    }
-    pressed
 }
