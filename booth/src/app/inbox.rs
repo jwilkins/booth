@@ -516,17 +516,19 @@ impl App {
         ui.add_space(2.0);
     }
 
-    /// One question: a line when closed, the evidence and the answers when
-    /// open.
+    /// One question: a line when closed, and when open, how the track is now
+    /// over each answer that would change it.
     fn review_row(&mut self, ui: &mut Ui, entry: Entry, open: bool) {
         let later = self.later.iter().any(|&(k, id)| k == entry.kind && id == entry.id);
         let cut = self.review_cuts.get(&entry.kind).copied().unwrap_or(FIRST_CUT);
-        let (summary, detail) = self.review_words(entry);
+        let summary = self.review_summary(entry);
 
         let frame = egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(8, 5))
             .corner_radius(4.0)
             .fill(if open { theme::booth_2() } else { Color32::TRANSPARENT });
+        let mut answer: Option<Reply> = None;
+        let mut put_off = false;
         let response = frame
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -556,22 +558,37 @@ impl App {
                 if !open {
                     return;
                 }
-                ui.indent("detail", |ui| {
-                    for line in &detail {
-                        ui.label(RichText::new(line).color(theme::dim()).size(theme::SMALL));
+                ui.add_space(4.0);
+                let (lines, replies) = self.review_lines(entry);
+                if let Some(n) = choice::lines(ui, &lines) {
+                    answer = Some(replies[n]);
+                }
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    if ui
+                        .button("Later")
+                        .on_hover_text("L. Moves it after the rest; nothing is lost.")
+                        .clicked()
+                    {
+                        put_off = true;
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| self.review_buttons(ui, entry));
                 });
             })
             .response;
+        if let Some(reply) = answer {
+            self.reply(entry.kind, entry.id, reply);
+        }
+        if put_off {
+            self.put_off(entry.kind, entry.id);
+        }
         if !open && response.interact(egui::Sense::click()).clicked() {
             self.focus_review(entry);
         }
     }
 
-    /// What a question says, as a line and as the evidence under it.
-    fn review_words(&self, entry: Entry) -> (String, Vec<String>) {
+    /// What a question says, in the one line it has when it is closed.
+    fn review_summary(&self, entry: Entry) -> String {
         let named = |id: u32| {
             self.library
                 .get(id)
@@ -582,25 +599,114 @@ impl App {
                 .unwrap_or_default()
         };
         match entry.kind {
+            Kind::Match => self
+                .questions
+                .iter()
+                .find(|q| q.id == entry.id)
+                .map(|q| q.candidate.describe())
+                .unwrap_or_default(),
+            Kind::Genre => self
+                .genre_questions
+                .iter()
+                .find(|q| q.id == entry.id)
+                .map(|q| format!("{} \u{2014} heard {}", named(q.id), q.heard))
+                .unwrap_or_default(),
+            Kind::Words => format!("{} \u{2014} words found", named(entry.id)),
+            Kind::Naming => self
+                .unlike
+                .iter()
+                .find(|r| r.id == entry.id)
+                .map(|r| {
+                    let file = r.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    format!("{} \u{2014} {} into {file}", r.artist, r.title)
+                })
+                .unwrap_or_default(),
+            Kind::Rename => {
+                let Some((id, plain)) = self.renames.iter().find(|(id, _)| *id == entry.id) else {
+                    return String::new();
+                };
+                let from = self.library.get(*id).map(|t| t.path.clone()).unwrap_or_default();
+                let name =
+                    |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                format!("{} \u{2192} {}", name(&from), name(plain))
+            }
+        }
+    }
+
+    /// An open question as lines to choose from: the track as it is, then
+    /// each answer that would change it, and the reply each line gives.
+    ///
+    /// The values are the track's own fields where it has them, so that a
+    /// match differing only in its album lights the album and nothing else —
+    /// the thing that decides whether a match is right is usually one word.
+    fn review_lines(&self, entry: Entry) -> (Vec<choice::Line>, Vec<Reply>) {
+        let track = self.library.get(entry.id);
+        let field = |f: fn(&Track) -> &String| track.map(|t| f(t).clone()).unwrap_or_default();
+        let (artist, title, album) =
+            (field(|t| &t.artist), field(|t| &t.title), field(|t| &t.album));
+        match entry.kind {
             Kind::Match => {
                 let Some(q) = self.questions.iter().find(|q| q.id == entry.id) else {
                     return Default::default();
                 };
-                let mut detail =
-                    vec![format!("Now \u{201c}{}\u{201d}, from {}.", q.current, q.source)];
+                let found = &q.candidate;
+                let mut lines = vec![
+                    choice::Line::now("Keep mine", "K. Leaves the track as it is.")
+                        .same("artist", &artist)
+                        .same("title", &title)
+                        .same("album", &album)
+                        .context(format!("As it is now, from {}.", q.source)),
+                    choice::Line::change(
+                        "Use this",
+                        "Return. Names the track as the fingerprint found it.",
+                    )
+                    .diff("artist", &artist, &found.artist)
+                    .diff("title", &title, &found.title)
+                    .diff("album", &album, &found.album)
+                    .context(format!(
+                        "What the fingerprint found, {} sure.",
+                        confidence_text(Kind::Match, found.score as f32)
+                    ))
+                    .primary(),
+                ];
+                let mut replies = vec![Reply::No, Reply::Yes];
                 if let Some(path) = &q.from_path {
-                    detail.push(format!("The file's path says {}.", path.describe()));
+                    lines.push(
+                        choice::Line::change(
+                            "Use the path",
+                            "Names the track as the folders and file name do.",
+                        )
+                        .diff("artist", &artist, &path.artist)
+                        .diff("title", &title, &path.title)
+                        .diff("album", &album, &path.album)
+                        .context("What the file's path says."),
+                    );
+                    replies.push(Reply::Path);
                 }
-                (q.candidate.describe(), detail)
+                (lines, replies)
             }
             Kind::Genre => {
                 let Some(q) = self.genre_questions.iter().find(|q| q.id == entry.id) else {
                     return Default::default();
                 };
-                let has = if q.guessed { "It has" } else { "The file says" };
+                let has = if q.guessed { "What it has now." } else { "What the file's tag says." };
                 (
-                    format!("{} \u{2014} heard {}", named(q.id), q.heard),
-                    vec![format!("{has} {}.", q.file_says)],
+                    vec![
+                        choice::Line::now("Keep the genre it has", "K. The genre stays as it is.")
+                            .same("genre", &q.file_says)
+                            .context(has),
+                        choice::Line::change(
+                            "Use what was heard",
+                            "Return. The genre becomes the style the model heard.",
+                        )
+                        .diff("genre", &q.file_says, &q.heard)
+                        .context(format!(
+                            "What the model heard, at {}.",
+                            confidence_text(Kind::Genre, q.confidence)
+                        ))
+                        .primary(),
+                    ],
+                    vec![Reply::No, Reply::Yes],
                 )
             }
             Kind::Words => {
@@ -608,41 +714,61 @@ impl App {
                     return Default::default();
                 };
                 let found = &w.found;
-                let mut detail = vec![format!(
-                    "A lyrics server has words for \u{201c}{} \u{2014} {}\u{201d}, {}.",
-                    found.artist,
-                    found.title,
+                let lines: Vec<&str> = match found.synced.lines.is_empty() {
+                    true => found.plain.iter().map(String::as_str).collect(),
+                    false => found.synced.lines.iter().map(|l| l.text.as_str()).collect(),
+                };
+                let mut take = choice::Line::change(
+                    "These are the words",
+                    "Return. The track takes these words.",
+                )
+                .diff("artist", &artist, &found.artist)
+                .diff("title", &title, &found.title)
+                .added("words", plural(lines.len(), "line"))
+                .context(format!(
+                    "From a lyrics server, for a record {} long.",
                     time_text((found.duration_secs * 1000.0) as u32)
-                )];
-                if let Some(track) = self.library.get(w.id) {
+                ));
+                if let Some(track) = track {
                     let apart = found.apart_from(track.duration_secs);
                     if apart >= 10.0 {
-                        detail.push(format!(
+                        take = take.context(format!(
                             "That is {} from this track, so it may be another pressing.",
                             roughly(apart)
                         ));
                     }
                 }
-                detail.push(match entry.confidence {
+                take = take.context(match entry.confidence {
                     Some(share) => format!(
                         "{:.0}% of the lines heard off this track turn up in them.",
                         share * 100.0
                     ),
-                    None => {
-                        "Nothing has been heard off this track to compare them with.".to_string()
-                    }
+                    None => "Nothing has been heard off this track to compare them with.".into(),
                 });
-                let lines: Vec<&str> = match found.synced.lines.is_empty() {
-                    true => found.plain.iter().map(String::as_str).collect(),
-                    false => found.synced.lines.iter().map(|l| l.text.as_str()).collect(),
-                };
                 for line in lines.iter().take(4) {
-                    detail.push(format!("  {line}"));
+                    take = take.context(format!("  {line}"));
                 }
                 if lines.len() > 4 {
-                    detail.push(format!("  and {} more", plural(lines.len() - 4, "line")));
+                    take = take.context(format!("  and {} more", plural(lines.len() - 4, "line")));
                 }
-                (format!("{} \u{2014} words found", named(w.id)), detail)
+                (
+                    vec![
+                        choice::Line::now(
+                            "Not this record",
+                            "K. The track's words stay as they are.",
+                        )
+                        .same("artist", &artist)
+                        .same("title", &title)
+                        .context("As it is now."),
+                        take.primary(),
+                        choice::Line::change(
+                            "Edit\u{2026}",
+                            "Takes them, then opens the words for correcting by hand.",
+                        )
+                        .added("words", "these, corrected by hand"),
+                    ],
+                    vec![Reply::No, Reply::Yes, Reply::Edit],
+                )
             }
             Kind::Naming => {
                 let Some(r) = self.unlike.iter().find(|r| r.id == entry.id) else {
@@ -650,67 +776,46 @@ impl App {
                 };
                 let file = r.path.file_name().unwrap_or_default().to_string_lossy().to_string();
                 (
-                    format!("{} \u{2014} {} into {file}", r.artist, r.title),
                     vec![
-                        "The file is named nothing like these tags, which is usually a fingerprint \
-                         that found the wrong record."
-                            .to_string(),
+                        choice::Line::now("Leave the file", "K. The file's tags are not written.")
+                            .same("file", &file)
+                            .context(
+                                "The file is named nothing like these tags, which is usually a \
+                                 fingerprint that found the wrong record.",
+                            ),
+                        choice::Line::change(
+                            "Write the tags",
+                            "Return. Writes these into the file.",
+                        )
+                        .same("file", &file)
+                        .added("artist", &r.artist)
+                        .added("title", &r.title)
+                        .primary(),
                     ],
+                    vec![Reply::No, Reply::Yes],
                 )
             }
             Kind::Rename => {
-                let Some((id, plain)) = self.renames.iter().find(|(id, _)| *id == entry.id) else {
+                let Some((_, plain)) = self.renames.iter().find(|(id, _)| *id == entry.id) else {
                     return Default::default();
                 };
-                let from = self.library.get(*id).map(|t| t.path.clone()).unwrap_or_default();
-                let name =
-                    |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let from = track.map(|t| t.path.clone()).unwrap_or_default();
                 (
-                    format!("{} \u{2192} {}", name(&from), name(plain)),
-                    vec!["The file it was copied from has gone, so the plain name is free again."
-                        .to_string()],
+                    vec![
+                        choice::Line::now("Leave the name", "K. The file keeps its name.")
+                            .path("file", &from)
+                            .context("A copier added to this name to keep it apart from another."),
+                        choice::Line::change("Rename the file", "Return. Renames it on disk.")
+                            .path_diff("file", &from, plain)
+                            .context(
+                                "The file it was copied from has gone, so the plain name is free \
+                                 again.",
+                            )
+                            .primary(),
+                    ],
+                    vec![Reply::No, Reply::Yes],
                 )
             }
-        }
-    }
-
-    /// The answers an open question offers, the change it proposes first.
-    fn review_buttons(&mut self, ui: &mut Ui, entry: Entry) {
-        let (yes, no) = match entry.kind {
-            Kind::Match => ("Use this", "Keep mine"),
-            Kind::Genre => ("Use what was heard", "Keep the genre it has"),
-            Kind::Words => ("These are the words", "Not this record"),
-            Kind::Naming => ("Write the tags", "Leave the file"),
-            Kind::Rename => ("Rename the file", "Leave the name"),
-        };
-        let primary = egui::Button::new(RichText::new(yes).color(theme::booth()).strong())
-            .fill(theme::amber());
-        if ui.add(primary).on_hover_text("Return").clicked() {
-            self.reply(entry.kind, entry.id, Reply::Yes);
-        }
-        if ui.button(no).on_hover_text("K").clicked() {
-            self.reply(entry.kind, entry.id, Reply::No);
-        }
-        if entry.kind == Kind::Match
-            && self.questions.iter().any(|q| q.id == entry.id && q.from_path.is_some())
-            && ui.button("Use the path").clicked()
-        {
-            self.reply(entry.kind, entry.id, Reply::Path);
-        }
-        if entry.kind == Kind::Words
-            && ui
-                .button("Edit\u{2026}")
-                .on_hover_text("Takes them, then opens the words for correcting by hand.")
-                .clicked()
-        {
-            self.reply(entry.kind, entry.id, Reply::Edit);
-        }
-        if ui
-            .button("Later")
-            .on_hover_text("L. Moves it after the rest; nothing is lost.")
-            .clicked()
-        {
-            self.put_off(entry.kind, entry.id);
         }
     }
 
@@ -1045,6 +1150,36 @@ mod tests {
             Some(Pending::AnswerMatch { id, answer: crate::identify::Answer::Fingerprint }) if *id == a
         ));
         assert_eq!(harness.state().review_focus, Some((Kind::Match, b)));
+    }
+
+    #[test]
+    fn a_match_that_differs_only_in_its_album_lights_the_album_and_nothing_else() {
+        let mut app = window("album-only");
+        let id = track(&mut app, "a");
+        {
+            let t = app.library.get_mut(id).unwrap();
+            t.artist = "Batu".into();
+            t.title = "Marrow".into();
+            t.album = "Opal".into();
+        }
+        app.questions.push(crate::identify::Question {
+            id,
+            current: "Batu \u{2014} Marrow".into(),
+            source: "the file's tags".into(),
+            candidate: crate::identify::Match {
+                score: 0.8,
+                artist: "Batu".into(),
+                title: "Marrow".into(),
+                album: "Opal Remixes".into(),
+                ..Default::default()
+            },
+            from_path: None,
+        });
+        let entry = app.review_entries()[0];
+        let (lines, replies) = app.review_lines(entry);
+        assert_eq!(replies, [Reply::No, Reply::Yes], "how it is first, then the change");
+        assert!(lines[0].lit().is_empty(), "the first line proposes nothing");
+        assert_eq!(lines[1].lit(), ["Remixes"]);
     }
 
     #[test]
