@@ -1912,6 +1912,13 @@ what would bring it back:
 - **On a USB drive rekordbox wrote** (`/Contents/…`): plug it in and search.
 - **On another computer** (another person's home folder, or a Windows drive
   letter): copy the files over, or plug in a drive that has them, and search.
+- **In rekordbox's cloud** (`/contents_…`): the file is in a rekordbox folder
+  in Dropbox or Google Drive. A cloud upload whose original is still where it
+  was uploaded from comes in from there at import and is never missing. For
+  the rest, install the Dropbox or Google Drive app and search: their folders
+  (`~/Library/CloudStorage`, `~/Dropbox`, `~/Google Drive`) are searched with
+  the rest, matched by the original's name and size, and an online-only file
+  is downloaded by the app as it is taken.
 - **Only ever streamed**: there was never a file, so it has to be bought.
 
 **Search this computer** walks Music, Downloads, the library folder and every

@@ -45,8 +45,11 @@ window of their own.
   each back: the drive to plug in (with how many tracks each would return), a
   USB drive rekordbox wrote, another computer's home folder, or a stream that
   never had a file.
-- **Search this computer** looks through Music, Downloads, the library folder
-  and every drive plugged in. The same name and size is a sure find, and they
+- rekordbox cloud tracks come in from the file they were uploaded from where
+  it is still there, and otherwise are found in the Dropbox or Google Drive
+  folder on this computer by that file's name and size.
+- **Search this computer** looks through Music, Downloads, the library folder,
+  the Dropbox and Google Drive folders and every drive plugged in. The same name and size is a sure find, and they
   can all be taken at once; a name with the artist and title is a lead.
 - The iTunes Store is asked about 25 at a time, matched by artist, title and
   length to within four seconds, with the price and a link to buy. Every row

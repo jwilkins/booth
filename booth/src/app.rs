@@ -2868,6 +2868,7 @@ impl App {
         let mut missing = 0usize;
         let mut companions = 0usize;
         let mut streaming = 0usize;
+        let mut from_cloud = 0usize;
         let mut sampler = 0usize;
         // rekordbox id to its place among the wanted, for their playlists.
         let mut wanted_at: HashMap<String, usize> = HashMap::new();
@@ -2882,8 +2883,21 @@ impl App {
                 companions += 1;
                 continue;
             }
+            // A rekordbox cloud upload whose original is still where it was
+            // uploaded from is a file, and comes in as one from there.
+            let path = match crate::missing::cloud_original(track) {
+                Some(original) => {
+                    from_cloud += 1;
+                    original
+                }
+                None => track.path.clone(),
+            };
+            let source = match path == track.path {
+                true => track.source,
+                false => Source::File,
+            };
             // Entries with no file on this computer to bring: see `Source`.
-            match track.source {
+            match source {
                 Source::File => {}
                 Source::Streaming => {
                     // No file, but a record somebody played: it waits in the
@@ -2904,17 +2918,17 @@ impl App {
                     continue;
                 }
             }
-            let id = match by_path.get(&track.path) {
+            let id = match by_path.get(&path) {
                 Some(id) => *id,
                 None => {
                     // A path rekordbox has and this does not. It is still worth
                     // adding: a track whose file has moved is a track to go
                     // looking for, and it carries all its prep with it.
-                    if !track.path.exists() {
+                    if !path.exists() {
                         missing += 1;
                     }
-                    let id = self.library.add(&track.path);
-                    by_path.insert(track.path.clone(), id);
+                    let id = self.library.add(&path);
+                    by_path.insert(path.clone(), id);
                     added += 1;
                     id
                 }
@@ -2962,6 +2976,15 @@ impl App {
             said.push_str(&format!(
                 " · {} in Missing tracks to find or buy",
                 plural(streaming, "streaming track")
+            ));
+        }
+        if from_cloud > 0 {
+            crate::info!(
+                "rekordbox: {from_cloud} cloud tracks taken from where they were uploaded from"
+            );
+            said.push_str(&format!(
+                " · {} from where rekordbox uploaded them",
+                plural(from_cloud, "cloud track")
             ));
         }
         if sampler > 0 {
@@ -17546,6 +17569,38 @@ mod tests {
                 bring,
             });
             assert_eq!(app.library.wanted.len(), 1);
+        }
+
+        #[test]
+        fn a_cloud_upload_comes_in_from_its_original_and_a_lost_one_waits_with_its_name() {
+            use booth_cli::rekordbox::master::{Collection, Source, Track};
+            let mut app = app("rekordbox-cloud");
+            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let original = dir.join("Halcyon.wav");
+            std::fs::write(&original, b"still here").unwrap();
+            let cloud = |id: &str, original: &std::path::Path| Track {
+                id: id.into(),
+                path: format!("/contents_774254372/x/{id}.wav").into(),
+                source: Source::Streaming,
+                original: original.to_path_buf(),
+                bytes: 10,
+                ..Default::default()
+            };
+            let collection = Collection {
+                tracks: vec![cloud("1", &original), cloud("2", &dir.join("Gone.wav"))],
+                playlists: vec![],
+            };
+            let said = app.merge_rekordbox(&job::Imported {
+                collection,
+                analyses: Default::default(),
+                bring: Bring::EVERYTHING,
+            });
+            let paths: Vec<_> = app.library.tracks.iter().map(|t| t.path.clone()).collect();
+            assert_eq!(paths, [original], "{said}");
+            assert!(said.contains("1 cloud track from where rekordbox uploaded them"), "{said}");
+            assert_eq!(app.library.wanted.len(), 1);
+            assert!(app.library.wanted[0].original.ends_with("Gone.wav"));
+            assert_eq!(app.library.wanted[0].bytes, 10);
         }
 
         #[test]
