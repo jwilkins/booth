@@ -55,6 +55,13 @@ window of their own.
   length to within four seconds, with the price and a link to buy. Every row
   links to its search on Beatport, Bandcamp, Juno and Traxsource, and to
   Spotify and Apple Music for listening.
+- **Find missing files**, in the bar along the bottom, looks in one folder and
+  the folders inside it, and nowhere else, for the files of tracks that are not
+  where the collection says. Before it looks it asks whether to relink only the
+  missing files or to add any other music it finds there as well. It runs in
+  the background; a file with the same name and size is relinked, one with only
+  the right name waits in **Missing tracks**, and a copy of a track already in
+  the collection is not added again.
 
 **Cues**
 
