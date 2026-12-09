@@ -567,6 +567,43 @@ pub fn settle(library: &mut Library, gap: Gap, path: &Path) -> Option<u32> {
     }
 }
 
+/// The audio files a search turned up that are neither a missing track's
+/// nor already in the collection: what "add any music found" adds.
+///
+/// A file is left out when it is a candidate for a missing track, even only a
+/// lead, because adding it would make the track it probably is a second time
+/// and leave the hole open. It is left out too when it has the name and size
+/// of a track the collection already has, which [`match_up`] takes as the same
+/// file: a copy on a backup drive is not new music.
+///
+/// `known` is every track's file and size, from [`known`].
+pub fn others(known: &[OnDisk], files: &[OnDisk], candidates: &[Candidate]) -> Vec<PathBuf> {
+    let claimed: std::collections::HashSet<&Path> =
+        candidates.iter().map(|c| c.path.as_path()).collect();
+    let copies: std::collections::HashSet<(String, u64)> = known
+        .iter()
+        .filter(|t| t.bytes > 0)
+        .filter_map(|t| Some((t.path.file_name()?.to_string_lossy().to_lowercase(), t.bytes)))
+        .collect();
+    let known: std::collections::HashSet<&Path> = known.iter().map(|t| t.path.as_path()).collect();
+    let mut found: Vec<PathBuf> = files
+        .iter()
+        .filter(|f| !claimed.contains(f.path.as_path()) && !known.contains(f.path.as_path()))
+        .filter(|f| {
+            let name = f.path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            !name.is_some_and(|name| copies.contains(&(name, f.bytes)))
+        })
+        .map(|f| f.path.clone())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Every track's file and the size it had when it was read, for [`others`].
+pub fn known(library: &Library) -> Vec<OnDisk> {
+    library.tracks.iter().map(|t| OnDisk { path: t.path.clone(), bytes: t.bytes }).collect()
+}
+
 /// Lower case, letters and digits, single spaces.
 pub fn simplify(text: &str) -> String {
     let mut out = String::new();
@@ -784,5 +821,30 @@ mod tests {
         let found = walk(std::slice::from_ref(&root), &|| false);
         assert_eq!(found, [OnDisk { path: root.join("Artist/Album/a.flac"), bytes: 3 }]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_music_that_is_no_missing_track_and_not_already_here_counts_as_other() {
+        let mut library = Library::new();
+        let gone = library.add(Path::new("/old/Sirens.flac"));
+        library.get_mut(gone).unwrap().bytes = 1000;
+        let here = library.add(Path::new("/Users/dj/Music/Kept.flac"));
+        library.get_mut(here).unwrap().bytes = 70;
+        let files = [
+            OnDisk { path: "/Volumes/X/Sirens.flac".into(), bytes: 1000 },
+            OnDisk { path: "/Users/dj/Music/Kept.flac".into(), bytes: 70 },
+            OnDisk { path: "/Volumes/X/backup/kept.flac".into(), bytes: 70 },
+            OnDisk { path: "/Volumes/X/New One.flac".into(), bytes: 5 },
+            OnDisk { path: "/Volumes/X/A Lead.flac".into(), bytes: 5 },
+        ];
+        let candidates = [
+            Candidate { gap: Gap::Track(gone), path: "/Volumes/X/Sirens.flac".into(), sure: true },
+            Candidate { gap: Gap::Track(99), path: "/Volumes/X/A Lead.flac".into(), sure: false },
+        ];
+        assert_eq!(
+            others(&known(&library), &files, &candidates),
+            [PathBuf::from("/Volumes/X/New One.flac")],
+            "not a find, not a lead, not a track already here, and not a copy of one"
+        );
     }
 }

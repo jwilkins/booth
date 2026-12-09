@@ -67,6 +67,16 @@ pub enum Job {
     Normalize { tracks: Vec<Convertible>, how: crate::config::Normalize },
     /// Look on this computer for the files of missing tracks.
     SearchMissing { queue: Vec<crate::missing::Missing>, roots: Vec<PathBuf> },
+    /// Look in one folder and everything under it for the files of missing
+    /// tracks, and, when `others` is set, for any music the collection does
+    /// not have. `known` is every track's file and size, which is what tells
+    /// new music from a copy of a track the collection has.
+    FindMissingIn {
+        queue: Vec<crate::missing::Missing>,
+        folder: PathBuf,
+        known: Vec<crate::missing::OnDisk>,
+        others: bool,
+    },
     /// Ask the iTunes Store for each of these, as (where it was, artist,
     /// title, length).
     StoreLookup { wanted: Vec<(String, String, String, f64)>, country: String },
@@ -213,7 +223,7 @@ impl Job {
             Job::Adopt { .. } => "copying",
             Job::Convert(_) => "converting",
             Job::Rekordbox { .. } => "reading rekordbox",
-            Job::SearchMissing { .. } => "looking for missing files",
+            Job::SearchMissing { .. } | Job::FindMissingIn { .. } => "looking for missing files",
             Job::StoreLookup { .. } => "asking the iTunes Store",
             Job::Retag(_) => "tagging",
             Job::Decode { .. } => "loading",
@@ -375,6 +385,15 @@ pub enum Update {
     /// audio files were looked at.
     MissingFound {
         candidates: Vec<crate::missing::Candidate>,
+        looked_at: usize,
+    },
+    /// What a search of one folder found: files for missing tracks, and the
+    /// other music there when that was asked for.
+    FoundIn {
+        folder: PathBuf,
+        /// Each as (where the track was, the file that may be it).
+        finds: Vec<(String, crate::missing::Candidate)>,
+        others: Vec<PathBuf>,
         looked_at: usize,
     },
     /// What the iTunes Store said about one missing track, by where it was.
@@ -1321,6 +1340,36 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             );
             let candidates = crate::missing::match_up(&queue, &files);
             let _ = reporter.tx.send(Update::MissingFound { candidates, looked_at: files.len() });
+            (reporter.wake)();
+            Ok(())
+        }
+        Job::FindMissingIn { queue, folder, known, others } => {
+            let files =
+                crate::missing::walk(std::slice::from_ref(&folder), &|| reporter.cancelled());
+            if reporter.cancelled() {
+                return Ok(());
+            }
+            let candidates = crate::missing::match_up(&queue, &files);
+            let others = match others {
+                true => crate::missing::others(&known, &files, &candidates),
+                false => Vec::new(),
+            };
+            crate::info!(
+                "looked through {} under {} for {} missing: {} found, {} other",
+                crate::library::plural(files.len(), "audio file"),
+                folder.display(),
+                queue.len(),
+                candidates.len(),
+                others.len()
+            );
+            // By where each track was rather than by its place in the queue,
+            // which a wanted record settled meanwhile would have moved.
+            let finds = candidates
+                .into_iter()
+                .filter_map(|c| Some((queue.iter().find(|m| m.gap == c.gap)?.was.clone(), c)))
+                .collect();
+            let _ =
+                reporter.tx.send(Update::FoundIn { folder, finds, others, looked_at: files.len() });
             (reporter.wake)();
             Ok(())
         }
@@ -3181,6 +3230,49 @@ mod tests {
         assert_eq!(sessions[0].numbered.as_deref(), Some("HISTORY 001"));
         let played: Vec<&str> = sessions[0].played.iter().map(|p| p.file_name.as_str()).collect();
         assert_eq!(played, ["track2.flac", "track1.flac"]);
+    }
+
+    #[test]
+    fn finding_missing_files_looks_under_the_one_folder_and_nowhere_beside_it() {
+        let dir = std::env::temp_dir().join(format!("booth-find-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (inside, beside) = (dir.join("drive/Music/Peverelist"), dir.join("elsewhere"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(inside.join("Sirens.flac"), b"0123456789").unwrap();
+        std::fs::write(inside.join("Somebody - New One.mp3"), b"new").unwrap();
+        std::fs::write(beside.join("Other.flac"), b"other").unwrap();
+
+        let mut library = crate::library::Library::new();
+        let gone = library.add(Path::new("/old/Peverelist/Sirens.flac"));
+        library.get_mut(gone).unwrap().bytes = 10;
+        let queue = crate::missing::queue(&library, &crate::missing::Here::default(), |_| false);
+        let (tx, rx) = channel();
+        let reporter =
+            Channel { tx, cancel: Arc::new(AtomicBool::new(false)), wake: Arc::new(|| {}) };
+        run(
+            Job::FindMissingIn {
+                queue,
+                folder: dir.join("drive"),
+                known: crate::missing::known(&library),
+                others: true,
+            },
+            &reporter,
+        )
+        .unwrap();
+        drop(reporter);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let found = rx.iter().find_map(|update| match update {
+            Update::FoundIn { finds, others, looked_at, .. } => Some((finds, others, looked_at)),
+            _ => None,
+        });
+        let (finds, others, looked_at) = found.expect("a search says what it found");
+        assert_eq!(looked_at, 2, "the folder beside it is not looked in");
+        assert_eq!(finds.len(), 1);
+        assert_eq!(finds[0].0, "/old/Peverelist/Sirens.flac");
+        assert!(finds[0].1.sure, "the same name and size");
+        assert_eq!(others, [inside.join("Somebody - New One.mp3")]);
     }
 
     #[test]

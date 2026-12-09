@@ -25,6 +25,7 @@ use crate::sync::{self, Level, Plan};
 use crate::theme;
 use crate::wave;
 
+mod find;
 mod guide;
 mod inbox;
 mod tasks;
@@ -406,6 +407,8 @@ pub struct App {
     missing: Option<MissingSheet>,
     /// Which missing track a file is being chosen for, by where it was.
     choosing_for: Option<String>,
+    /// The find missing files dialog, while it is open.
+    finding: Option<find::FindSheet>,
     /// Set when a panel has been dragged and the new size is not written out
     /// yet. See [`App::save_layout`].
     layout_moved: bool,
@@ -1094,6 +1097,8 @@ enum Picking {
     Rekordbox,
     /// A file for one missing track: see [`App::choosing_for`].
     MissingFile,
+    /// The folder Find missing files looks in.
+    FindIn,
     Drive,
     Image,
     LibraryFolder,
@@ -1264,6 +1269,7 @@ impl App {
             importing: None,
             missing: None,
             choosing_for: None,
+            finding: None,
             layout_moved: false,
             pending_save: false,
             pending_rebuild: false,
@@ -1400,6 +1406,12 @@ impl App {
         if let Some(which) = std::env::var_os("BOOTH_OPEN_SHEET") {
             match which.to_string_lossy().as_ref() {
                 "settings" => app.settings = true,
+                "find" => {
+                    app.open_find();
+                    if let Some(sheet) = &mut app.finding {
+                        sheet.folder = Some(app.config.library_path.clone());
+                    }
+                }
                 "log" => {
                     app.log.set_open(true);
                     app.log.set_level(crate::log::Level::Debug);
@@ -3137,7 +3149,12 @@ impl App {
                 sheet.found.remove(was);
             }
         }
-        self.open_missing();
+        // Brought up to date where it is open, and not opened: Find missing
+        // files settles from the dock, and a sheet that pops up to say what it
+        // already did is one more thing to close.
+        if self.missing.is_some() {
+            self.open_missing();
+        }
         self.rebuild();
         self.save();
         // Read what the files say about themselves: a moved file may have been
@@ -4783,6 +4800,10 @@ impl App {
                         self.note(said, theme::go());
                     }
                 }
+                Update::FoundIn { folder, finds, others, looked_at } => {
+                    self.found_in(&folder, finds, others, looked_at);
+                    changed = true;
+                }
                 Update::Offer { was, offer } => {
                     if let Some(sheet) = &mut self.missing {
                         sheet.asked.insert(was.clone());
@@ -6351,6 +6372,9 @@ impl eframe::App for App {
         }
         if self.missing.is_some() {
             self.missing_sheet(ctx);
+        }
+        if self.finding.is_some() {
+            self.find_sheet(ctx);
         }
         if self.checked.is_some() {
             self.verify_sheet(ctx);
@@ -10953,6 +10977,7 @@ impl App {
             }
             self.log_button(ui);
             self.record_button(ui);
+            self.find_missing_button(ui);
             ui.separator();
             ui.label(
                 RichText::new(theme::label_text("Drives"))
@@ -15822,6 +15847,12 @@ impl App {
                         .map(|f| f.path().to_path_buf())
                         .collect()
                 }
+                Picking::FindIn => {
+                    block_on(dialog.set_title("Look for missing files in").pick_folder())
+                        .into_iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect()
+                }
                 Picking::RecordingsFolder => {
                     block_on(dialog.set_title("Where recordings go").pick_folder())
                         .into_iter()
@@ -15912,6 +15943,11 @@ impl App {
             Picking::Settings => {
                 if let Some(path) = paths.into_iter().next() {
                     self.take_settings(&path);
+                }
+            }
+            Picking::FindIn => {
+                if let (Some(sheet), Some(path)) = (&mut self.finding, paths.into_iter().next()) {
+                    sheet.folder = Some(path);
                 }
             }
             Picking::Music => {}
@@ -17706,6 +17742,88 @@ mod tests {
             harness.run();
             assert_eq!(harness.state().library.get(gone).unwrap().path, found);
             assert_eq!(harness.state().missing.as_ref().unwrap().queue.len(), 1, "one left");
+        }
+
+        #[test]
+        fn find_missing_files_asks_only_missing_or_everything_and_looks_nowhere_until_told() {
+            let mut app = app("find-missing-sheet");
+            let dir = app.library_path.parent().unwrap().to_path_buf();
+            app.library.add(Path::new("/Volumes/polyclef02/music/Sirens.flac"));
+            // Held, so the search waits in the queue to be read.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            app.start(Job::Hold { lane: Lane::Background, until: held });
+            app.open_find();
+            assert_eq!(app.finding.as_ref().unwrap().missing, 1);
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 700.0))
+                .build_state(|ctx, app: &mut App| app.find_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("no folder chosen");
+            harness.get_by_label("Only missing files").click();
+            harness.run();
+            assert!(
+                harness.state().finding.is_some() && harness.state().queued.is_empty(),
+                "with no folder, neither answer can be given"
+            );
+
+            harness.state_mut().finding.as_mut().unwrap().folder = Some(dir.clone());
+            harness.run();
+            harness.get_by_label_contains("every other audio file there");
+            harness.get_by_label("Only missing files").click();
+            harness.run();
+            assert!(harness.state().finding.is_none(), "answered, so it closes");
+            let asked = harness.state().queued.iter().find_map(|job| match job {
+                Job::FindMissingIn { folder, others, queue, .. } => {
+                    Some((folder.clone(), *others, queue.len()))
+                }
+                _ => None,
+            });
+            drop(release);
+            assert_eq!(asked, Some((dir, false, 1)), "that folder, relinking only");
+        }
+
+        #[test]
+        fn a_search_relinks_only_sure_finds_and_puts_leads_and_new_music_before_the_person() {
+            let mut app = app("find-missing-found");
+            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let sure = app.library.add(Path::new("/old/Sirens.flac"));
+            let lead = app.library.add(Path::new("/old/track03.mp3"));
+            let (sure_file, lead_file) = (dir.join("Sirens.flac"), dir.join("Bar A Thym.mp3"));
+            std::fs::write(&sure_file, b"the file").unwrap();
+            std::fs::write(&lead_file, b"perhaps").unwrap();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            app.start(Job::Hold { lane: Lane::Background, until: held });
+
+            let found = |gap, path: &Path, sure| crate::missing::Candidate {
+                gap: crate::missing::Gap::Track(gap),
+                path: path.to_path_buf(),
+                sure,
+            };
+            app.found_in(
+                &dir,
+                vec![
+                    ("/old/Sirens.flac".into(), found(sure, &sure_file, true)),
+                    ("/old/track03.mp3".into(), found(lead, &lead_file, false)),
+                ],
+                vec![dir.join("New One.flac")],
+                3,
+            );
+            let imported = app.queued.iter().find_map(|job| match job {
+                Job::Import { paths, .. } => Some(paths.clone()),
+                _ => None,
+            });
+            drop(release);
+
+            assert_eq!(app.library.get(sure).unwrap().path, sure_file, "relinked");
+            assert_eq!(
+                app.library.get(lead).unwrap().path,
+                Path::new("/old/track03.mp3"),
+                "a name alone is not enough to change the collection"
+            );
+            let sheet = app.missing.as_ref().expect("Missing tracks opens on the lead");
+            assert_eq!(sheet.found.get("/old/track03.mp3").map(|c| &c.path), Some(&lead_file));
+            assert_eq!(imported, Some(vec![dir.join("New One.flac")]));
         }
 
         #[test]
@@ -24108,7 +24226,11 @@ mod tests {
                 path: std::path::PathBuf::from("/media/spare"),
                 ..Default::default()
             });
-            let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.dock(ui), app);
+            // As wide as the window is allowed to get narrow (`main.rs`), and
+            // no wider: the dock has to fit everything at that width.
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 120.0))
+                .build_ui_state(|ui, app: &mut App| app.dock(ui), app);
             harness.run();
 
             harness.get_by_label_contains("drives").click();
