@@ -59,9 +59,15 @@ window of their own.
   the folders inside it, and nowhere else, for the files of tracks that are not
   where the collection says. Before it looks it asks whether to relink only the
   missing files or to add any other music it finds there as well. It runs in
-  the background; a file with the same name and size is relinked, one with only
-  the right name waits in **Missing tracks**, and a copy of a track already in
-  the collection is not added again.
+  the background, and a copy of a track already in the collection is not
+  added again.
+- Every file found for a missing track, by either search, comes with how sure
+  Booth is that it is the one and why: the same name, the same size, the same
+  audio (tags skipped, so a renamed or retagged copy still counts), tags that
+  agree, the same folders. Nothing is relinked on its own unless **Relink
+  without asking** is set, in Find missing files or Settings. Then the finds
+  at or above it are used at once and written down with everything else done
+  without asking, and the rest wait in **Missing tracks**. It starts off.
 
 **Cues**
 
