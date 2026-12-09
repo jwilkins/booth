@@ -40,7 +40,7 @@ pub enum Strength {
 }
 
 /// Names read out of a path.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Guess {
     pub artist: String,
     pub title: String,

@@ -83,6 +83,54 @@ what turns being clipped into being reached. A track can be dragged onto a
 playlist that had to be scrolled to, the same as onto one that was already
 showing.
 
+## To review, and what to do next
+
+**Nothing a lookup is unsure of changes anything until you say so, and you say
+so when you choose to.** A fingerprint that disagrees with a tagged name, a
+genre that would replace one, words a lyrics server found that may be another
+pressing's, tags about to go into a file named nothing like them, a copier's
+file name that could go back: each waits in **To review**, in the Collection
+list, with its count in amber. Choosing it puts the inbox where the track list
+was, with the prep editor still underneath, so the track a question is about
+can be played before it is answered.
+
+![The To review inbox](../docs/booth-review.png)
+
+These used to be five sheets that opened over the window whenever a job came
+back, and closing one threw its questions away. The inbox is written beside
+the collection (`review.json`), so it can be left halfway, closed with
+Booth, and picked up the next day exactly where it was. **Later** moves a
+question after the rest rather than dropping it. Up and down move between
+questions, Return gives the answer in amber, K keeps what is there and L puts
+it off.
+
+Every question says where a yes lands — the collection only, or the file's
+tags, a lyric file beside it, or the file's name — because "will this touch my
+files?" is the thing a careful person wants to know first.
+
+**Confidence and thresholds.** Matches, genres and found words carry a number:
+the fingerprint's score, the model's activation (which is not a probability:
+0.3 can be the model fairly sure of a style it rarely hears), and the share of
+lines already heard off the track that turn up in the found words. Each of
+those groups shows where its numbers sit, a line to set, and **Accept the N at
+… or above**, which answers yes to each exactly as a click would. The tick
+under it, or **Answer without asking** in Settings, turns that line into a
+threshold for new results. All three start with none, matches included: a
+threshold is a yes given in advance, and it is yours to give. A threshold
+never overrules a name or genre somebody typed or chose, and a file's tags are
+only ever written as the **Tags** setting says. Everything a threshold answers
+is listed under **Applied on its own**, with what it replaced.
+
+**The Next line** above the list names the one thing that would help most —
+tracks a CDJ will refuse, then suggestions waiting, then tracks with no grid,
+then what the drive is missing — with its button, and the step after it in
+grey. It only points: each button does what the button it stands in for does.
+
+**Work goes on in the background.** The running job's line on the query bar
+opens what is queued behind it, and anything not yet started can be taken out.
+When a job ends the bar says what it applied and what it left to review, with a
+button to the inbox.
+
 ## The query bar is the browser
 
 Every filter is text, which means every filter can be saved, pasted, and read.
@@ -131,7 +179,7 @@ an artist somebody typed by hand is exactly the thing worth being careful about.
 
 The genre the model hears goes through the same door. A file with no genre tag
 gets it written in, at the middle level and above; a file whose tag already says
-another genre is put to you in a sheet, like a fingerprint that disagrees with
+another genre waits in **To review**, like a fingerprint that disagrees with
 the file's own names, and the collection takes whichever side you choose — the
 file is only rewritten when you choose the model's. The one exception is a tag
 that says exactly what the model said last time: that is Booth's own earlier
@@ -338,19 +386,22 @@ than everybody's.
 What happens to a match depends on how sure it is and on what the track already
 claims:
 
-- **No names of its own** — applied at or above the threshold, otherwise asked.
-- **Named off its file name** — a file name is a guess, so a confident match
-  replaces it.
+- **No names of its own** — applied at or above the threshold, if you have set
+  one, otherwise asked.
+- **Named off its file name** — a file name is a guess, so a match at or above
+  the threshold, if you have set one, replaces it.
 - **Named from the file's own tags** — that is somebody's answer already, so a
   disagreement is always a question, at any confidence.
 - **Agrees with what is there** — nothing to ask; the album and year get filled
   in if they were missing.
 - **Below 50%** — never offered at all.
 
-The threshold is a slider in Settings, defaulting to 90%: being wrong here
-renames somebody's records without them noticing. Questions collect into one
-sheet showing both sides and the score. Answering one changes the collection
-only — never a file, unless you have turned on the tag write-back.
+The threshold is under **Answer without asking** in Settings, and starts off:
+being wrong here renames somebody's records without them noticing, so until you
+set one every match is asked about. 90% is where the slider starts when you
+tick it. Questions wait in **To review** showing
+both sides and the score. Answering one changes the collection only — never a
+file, unless you have turned on the tag write-back.
 
 ### What the path says
 
@@ -369,7 +420,7 @@ things a fingerprint cannot.
   is about what somebody filed it as, so a confident disagreement between them
   is a question rather than something to settle by rule — an edit filed under
   the original's name, or a fingerprint that landed on the wrong pressing. The
-  sheet shows both answers and a **Use the path** button beside **Use this**.
+  question shows both answers and a **Use the path** button beside **Use this**.
 
 A path is only acted on when it names both an artist and a title from
 somewhere that means one. Folders that are a filing system rather than a name —
@@ -1726,24 +1777,24 @@ shown as the file's — in the inspector without a number, since a tag is not a
 measurement — and it goes on the drive like any other. When the model then
 hears the track, what the tag says decides what happens, under the same
 **Tags** setting as the names: a blank is filled in; a tag that already agrees
-is left alone; a tag that says something else is put to you in a sheet, and the
+is left alone; a tag that says something else waits in **To review**, and the
 collection and the file follow your answer. A tag that says exactly what the
 model said on an earlier pass is Booth's own earlier answer, and is replaced
 without asking.
 
-**Your answer is kept.** Once you have chosen a track's genre in that sheet, an
+**Your answer is kept.** Once you have chosen a track's genre there, an
 analysis leaves it alone and asks nothing, whatever the model hears. It used to
 ask every time: keeping the file's genre left a tag and a hearing that still
-disagreed, which is the same question again. Closing the sheet without
-answering is not an answer, and those tracks are asked about next time.
+disagreed, which is the same question again. Leaving the question unanswered
+is not an answer, and it stays in the inbox until it is given one.
 
 **Guess genre**, on a row's right-click menu, is how a genre is heard again on
 purpose: the model listens to that one track and nothing else is measured or
 changed — twenty seconds or so for a five-minute record, whether or not
 analyses are set to listen. A track with no genre takes what is heard. One whose genre the guess
 agrees with keeps it, now with the model's confidence. One with a different
-genre — its tag, or an answer you gave — is put to you in the same sheet, as
-**Keep what it has** or **Use what was heard**, and that answer is kept in turn.
+genre — its tag, or an answer you gave — waits in the same place, as
+**Keep the genre it has** or **Use what was heard**, and that answer is kept in turn.
 
 What it says is the model's opinion, not a measurement. It learned how Discogs
 users file records, so it draws the distinctions that community draws

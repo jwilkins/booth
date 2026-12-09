@@ -72,6 +72,28 @@ window of their own.
   times a lyric file gives, in about a second a track; and **Precise Cues from
   Words**, which times every line by when the recogniser hears it sung.
 
+**Reviewing what lookups come back with**
+
+- What a fingerprint, the genre model or a lyrics server is unsure of now waits
+  in **To review**, in the Collection list, instead of opening a sheet over the
+  window. Matches, genres, found words, tag writes and renames are one inbox,
+  written beside the collection, so a long review can be left and picked up
+  after a restart. Closing one of the old sheets threw its questions away.
+- Each question says where a yes lands: the collection, the file's tags, a
+  lyric file or the file's name. Return answers yes, K keeps what is there, L
+  puts it off until after the rest.
+- Matches, genres and found words show where their confidences sit, with
+  **Accept the N at … or above**, and a threshold that answers new results
+  without asking, set in Settings under **Answer without asking** or from the
+  inbox. All three start off: a new install asks about every match, where it
+  used to apply anything at 90% or above. A settings file that already has a
+  threshold keeps it.
+  Everything a threshold answers is listed with what it replaced.
+- A **Next** line above the list names the most useful thing to do now, with
+  its button. The running job's line on the query bar opens what is queued,
+  any of which can be taken out, and a finished job says what it applied and
+  left to review.
+
 **Downloads**
 
 - Booth asks before fetching demucs's model — 84 MB for standard quality, four

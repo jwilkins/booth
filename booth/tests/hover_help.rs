@@ -44,11 +44,22 @@ fn every_control_in_the_window_says_what_it_does() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut bare = Vec::new();
 
-    for entry in std::fs::read_dir(&src).expect("the source folder should be readable") {
-        let path = entry.expect("a readable entry").path();
-        if path.extension().is_none_or(|e| e != "rs") {
-            continue;
+    // Into folders too: the window's own module has parts in `src/app/`, and
+    // a control there that this did not read would be the same promise kept
+    // by luck.
+    let mut files = Vec::new();
+    let mut folders = vec![src];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("the source folder should be readable") {
+            let path = entry.expect("a readable entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
         }
+    }
+    for path in files {
         let text = std::fs::read_to_string(&path).expect("a readable file");
         let lines: Vec<&str> = text.lines().collect();
         // Tests build their own controls to press, and a test's button is not
