@@ -25,6 +25,7 @@ use crate::sync::{self, Level, Plan};
 use crate::theme;
 use crate::wave;
 
+mod choice;
 mod guide;
 mod inbox;
 mod tasks;
@@ -3156,13 +3157,11 @@ impl App {
             .take(STORE_BATCH)
             .collect();
 
-        egui::Window::new("Missing tracks")
+        choice::sheet(ctx, "missing", "Missing tracks")
             .open(&mut open)
-            .collapsible(false)
             .resizable(true)
             .default_width(780.0)
             .default_height(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
@@ -3300,32 +3299,56 @@ impl App {
         let mut cancel = false;
         let idle = !self.running();
 
-        egui::Window::new("Import from rekordbox")
+        choice::sheet(ctx, "import", "Import from rekordbox")
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(sheet_frame())
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     path_label(ui, &sheet.installation.db, theme::dim());
                 });
                 ui.add_space(8.0);
-                ui.radio_value(&mut sheet.mode, ImportMode::Everything, "Everything");
-                hint(
-                    ui,
-                    "The tracks, with rekordbox's beat grids, keys, cues and loops, phrases, \
-                     playlists, ratings, play counts and My Tags.",
-                );
-                ui.radio_value(&mut sheet.mode, ImportMode::TracksOnly, "Tracks only");
-                hint(
-                    ui,
-                    "The files and nothing rekordbox worked out about them. Booth reads and \
-                     analyses them as if they had been added from a folder.",
-                );
-                ui.radio_value(&mut sheet.mode, ImportMode::Advanced, "Advanced");
-                hint(ui, "Choose what comes with the tracks.");
+                // The collection as it is over each way of importing, picked
+                // here and done by Import below: the third needs its ticks
+                // set first, so none of them can act the moment it is clicked.
+                let have = plural(self.library.tracks.len(), "track");
+                let mode = sheet.mode;
+                let shown = [
+                    choice::Line::now("Cancel", "Close this and import nothing.")
+                        .same("in Booth", &have)
+                        .context("rekordbox's library is only ever read."),
+                    choice::Line::change(
+                        "Everything",
+                        "The tracks, with everything rekordbox worked out about them.",
+                    )
+                    .same("in Booth", &have)
+                    .added(
+                        "brings",
+                        "the tracks, with rekordbox's beat grids, keys, cues and loops, phrases, \
+                         playlists, ratings, play counts and My Tags",
+                    )
+                    .chosen(mode == ImportMode::Everything),
+                    choice::Line::change(
+                        "Tracks only",
+                        "The files and nothing rekordbox worked out about them.",
+                    )
+                    .same("in Booth", &have)
+                    .added("brings", "the files alone")
+                    .context("Booth reads and analyses them as if added from a folder.")
+                    .chosen(mode == ImportMode::TracksOnly),
+                    choice::Line::change("Advanced", "Choose what comes with the tracks.")
+                        .same("in Booth", &have)
+                        .added("brings", "the tracks, and what is ticked below")
+                        .chosen(mode == ImportMode::Advanced),
+                ];
+                match choice::lines(ui, &shown) {
+                    Some(0) => cancel = true,
+                    Some(1) => sheet.mode = ImportMode::Everything,
+                    Some(2) => sheet.mode = ImportMode::TracksOnly,
+                    Some(_) => sheet.mode = ImportMode::Advanced,
+                    None => {}
+                }
                 if sheet.mode == ImportMode::Advanced {
                     ui.indent("bring", |ui| {
                         let bring = &mut sheet.advanced;
@@ -3371,10 +3394,6 @@ impl App {
                         .clicked()
                     {
                         go = true;
-                    }
-                    if ui.button("Cancel").on_hover_text("Close this and import nothing.").clicked()
-                    {
-                        cancel = true;
                     }
                     if !idle {
                         ui.label(
@@ -6523,25 +6542,39 @@ fn name_row(
     pending: &mut Vec<Pending>,
 ) {
     let mut changed: Option<NameEdit> = None;
-    for (shown, whose, artist, title) in answers {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(10.0);
-            ui.label(RichText::new(shown).font(theme::mono(10.0)).color(theme::text()));
-            ui.label(RichText::new(*whose).size(theme::SMALL).color(theme::dim()));
-            if ui
-                .small_button("use")
-                .on_hover_text(format!("Put {whose}' artist and title in the boxes below"))
-                .clicked()
-            {
-                changed = Some(NameEdit {
-                    change: true,
-                    artist: artist.clone(),
-                    title: title.clone(),
-                    ..edit.clone()
-                });
+    // The first answer is what the track is called now; each after it is
+    // drawn against that, so the words a file name would change are lit.
+    let Some((_, _, now_artist, now_title)) = answers.first() else { return };
+    let shown: Vec<choice::Line> = answers
+        .iter()
+        .enumerate()
+        .map(|(n, (_, whose, artist, title))| {
+            let answer = format!("Use {whose}");
+            let hover = format!("Put {whose}' artist and title in the boxes below");
+            match n {
+                0 => choice::Line::now(answer, hover).same("artist", artist).same("title", title),
+                _ => choice::Line::change(answer, hover)
+                    .diff("artist", now_artist, artist)
+                    .diff("title", now_title, title),
             }
+        })
+        .collect();
+    ui.horizontal_top(|ui| {
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.push_id(("names", id), |ui| {
+                if let Some(n) = choice::lines(ui, &shown) {
+                    let (_, _, artist, title) = &answers[n];
+                    changed = Some(NameEdit {
+                        change: true,
+                        artist: artist.clone(),
+                        title: title.clone(),
+                        ..edit.clone()
+                    });
+                }
+            });
         });
-    }
+    });
     ui.horizontal_wrapped(|ui| {
         ui.add_space(10.0);
         let mut change = edit.change;
@@ -6744,26 +6777,27 @@ fn missing_row(
     });
     hint(ui, &entry.whereabouts.advice());
     ui.indent(&entry.was, |ui| {
-        path_label(ui, Path::new(&entry.was), theme::dim());
+        // Where the collection says the file is, over where a search found
+        // one, with the folders that differ lit: a find on another drive and
+        // a find in the same folder under a new name are different answers,
+        // and only the path says which this is.
+        let was = Path::new(&entry.was);
+        let mut shown = vec![choice::Line::now("", "").path("file", was).context("not there now")];
         if let Some(found) = sheet.found.get(&entry.was) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(match found.sure {
-                        true => "found:",
-                        false => "maybe:",
+            shown.push(
+                choice::Line::change("Use this file", "Point the track at this file.")
+                    .path_diff("file", was, &found.path)
+                    .context(match found.sure {
+                        true => "found: the same name and size as the file that was read",
+                        false => "maybe: a file whose name has the artist and title",
                     })
-                    .color(if found.sure { theme::go() } else { theme::amber() })
-                    .size(theme::SMALL),
-                );
-                path_label(ui, &found.path, theme::text());
-                if ui
-                    .add_enabled(idle, egui::Button::new("Use this file"))
-                    .on_hover_text("Point the track at this file.")
-                    .clicked()
-                {
-                    settle.push((entry.was.clone(), found.path.clone()));
-                }
-            });
+                    .enabled(idle),
+            );
+        }
+        if choice::lines(ui, &shown) == Some(1) {
+            if let Some(found) = sheet.found.get(&entry.was) {
+                settle.push((entry.was.clone(), found.path.clone()));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -11494,13 +11528,11 @@ impl App {
         let mut look = false;
         let mut tidy = false;
 
-        egui::Window::new("The same record, more than once")
+        choice::sheet(ctx, "duplicates", "The same record, more than once")
             .open(&mut open)
-            .collapsible(false)
             .resizable(true)
             .default_width(760.0)
             .default_height(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(
                 egui::Frame::NONE
@@ -11741,46 +11773,63 @@ impl App {
                                             });
                                         }
 
-                                        // One line per disagreement, with both
-                                        // answers to choose between.
+                                        // One line per answer to each
+                                        // disagreement: what the kept copy
+                                        // says first, since that is what the
+                                        // record keeps if nothing is picked,
+                                        // and this copy's under it with the
+                                        // words it would change lit. Picked
+                                        // rather than acted on — the merge
+                                        // happens at the footer, all at once.
                                         for conflict in &plan.conflicts {
                                             let key = (*id, conflict.field);
-                                            ui.horizontal_wrapped(|ui| {
+                                            let picked = state.picked.get(&key).copied();
+                                            ui.horizontal(|ui| {
                                                 ui.add_space(10.0);
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "{}:",
+                                                        "{}: which is right?",
                                                         conflict.field.name()
                                                     ))
                                                     .size(theme::SMALL)
                                                     .color(theme::dim()),
                                                 );
-                                                for (side, value) in [
-                                                    (Side::Kept, &conflict.kept),
-                                                    (Side::Other, &conflict.other),
-                                                ] {
-                                                    let chosen =
-                                                        state.picked.get(&key) == Some(&side);
-                                                    // A radio rather than a
-                                                    // label that happens to be
-                                                    // clickable: this is the one
-                                                    // place in the sheet that is
-                                                    // waiting on a person, and
-                                                    // it has to look like it.
-                                                    if ui
-                                                        .radio(
-                                                            chosen,
-                                                            RichText::new(value).size(theme::SMALL),
-                                                        )
-                                                        .on_hover_text(match side {
-                                                            Side::Kept => "what the kept copy says",
-                                                            Side::Other => "what this copy says",
-                                                        })
-                                                        .clicked()
-                                                    {
-                                                        state.picked.insert(key, side);
-                                                    }
-                                                }
+                                            });
+                                            let name = conflict.field.name();
+                                            let shown = [
+                                                choice::Line::now(
+                                                    "The kept copy's",
+                                                    "What the kept copy says. It stays as it is.",
+                                                )
+                                                .same(name, &conflict.kept)
+                                                .chosen(picked == Some(Side::Kept)),
+                                                choice::Line::change(
+                                                    "This copy's",
+                                                    "What this copy says. The kept copy takes it \
+                                                     when this one goes.",
+                                                )
+                                                .diff(name, &conflict.kept, &conflict.other)
+                                                .chosen(picked == Some(Side::Other)),
+                                            ];
+                                            ui.horizontal_top(|ui| {
+                                                ui.add_space(10.0);
+                                                ui.vertical(|ui| {
+                                                    ui.push_id(key, |ui| {
+                                                        match choice::lines(ui, &shown) {
+                                                            Some(0) => {
+                                                                state
+                                                                    .picked
+                                                                    .insert(key, Side::Kept);
+                                                            }
+                                                            Some(_) => {
+                                                                state
+                                                                    .picked
+                                                                    .insert(key, Side::Other);
+                                                            }
+                                                            None => {}
+                                                        }
+                                                    });
+                                                });
                                             });
                                         }
                                     });
@@ -12026,13 +12075,11 @@ impl App {
             .map(|report| report.id)
             .collect();
 
-        egui::Window::new("The collection against its files")
+        choice::sheet(ctx, "verify", "The collection against its files")
             .open(&mut open)
-            .collapsible(false)
             .resizable(true)
             .default_width(760.0)
             .default_height(520.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(
                 egui::Frame::NONE
@@ -12126,24 +12173,40 @@ impl App {
                                                         },
                                                     ),
                                             );
-                                            // Both answers, where there are two
-                                            // — a difference is not worth
-                                            // reporting if it cannot be seen.
-                                            if let crate::verify::Trouble::Field {
-                                                stored,
-                                                file,
-                                                ..
-                                            } = trouble
-                                            {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{stored}  \u{2192}  {file}"
-                                                    ))
-                                                    .font(theme::mono(10.0))
-                                                    .color(theme::text()),
-                                                );
-                                            }
                                         });
+                                        // Both answers, where there are two
+                                        // — a difference is not worth
+                                        // reporting if it cannot be seen. The
+                                        // collection's first, as how things
+                                        // are, and the file's under it with
+                                        // what taking its word would change
+                                        // lit. No buttons on the lines: the
+                                        // footer takes every file's word at
+                                        // once.
+                                        if let crate::verify::Trouble::Field {
+                                            field,
+                                            stored,
+                                            file,
+                                        } = trouble
+                                        {
+                                            let name = field.name();
+                                            ui.horizontal_top(|ui| {
+                                                ui.add_space(10.0);
+                                                ui.vertical(|ui| {
+                                                    choice::lines(
+                                                        ui,
+                                                        &[
+                                                            choice::Line::now("", "")
+                                                                .same(name, stored)
+                                                                .context("the collection"),
+                                                            choice::Line::change("", "")
+                                                                .diff(name, stored, file)
+                                                                .context("the file"),
+                                                        ],
+                                                    );
+                                                });
+                                            });
+                                        }
                                         // The one trouble with two answers that
                                         // might both be right, or neither: the
                                         // row shows both, and what the track is
@@ -12837,12 +12900,10 @@ impl App {
             self.inputs = Some(crate::recorder::inputs());
         }
 
-        egui::Window::new("Settings")
+        choice::sheet(ctx, "settings", "Settings")
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
@@ -13833,12 +13894,10 @@ impl App {
         let mut set = before.clone().unwrap_or_default();
         let mut none = before.is_none();
 
-        egui::Window::new("My Settings")
+        choice::sheet(ctx, "my-settings", "My Settings")
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
@@ -14130,97 +14189,100 @@ impl App {
             waiting.iter().filter(|(_, _, _, p)| p.convertible()).map(|(id, ..)| *id).collect();
 
         let mut open = true;
-        egui::Window::new(format!("{} a player will not open", plural(waiting.len(), "track")))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(600.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                let target = self.config.oldest_player;
-                ui.label(
-                    RichText::new(format!(
-                        "These import and play here. A {} takes MP3 and AAC at 44.1\u{2013}48 \
+        choice::sheet(
+            ctx,
+            "compatibility",
+            format!("{} a player will not open", plural(waiting.len(), "track")),
+        )
+        .open(&mut open)
+        .resizable(false)
+        .default_width(600.0)
+        .max_height(sheet_height(ctx))
+        .frame(sheet_frame())
+        .show(ctx, |ui| {
+            let target = self.config.oldest_player;
+            ui.label(
+                RichText::new(format!(
+                    "These import and play here. A {} takes MP3 and AAC at 44.1\u{2013}48 \
                          kHz, and opens {} at up to {:.0} kHz \u{2014} which is the booth this \
                          collection is being checked against, in Settings.",
-                        target.name(),
-                        target.plays().join(", "),
-                        target.max_sample_rate() as f64 / 1000.0
-                    ))
+                    target.name(),
+                    target.plays().join(", "),
+                    target.max_sample_rate() as f64 / 1000.0
+                ))
+                .color(theme::dim())
+                .size(theme::SMALL),
+            );
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (_, name, path, problem) in &waiting {
+                    ui.label(RichText::new(name).color(theme::text()).size(theme::SMALL));
+                    ui.label(
+                        RichText::new(format!("{} — {}", problem.what(), problem.fix()))
+                            .color(if problem.convertible() {
+                                theme::amber()
+                            } else {
+                                theme::alert()
+                            })
+                            .size(theme::SMALL),
+                    );
+                    ui.label(
+                        RichText::new(path.display().to_string())
+                            .font(theme::mono(9.5))
+                            .color(theme::dim()),
+                    );
+                    ui.add_space(4.0);
+                }
+            });
+
+            ui.add_space(12.0);
+            let mut shown = vec![choice::Line::now(
+                "Leave them",
+                "They stay in the collection and out of the drive.",
+            )
+            .same("", plural(waiting.len(), "track"))
+            .context("In the collection, played here, and left off the drive.")];
+            // One file shown as it would become, rather than all of them:
+            // what converting does is the same to each, and one path with
+            // its new extension lit says it more plainly than a paragraph.
+            if let Some((_, _, path, _)) = waiting.iter().find(|(id, ..)| convertible.contains(id))
+            {
+                let mut line = choice::Line::change(
+                    format!("Convert {}", plural(convertible.len(), "file")),
+                    "Writes a FLAC beside each original and points the collection at it. \
+                         The originals are not touched.",
+                )
+                .path_diff("file", path, &path.with_extension("flac"))
+                .context("A FLAC beside each original; the original is not touched.")
+                .primary();
+                if convertible.len() > 1 {
+                    line = line.context(format!(
+                        "And {} more the same way.",
+                        plural(convertible.len() - 1, "file")
+                    ));
+                }
+                shown.push(line);
+            }
+            match choice::lines(ui, &shown) {
+                Some(0) => self.incompatible.clear(),
+                Some(_) => self.pending.push(Pending::Convert(convertible.clone())),
+                None => {}
+            }
+            if convertible.len() < waiting.len() {
+                ui.label(
+                    RichText::new(match convertible.is_empty() {
+                        true => "None of these can be converted here.".to_string(),
+                        false => format!(
+                            "{} cannot be converted here.",
+                            waiting.len() - convertible.len()
+                        ),
+                    })
                     .color(theme::dim())
                     .size(theme::SMALL),
                 );
-                ui.add_space(8.0);
-
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for (_, name, path, problem) in &waiting {
-                        ui.label(RichText::new(name).color(theme::text()).size(theme::SMALL));
-                        ui.label(
-                            RichText::new(format!("{} — {}", problem.what(), problem.fix()))
-                                .color(if problem.convertible() {
-                                    theme::amber()
-                                } else {
-                                    theme::alert()
-                                })
-                                .size(theme::SMALL),
-                        );
-                        ui.label(
-                            RichText::new(path.display().to_string())
-                                .font(theme::mono(9.5))
-                                .color(theme::dim()),
-                        );
-                        ui.add_space(4.0);
-                    }
-                });
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if !convertible.is_empty()
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(theme::label_text(&format!(
-                                        "Convert {}",
-                                        plural(convertible.len(), "file")
-                                    )))
-                                    .size(11.0)
-                                    .color(theme::booth())
-                                    .strong(),
-                                )
-                                .fill(theme::amber()),
-                            )
-                            .on_hover_text(
-                                "Writes a FLAC beside each original and points the \
-                                 collection at it. The originals are not touched.",
-                            )
-                            .clicked()
-                    {
-                        self.pending.push(Pending::Convert(convertible.clone()));
-                    }
-                    if ui
-                        .button("Leave them")
-                        .on_hover_text("They stay in the collection and out of the drive.")
-                        .clicked()
-                    {
-                        self.incompatible.clear();
-                    }
-                    if convertible.len() < waiting.len() {
-                        ui.label(
-                            RichText::new(match convertible.is_empty() {
-                                true => "None of these can be converted here.".to_string(),
-                                false => format!(
-                                    "{} cannot be converted here.",
-                                    waiting.len() - convertible.len()
-                                ),
-                            })
-                            .color(theme::dim())
-                            .size(theme::SMALL),
-                        );
-                    }
-                });
-            });
+            }
+        });
         if !open {
             self.incompatible.clear();
         }
@@ -14248,12 +14310,10 @@ impl App {
         let mut go = false;
         let mut not_now = false;
         let mut stop_asking = false;
-        egui::Window::new(format!("Stems for {} first", plural(tracks.len(), "track")))
+        choice::sheet(ctx, "stems", format!("Stems for {} first", plural(tracks.len(), "track")))
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(600.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
@@ -14319,33 +14379,33 @@ impl App {
                 });
 
                 ui.add_space(12.0);
+                let cost = match estimate {
+                    Some(taking) => roughly(taking.as_secs_f64()),
+                    None => "no estimate yet".to_string(),
+                };
+                let shown = [
+                    choice::Line::now("Not now", "Nothing is rendered and nothing is changed.")
+                        .same("stems", "none")
+                        .same("tracks", plural(tracks.len(), "track")),
+                    choice::Line::change(
+                        "Render stems",
+                        "Starts separating. It runs a track at a time in the background and \
+                         each kit is usable as soon as it is done; the job can be stopped from \
+                         the bar at the bottom.",
+                    )
+                    .diff("stems", "none", "vocals, drums and melody, kept beside each track")
+                    .same("tracks", plural(tracks.len(), "track"))
+                    .added("time", cost)
+                    .context("In the background, a track at a time; each kit is usable once done.")
+                    .primary(),
+                ];
+                match choice::lines(ui, &shown) {
+                    Some(0) => not_now = true,
+                    Some(_) => go = true,
+                    None => {}
+                }
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(theme::label_text("Render stems"))
-                                    .size(11.0)
-                                    .color(theme::booth())
-                                    .strong(),
-                            )
-                            .fill(theme::amber()),
-                        )
-                        .on_hover_text(
-                            "Starts separating. It runs a track at a time in the background \
-                             and each kit is usable as soon as it is done; the job can be \
-                             stopped from the bar at the bottom.",
-                        )
-                        .clicked()
-                    {
-                        go = true;
-                    }
-                    if ui
-                        .button("Not now")
-                        .on_hover_text("Nothing is rendered and nothing is changed.")
-                        .clicked()
-                    {
-                        not_now = true;
-                    }
+                    ui.add_space(18.0);
                     if ui
                         .checkbox(&mut stop_asking, "Stop asking")
                         .on_hover_text(
@@ -14392,12 +14452,10 @@ impl App {
         let mut open = true;
         let mut go = false;
         let mut not_now = false;
-        egui::Window::new("demucs's model first")
+        choice::sheet(ctx, "weights", "demucs's model first")
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(600.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
@@ -14458,33 +14516,25 @@ impl App {
                 });
 
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(theme::label_text(&format!("Download {size}")))
-                                    .size(11.0)
-                                    .color(theme::booth())
-                                    .strong(),
-                            )
-                            .fill(theme::amber()),
-                        )
-                        .on_hover_text(
-                            "Comes down in a window of its own while everything else here \
-                             carries on, and the separations start once it is in.",
-                        )
-                        .clicked()
-                    {
-                        go = true;
-                    }
-                    if ui
-                        .button("Not now")
-                        .on_hover_text("Nothing is downloaded and nothing is separated.")
-                        .clicked()
-                    {
-                        not_now = true;
-                    }
-                });
+                let shown = [
+                    choice::Line::now("Not now", "Nothing is downloaded and nothing is separated.")
+                        .same("model", "none on this machine")
+                        .same("separations", "waiting"),
+                    choice::Line::change(
+                        format!("Download {size}"),
+                        "Comes down in a window of its own while everything else here carries \
+                         on, and the separations start once it is in.",
+                    )
+                    .diff("model", "none on this machine", &format!("{model}, {size}"))
+                    .diff("separations", "waiting", "start once it is in")
+                    .context("Checked against its digest before demucs is let near it.")
+                    .primary(),
+                ];
+                match choice::lines(ui, &shown) {
+                    Some(0) => not_now = true,
+                    Some(_) => go = true,
+                    None => {}
+                }
             });
 
         if go {
@@ -14532,12 +14582,10 @@ impl App {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        egui::Window::new("Lyrics")
+        choice::sheet(ctx, "lyrics", "Lyrics")
             .open(&mut open)
-            .collapsible(false)
             .resizable(true)
             .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
@@ -15053,78 +15101,97 @@ impl App {
         }
 
         let mut open = true;
-        egui::Window::new(format!("{} outside the library", plural(waiting.len(), "track")))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(560.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(sheet_height(ctx))
-            .frame(sheet_frame())
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "These play from where they are now. A file on a stick, a share or \
+        choice::sheet(
+            ctx,
+            "adopt",
+            format!("{} outside the library", plural(waiting.len(), "track")),
+        )
+        .open(&mut open)
+        .resizable(false)
+        .default_width(560.0)
+        .max_height(sheet_height(ctx))
+        .frame(sheet_frame())
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(
+                    "These play from where they are now. A file on a stick, a share or \
                          a download folder is a file that can be gone on the night.",
-                    )
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                ui.add_space(8.0);
+                )
+                .color(theme::dim())
+                .size(theme::SMALL),
+            );
+            ui.add_space(8.0);
 
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                    for (_, name, path) in &waiting {
-                        ui.label(RichText::new(name).color(theme::text()).size(theme::SMALL));
-                        ui.label(
-                            RichText::new(path.display().to_string())
-                                .font(theme::mono(9.5))
-                                .color(theme::dim()),
-                        );
-                        ui.add_space(3.0);
-                    }
-                });
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(theme::label_text("Copy in"))
-                                    .size(11.0)
-                                    .color(theme::booth())
-                                    .strong(),
-                            )
-                            .fill(theme::amber()),
-                        )
-                        .clicked()
-                    {
-                        let ids: Vec<u32> = waiting.iter().map(|(id, _, _)| *id).collect();
-                        self.pending.extend(ids.into_iter().map(Pending::Adopt));
-                    }
-                    if ui.button("Leave them").clicked() {
-                        self.asking.clear();
-                    }
-                    if ui
-                        .button("Always copy")
-                        .on_hover_text("And stop asking. Changeable in Settings.")
-                        .clicked()
-                    {
-                        self.config.on_external = OnExternal::Copy;
-                        let _ = self.config.save(&self.config_path);
-                        let ids: Vec<u32> = waiting.iter().map(|(id, _, _)| *id).collect();
-                        self.pending.extend(ids.into_iter().map(Pending::Adopt));
-                    }
-                    if ui
-                        .button("Never ask")
-                        .on_hover_text("Leave everything where it is, from now on.")
-                        .clicked()
-                    {
-                        self.config.on_external = OnExternal::Leave;
-                        let _ = self.config.save(&self.config_path);
-                        self.asking.clear();
-                    }
-                });
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for (_, name, path) in &waiting {
+                    ui.label(RichText::new(name).color(theme::text()).size(theme::SMALL));
+                    ui.label(
+                        RichText::new(path.display().to_string())
+                            .font(theme::mono(9.5))
+                            .color(theme::dim()),
+                    );
+                    ui.add_space(3.0);
+                }
             });
+
+            ui.add_space(12.0);
+            // One file as it would land, for the same reason the convert
+            // sheet shows one: copying does the same to each, and one path
+            // with its new folder lit says where they all go.
+            let (first_id, _, first) = &waiting[0];
+            let artist = self.library.get(*first_id).map(|t| t.artist.clone()).unwrap_or_default();
+            let landing = self.config.destination_for(&artist, first);
+            let more = match waiting.len() {
+                1 => None,
+                n => Some(format!("And {} more the same way.", plural(n - 1, "file"))),
+            };
+            let asking = OnExternal::Ask.label();
+            let mut copy_in = choice::Line::change(
+                "Copy in",
+                "Copies each into the library folder and points the collection at the copy. \
+                     The original is not touched.",
+            )
+            .path_diff("file", first, &landing)
+            .primary();
+            let mut always = choice::Line::change(
+                "Always copy",
+                "Copies these in, and stops asking. Changeable in Settings.",
+            )
+            .path_diff("file", first, &landing)
+            .diff("from now on", asking, OnExternal::Copy.label());
+            let mut leave = choice::Line::now("Leave them", "They stay where they are, for now.")
+                .path("file", first)
+                .same("from now on", asking);
+            if let Some(more) = &more {
+                copy_in = copy_in.context(more.clone());
+                always = always.context(more.clone());
+                leave = leave.context(more.clone());
+            }
+            let shown = [
+                leave,
+                copy_in,
+                always,
+                choice::Line::change("Never ask", "Leave everything where it is, from now on.")
+                    .path("file", first)
+                    .diff("from now on", asking, OnExternal::Leave.label()),
+            ];
+            let ids: Vec<u32> = waiting.iter().map(|(id, _, _)| *id).collect();
+            match choice::lines(ui, &shown) {
+                Some(0) => self.asking.clear(),
+                Some(1) => self.pending.extend(ids.into_iter().map(Pending::Adopt)),
+                Some(2) => {
+                    self.config.on_external = OnExternal::Copy;
+                    let _ = self.config.save(&self.config_path);
+                    self.pending.extend(ids.into_iter().map(Pending::Adopt));
+                }
+                Some(_) => {
+                    self.config.on_external = OnExternal::Leave;
+                    let _ = self.config.save(&self.config_path);
+                    self.asking.clear();
+                }
+                None => {}
+            }
+        });
         if !open {
             self.asking.clear();
         }
@@ -15188,20 +15255,35 @@ impl App {
                 ui.add_space(14.0);
                 ui.label(RichText::new(name).font(theme::mono(11.0)).color(theme::text()));
             });
-            ui.horizontal(|ui| {
+            // The collection's version first, since it is what the collection
+            // holds now, and the drive's under it with what keeping it would
+            // change lit. Picked here; nothing happens until Write.
+            let mine = format!("the collection's, edited {}", how_long_ago(clash.mine));
+            let theirs = format!("the player's, edited {}", how_long_ago(clash.theirs));
+            let shown = [
+                choice::Line::now(
+                    "Keep mine",
+                    "Write the collection's cues and grid over what the player left.",
+                )
+                .same("cues and grid", &mine)
+                .chosen(*side == sync::Side::Mine),
+                choice::Line::change(
+                    "Keep the drive's",
+                    "Keep what the player did. The track is not prepared again on this write.",
+                )
+                .diff("cues and grid", &mine, &theirs)
+                .context("Left exactly as the deck left it.")
+                .chosen(*side == sync::Side::Theirs),
+            ];
+            ui.horizontal_top(|ui| {
                 ui.add_space(24.0);
-                ui.radio_value(
-                    side,
-                    sync::Side::Mine,
-                    format!("mine, {}", how_long_ago(clash.mine)),
-                )
-                .on_hover_text("Write the collection's cues and grid over what the player left.");
-                ui.radio_value(
-                    side,
-                    sync::Side::Theirs,
-                    format!("the drive's, {}", how_long_ago(clash.theirs)),
-                )
-                .on_hover_text("Keep what the player did, and read it back into the collection.");
+                ui.vertical(|ui| {
+                    ui.push_id(("clash", clash.id), |ui| match choice::lines(ui, &shown) {
+                        Some(0) => *side = sync::Side::Mine,
+                        Some(_) => *side = sync::Side::Theirs,
+                        None => {}
+                    });
+                });
             });
         }
 
@@ -15268,12 +15350,10 @@ impl App {
             (!drive.is_image && plugged_in(&drive)).then_some(drive.path.as_path()),
             over,
         );
-        egui::Window::new(format!("SYNC → {}", drive.label))
+        choice::sheet(ctx, "sync", format!("SYNC → {}", drive.label))
             .open(&mut open)
-            .collapsible(false)
             .resizable(false)
             .default_width(620.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .max_height(sheet_height(ctx))
             .frame(
                 egui::Frame::NONE
@@ -15647,13 +15727,11 @@ impl App {
     fn details_window(&mut self, ctx: &egui::Context) {
         let lines = self.change_lines();
         let mut open = true;
-        egui::Window::new("CHANGES")
+        choice::sheet(ctx, "changes", "CHANGES")
             .open(&mut open)
-            .collapsible(false)
             .resizable(true)
             .default_width(620.0)
             .default_height(420.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::NONE
                     .fill(theme::booth())
@@ -15696,13 +15774,11 @@ impl App {
     fn audit_window(&mut self, ctx: &egui::Context) {
         let Some((label, lines, clean)) = self.audited.clone() else { return };
         let mut open = true;
-        egui::Window::new(format!("WHAT EACH PLAYER SEES \u{2192} {label}"))
+        choice::sheet(ctx, "audit", format!("WHAT EACH PLAYER SEES \u{2192} {label}"))
             .open(&mut open)
-            .collapsible(false)
             .resizable(true)
             .default_width(680.0)
             .default_height(440.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::NONE
                     .fill(theme::booth())
@@ -17395,7 +17471,7 @@ mod tests {
             harness.get_by_label_contains("Waiting on it: 1 separation.");
             // Downloading for real would go to the network; the button is
             // there, and saying no is checked instead.
-            harness.get_by_label(&theme::label_text("Download 337 MB"));
+            harness.get_by_label("Download 337 MB");
             harness.get_by_label("Not now").click_accesskit();
             harness.run();
             assert!(harness.state().weights_ahead.is_none());
@@ -17651,6 +17727,29 @@ mod tests {
             harness.run();
             assert_eq!(harness.state().library.get(gone).unwrap().path, found);
             assert_eq!(harness.state().missing.as_ref().unwrap().queue.len(), 1, "one left");
+        }
+
+        #[test]
+        fn always_copy_copies_these_in_and_changes_the_setting_the_line_says_it_changes() {
+            let mut app = app("adopt-sheet");
+            app.config.on_external = OnExternal::Ask;
+            let id = app.library.add(Path::new("/Volumes/stick/Batu - Marius.flac"));
+            app.library.get_mut(id).unwrap().artist = "Batu".into();
+            app.asking.push(id);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 700.0))
+                .build_state(|ctx, app: &mut App| app.adopt_sheet(ctx), app);
+            harness.run();
+            // How it is now, on the first line: where the file is and the
+            // setting as it stands.
+            harness.get_by_label("Leave them");
+            harness.get_all_by_label(OnExternal::Ask.label()).next().unwrap();
+            // And under it, the setting this answer would put in its place.
+            harness.get_by_label(OnExternal::Copy.label());
+            harness.get_by_label("Always copy").click();
+            harness.run();
+            assert_eq!(harness.state().config.on_external, OnExternal::Copy);
+            assert!(matches!(harness.state().pending.first(), Some(Pending::Adopt(i)) if *i == id));
         }
 
         #[test]
@@ -22027,9 +22126,10 @@ mod tests {
 
             let mut harness = Harness::new_state(|ctx, app: &mut App| app.stems_sheet(ctx), app);
             harness.run();
-            harness.get_by_label_contains("about 5 minutes");
+            // On the line Render stems is on, as the time it would add.
+            harness.get_by_label("about 5 minutes");
 
-            harness.get_by_label(&theme::label_text("Render stems")).click();
+            harness.get_by_label("Render stems").click();
             harness.run();
 
             assert!(harness.state().stems_ahead.is_none(), "the sheet went unanswered");
@@ -24313,8 +24413,7 @@ mod tests {
         #[test]
         fn using_an_answer_puts_it_in_the_boxes_and_naming_the_file_after_them_follows() {
             let mut harness = a_name_row();
-            // The second "use" is the file name's.
-            harness.get_all_by_label("use").nth(1).unwrap().click();
+            harness.get_by_label("Use the file name").click();
             harness.run();
             assert_eq!(
                 (harness.state().0.artist.as_str(), harness.state().0.title.as_str()),
@@ -24580,7 +24679,10 @@ mod tests {
                 app,
             );
             harness.run();
-            harness.get_by_label("Sirens (Original Mix)").click();
+            // The value is drawn against the kept copy's, so only the words
+            // that differ are lit, and the answer is the button beside them.
+            harness.get_by_label_contains("Original Mix");
+            harness.get_by_label("This copy's").click();
             harness.run();
 
             let state = harness.state().duplicates.as_ref().unwrap();
