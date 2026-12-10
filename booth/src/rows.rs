@@ -359,7 +359,7 @@ impl Widths {
 }
 
 /// How tall one line is.
-const ROW_HEIGHT: f32 = 19.0;
+pub const ROW_HEIGHT: f32 = 19.0;
 /// How far a stem companion is indented.
 const INDENT: f32 = 14.0;
 /// The strip at the front of the first column that holds a kit's arrow.

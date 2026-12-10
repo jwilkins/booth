@@ -116,6 +116,17 @@ window of their own.
   queue rather than in it, so a separation's model no longer waits behind a
   1.6 GB recogniser download.
 
+**Keeping up**
+
+- With a collection the size of a real one, the window draws only the rows in
+  view, so an idle frame at 8,700 tracks takes a few milliseconds where it took
+  most of a fifth of a second.
+- The collection is saved on a thread of its own, so an analysis no longer
+  stalls the window once per track while `library.json` is written.
+- Looking for player drives, and checking whether the files on screen are
+  there, happen off the window's thread too, so a stick plugged in or a drive
+  gone to sleep no longer freezes it every few seconds.
+
 **Building it**
 
 - The Pages workflow is on the Node 24 releases of its actions.

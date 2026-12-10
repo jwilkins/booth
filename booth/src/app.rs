@@ -213,7 +213,6 @@ enum View {
 
 pub struct App {
     library: Library,
-    library_path: PathBuf,
     config: Config,
     config_path: PathBuf,
 
@@ -388,7 +387,8 @@ pub struct App {
     /// plugged in comes past every few seconds, and reading a directory of
     /// backups each time to decide it is the same stick would be work for
     /// nothing.
-    looked_for_drives: Option<std::time::Instant>,
+    /// Looks for player drives off this thread, once the window is up.
+    drive_watch: Option<crate::watch::Watch>,
     kept_drives: std::collections::HashMap<String, Seen>,
     /// Each drive's [`crate::history::stamp`] when its history was last read,
     /// so it is read again only once a player has written to it.
@@ -531,6 +531,16 @@ pub struct App {
     /// while nothing is moving still lands on screen.
     wake: Arc<dyn Fn() + Send + Sync>,
     wake_installed: bool,
+
+    /// Answers whether files are there off the painting thread. See
+    /// `probe.rs`.
+    probe: crate::probe::Probe,
+    /// Writes the collection off the painting thread. See `saving.rs`.
+    saver: crate::saving::Saver,
+    /// Whether something asked for the collection to be saved this frame.
+    /// One copy goes to the writer at the end of the frame however many
+    /// things asked, because the copy is the part this thread still pays for.
+    save_wanted: bool,
 }
 
 /// What Quick Cues from Lyrics File would do to a batch of tracks, worked out
@@ -1022,7 +1032,12 @@ impl Edit {
 
 /// One line of the browser: a track, or a stem companion under one.
 struct Row {
-    track: Track,
+    /// The track this row draws, which is looked up in the collection as it
+    /// is drawn rather than copied here: see [`Row::track`].
+    id: u32,
+    /// The track itself, for a stem companion only, which is made when the
+    /// list is built and is not in the collection to be looked up.
+    stem: Option<Box<Track>>,
     /// Where it sits in the tree. Companions are drawn indented, in the dim
     /// colour.
     branch: rows::Branch,
@@ -1034,6 +1049,15 @@ struct Row {
 impl Row {
     fn indented(&self) -> bool {
         self.branch == rows::Branch::Stem
+    }
+
+    /// What this row shows. `None` only for a track that has left the
+    /// collection since the list was built, which the next rebuild drops.
+    fn track<'a>(&'a self, library: &'a Library) -> Option<&'a Track> {
+        match &self.stem {
+            Some(stem) => Some(stem),
+            None => library.get(self.id),
+        }
     }
 }
 
@@ -1195,10 +1219,8 @@ impl App {
             rows::Column::Order => rows::Sort::default(),
             _ => config.sort,
         };
-        let library_path_for_review = library_path.clone();
         let mut app = Self {
             library,
-            library_path,
             config,
             config_path,
             text: String::new(),
@@ -1262,7 +1284,7 @@ impl App {
             help: false,
             duplicates: None,
             checked: None,
-            looked_for_drives: None,
+            drive_watch: None,
             kept_drives: std::collections::HashMap::new(),
             history_read: std::collections::HashMap::new(),
             renames: Vec::new(),
@@ -1288,7 +1310,7 @@ impl App {
             later: Vec::new(),
             applied: Vec::new(),
             answered: (0, 0),
-            review_path: crate::review::Saved::path_beside(&library_path_for_review),
+            review_path: crate::review::Saved::path_beside(&library_path),
             review_signature: 0,
             reviewing: false,
             review_focus: None,
@@ -1311,6 +1333,12 @@ impl App {
             status,
             wake: Arc::new(|| {}),
             wake_installed: false,
+            probe: match cfg!(test) {
+                true => crate::probe::Probe::inline(),
+                false => crate::probe::Probe::new(),
+            },
+            saver: crate::saving::Saver::new(library_path),
+            save_wanted: false,
         };
         app.load_review();
         app.rebuild();
@@ -1895,7 +1923,10 @@ impl App {
         let context =
             Context { now: now(), drives: &drives, playlists: &playlists, duplicates: &duplicates };
 
-        let mut in_view: Vec<Track> = self
+        // Ids first, and references after, rather than copies of the tracks:
+        // a copy of every track in view was most of the cost of listing them,
+        // and this runs whenever a result arrives.
+        let listed: Vec<u32> = self
             .library
             .tracks
             .iter()
@@ -1911,15 +1942,14 @@ impl App {
                     .is_some_and(|p| p.tracks.contains(&track.id)),
             })
             .filter(|track| self.query.is_empty() || self.query.matches(track, &context))
-            .cloned()
+            .map(|track| track.id)
             .collect();
 
         // A `._` file macOS left beside a real track is taken out as the list
         // meets it, rather than shown as a row that will not play.
-        let listed: Vec<u32> = in_view.iter().map(|track| track.id).collect();
-        if self.forget_apple_doubles_met(&listed, "browsing") {
-            in_view.retain(|track| self.library.get(track.id).is_some());
-        }
+        self.forget_apple_doubles_met(&listed, "browsing");
+        let mut in_view: Vec<&Track> =
+            listed.iter().filter_map(|id| self.library.get(*id)).collect();
 
         // Where each track comes in the playlist being shown, which is a fact
         // about the playlist rather than the track, so it is looked up here.
@@ -1950,26 +1980,31 @@ impl App {
         // The companions come after the query rather than through it: an
         // acapella is shown because its parent matched, which is what keeps a
         // stem kit from splitting away from the record it belongs to.
-        self.rows.clear();
+        let mut rows = Vec::with_capacity(in_view.len());
         for track in in_view {
-            let companions = self.library.companions(&track);
-            let branch = match (companions.is_empty(), self.open_kits.contains(&track.id)) {
-                (true, _) => rows::Branch::Leaf,
-                (false, false) => rows::Branch::Closed,
-                (false, true) => rows::Branch::Open,
-            };
+            let branch =
+                match (self.library.has_companions(track), self.open_kits.contains(&track.id)) {
+                    (false, _) => rows::Branch::Leaf,
+                    (true, false) => rows::Branch::Closed,
+                    (true, true) => rows::Branch::Open,
+                };
             let position = positions.get(&track.id).copied();
-            self.rows.push(Row { track, branch, position });
+            rows.push(Row { id: track.id, stem: None, branch, position });
             if branch == rows::Branch::Open {
-                for companion in companions {
-                    let stem = Row { track: companion, branch: rows::Branch::Stem, position: None };
-                    self.rows.push(stem);
+                for companion in self.library.companions(track) {
+                    rows.push(Row {
+                        id: companion.id,
+                        stem: Some(Box::new(companion)),
+                        branch: rows::Branch::Stem,
+                        position: None,
+                    });
                 }
             }
         }
+        self.rows = rows;
 
-        if !self.rows.iter().any(|row| Some(row.track.id) == self.selected) {
-            self.selected = self.rows.first().map(|row| row.track.id);
+        if !self.rows.iter().any(|row| Some(row.id) == self.selected) {
+            self.selected = self.rows.first().map(|row| row.id);
             self.waveform = None;
             self.zoom = wave::Zoom::default();
             self.envelopes = None;
@@ -2149,7 +2184,7 @@ impl App {
 
     fn selected_track(&self) -> Option<&Track> {
         let id = self.selected?;
-        self.rows.iter().find(|row| row.track.id == id).map(|row| &row.track)
+        self.rows.iter().find(|row| row.id == id).and_then(|row| row.track(&self.library))
     }
 
     /// Move the selection by `delta` rows, which is how a crate is dug through.
@@ -2162,20 +2197,18 @@ impl App {
         if self.rows.is_empty() {
             return;
         }
-        let at = self
-            .selected
-            .and_then(|id| self.rows.iter().position(|row| row.track.id == id))
-            .unwrap_or(0);
+        let at =
+            self.selected.and_then(|id| self.rows.iter().position(|row| row.id == id)).unwrap_or(0);
         // The row being left is where a range grows from, if nothing has set
         // that yet. Without this, shift-down in a window nobody had clicked in
         // took only the row it arrived at, and took only the next one again on
         // the press after that — the gesture did nothing at all until a plain
         // click or arrow had happened first.
         if self.anchor.is_none() {
-            self.anchor = self.selected.or_else(|| self.rows.first().map(|row| row.track.id));
+            self.anchor = self.selected.or_else(|| self.rows.first().map(|row| row.id));
         }
         let next = (at as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
-        let id = self.rows[next].track.id;
+        let id = self.rows[next].id;
 
         self.select(id);
         match extend {
@@ -2256,11 +2289,10 @@ impl App {
 
     /// The arrow keys' other two directions: into a kit and back out of it.
     fn fold_selected(&mut self, open: bool) {
-        let Some(row) = self.selected.and_then(|id| self.rows.iter().find(|r| r.track.id == id))
-        else {
+        let Some(row) = self.selected.and_then(|id| self.rows.iter().find(|r| r.id == id)) else {
             return;
         };
-        let id = row.track.id;
+        let id = row.id;
         match (row.branch, open) {
             (rows::Branch::Closed, true) => self.pending.push(Pending::Fold { id, open }),
             (rows::Branch::Open, false) => self.pending.push(Pending::Fold { id, open }),
@@ -2287,7 +2319,7 @@ impl App {
         // it unset again on the next shift-press and measure from wherever the
         // cursor had got to, so the selection would never grow past two rows.
         let anchor = *self.anchor.get_or_insert(id);
-        let at = |wanted: u32| self.rows.iter().position(|row| row.track.id == wanted);
+        let at = |wanted: u32| self.rows.iter().position(|row| row.id == wanted);
         let (Some(from), Some(to)) = (at(anchor), at(id)) else {
             self.mark_only(id);
             return;
@@ -2299,7 +2331,7 @@ impl App {
             // own: a range drawn down the list sweeps over them, and a stem
             // is not a thing to analyse or put on a drive by itself.
             .filter(|row| !row.indented())
-            .map(|row| row.track.id)
+            .map(|row| row.id)
             .collect();
     }
 
@@ -2321,9 +2353,9 @@ impl App {
             // to analyse or put on a drive by itself, and it goes wherever its
             // parent goes.
             .filter(|row| !row.indented())
-            .map(|row| row.track.id)
+            .map(|row| row.id)
             .collect();
-        self.anchor = self.selected.or_else(|| self.rows.first().map(|row| row.track.id));
+        self.anchor = self.selected.or_else(|| self.rows.first().map(|row| row.id));
     }
 
     /// Add a row to the selection, or take it out again.
@@ -2346,9 +2378,9 @@ impl App {
             true => self
                 .rows
                 .iter()
-                .filter(|row| !row.indented() && self.marked.contains(&row.track.id))
-                .filter(|row| wanted(&row.track))
-                .map(|row| row.track.id)
+                .filter(|row| !row.indented() && self.marked.contains(&row.id))
+                .filter(|row| row.track(&self.library).is_some_and(&wanted))
+                .map(|row| row.id)
                 .collect(),
             false => self.showing(wanted),
         }
@@ -2493,8 +2525,8 @@ impl App {
     fn showing(&self, wanted: impl Fn(&Track) -> bool) -> Vec<u32> {
         self.rows
             .iter()
-            .filter(|row| !row.indented() && wanted(&row.track))
-            .map(|row| row.track.id)
+            .filter(|row| !row.indented() && row.track(&self.library).is_some_and(&wanted))
+            .map(|row| row.id)
             .collect()
     }
 
@@ -5114,14 +5146,42 @@ impl App {
         self.pump();
     }
 
+    /// Where the collection is kept.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn library_path(&self) -> &Path {
+        self.saver.path()
+    }
+
+    /// Have the collection saved at the end of this frame.
     fn save(&mut self) {
-        match self.library.save(&self.library_path) {
-            Ok(()) => crate::debug!(
-                "saved {}, {}",
-                plural(self.library.tracks.len(), "track"),
-                plural(self.library.playlists.len(), "playlist")
-            ),
-            Err(e) => self.note(format!("could not save the collection: {e:#}"), theme::alert()),
+        self.save_wanted = true;
+    }
+
+    /// Hand the collection to the writer, if anything asked for it to be
+    /// saved, and say whatever went wrong with the writes before.
+    fn send_save(&mut self) {
+        for failure in self.saver.failures() {
+            self.note(failure, theme::alert());
+        }
+        // Not while the last copy is still being written: one that arrived
+        // now would only be replaced by the next, and a copy is the one part
+        // of a save this thread still pays for. The writer wakes the window
+        // when it is done, and the frame that brings sends the newest state.
+        if self.save_wanted && !self.saver.busy() {
+            self.save_wanted = false;
+            self.saver.save(self.library.clone());
+        }
+    }
+
+    /// Save the collection and wait until it is on disk: for closing, where
+    /// nothing comes after to wait for it.
+    fn save_now(&mut self) {
+        self.saver.flush();
+        self.save();
+        self.send_save();
+        self.saver.flush();
+        for failure in self.saver.failures() {
+            self.note(failure, theme::alert());
         }
     }
 
@@ -6267,6 +6327,22 @@ fn fetch_row(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        // Closed here rather than left to the drop, so the log says how long
+        // the set was and where it went, the same as pressing stop.
+        self.stop_recording();
+        self.save_now();
+        self.save_review();
+    }
+}
+
+impl App {
+    /// One frame of the whole window. Apart from `update` so that a test can
+    /// drive the window entire, which needs no `eframe::Frame`.
+    fn frame(&mut self, ctx: &egui::Context) {
         self.wake_from(ctx);
         theme::help_delay(ctx, self.config.help_delay_ms);
         self.collect();
@@ -6408,14 +6484,7 @@ impl eframe::App for App {
         self.apply_pending(ctx);
         self.flush_retags();
         self.save_review_if_changed();
-    }
-
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        // Closed here rather than left to the drop, so the log says how long
-        // the set was and where it went, the same as pressing stop.
-        self.stop_recording();
-        self.save();
-        self.save_review();
+        self.send_save();
     }
 }
 
@@ -6925,6 +6994,8 @@ impl App {
         }
         let ctx = ctx.clone();
         self.wake = Arc::new(move || ctx.request_repaint());
+        self.saver.wake_with(self.wake.clone());
+        self.probe.wake_with(self.wake.clone());
         self.wake_installed = true;
     }
 
@@ -7062,20 +7133,26 @@ impl App {
     ///
     /// A drive is copied once per state. Plugging the same unchanged stick in
     /// again is not an event; writing to it and plugging it in again is.
+    /// What the drive watcher last found, acted on: a history read off any
+    /// drive that has played since, and a copy kept of any that has changed.
+    ///
+    /// The looking happens on a thread of its own (see `watch.rs`); this only
+    /// decides, which needs no disk until there is a copy to make.
     fn look_for_drives(&mut self) {
-        const EVERY: std::time::Duration = std::time::Duration::from_secs(4);
+        // Walked only when a copy could be made of it, as before: while a job
+        // runs it is probably writing to the very drive being walked.
+        let listings = self.config.keep_drives && !self.running();
+        let watch = self.drive_watch.get_or_insert_with(|| {
+            let watch = crate::watch::Watch::start();
+            watch.wake_with(self.wake.clone());
+            watch
+        });
+        watch.want_listings(listings);
+        let Some(found) = watch.newest() else { return };
 
-        if self.looked_for_drives.is_some_and(|at| at.elapsed() < EVERY) {
-            return;
-        }
-        self.looked_for_drives = Some(std::time::Instant::now());
-
-        for root in crate::backup::volumes() {
-            if !crate::backup::is_a_player_drive(&root) {
-                continue;
-            }
+        for crate::watch::Found { root, stamp, listing } in found {
             let name = drive_name(&root, "");
-            if let Some(stamp) = crate::history::stamp(&root) {
+            if let Some(stamp) = stamp {
                 if self.history_read.get(&name) != Some(&stamp) {
                     crate::debug!("reading what was played off {name}");
                     self.history_read.insert(name.clone(), stamp);
@@ -7090,10 +7167,7 @@ impl App {
             if !self.config.keep_drives || self.running() {
                 continue;
             }
-            let listing = crate::backup::listing(&root);
-            if listing.is_empty() {
-                continue;
-            }
+            let Some(listing) = listing.filter(|listing| !listing.is_empty()) else { continue };
             let state = crate::backup::digest(&listing);
 
             match worth_keeping(self.kept_drives.get(&name), &state) {
@@ -7473,12 +7547,7 @@ impl App {
         // that never appears because nothing has been hashed yet is a feature
         // with no way in, which is worse — that is the case the question mark
         // is for.
-        let copies: usize = self
-            .library
-            .duplicate_groups(&self.config.library_path)
-            .iter()
-            .map(|group| group.rest.len())
-            .sum();
+        let copies = self.library.duplicate_count();
         let unchecked = self.library.unhashed().len();
         if copies > 0 || unchecked > 0 {
             ui.horizontal(|ui| {
@@ -7854,10 +7923,16 @@ impl App {
         // into its own window, the space it was holding belongs to the list.
         let reserve = if sharing { self.prep_height } else { 0.0 };
         let list_height = (ui.available_height() - reserve).max(120.0);
-        egui::ScrollArea::vertical()
-            .max_height(list_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.rows_table(ui, &widths));
+        // Only the rows in view are laid out. Every row is the same height, so
+        // the scroll area can work out which those are and stand empty space
+        // in for the rest — at 8,700 tracks, drawing every row was most of
+        // every frame, whether or not anything had changed.
+        egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, false]).show_rows(
+            ui,
+            rows::ROW_HEIGHT,
+            self.rows.len(),
+            |ui, showing| self.rows_table(ui, &widths, showing),
+        );
 
         ui.add_space(6.0);
         self.actions(ui);
@@ -8336,7 +8411,7 @@ impl App {
         widths
     }
 
-    fn rows_table(&mut self, ui: &mut Ui, widths: &rows::Widths) {
+    fn rows_table(&mut self, ui: &mut Ui, widths: &rows::Widths, showing: std::ops::Range<usize>) {
         // Gathered once rather than per row: the menu names the same playlists
         // whichever line it was opened on, and the index it reports back is
         // into this.
@@ -8348,8 +8423,8 @@ impl App {
             true => self
                 .rows
                 .iter()
-                .filter(|row| !row.indented() && self.marked.contains(&row.track.id))
-                .map(|row| row.track.id)
+                .filter(|row| !row.indented() && self.marked.contains(&row.id))
+                .map(|row| row.id)
                 .collect(),
             false => Vec::new(),
         };
@@ -8359,29 +8434,33 @@ impl App {
             .filter(|player| player.is_playing())
             .and_then(|player| player.loaded());
         let mut hit = None;
-        for line in &self.rows {
+        for line in &self.rows[showing] {
+            let Some(track) = line.track(&self.library) else { continue };
             // Marked rows read as chosen; the focused one is what the
             // inspector is showing, and is marked too.
-            let selected =
-                self.marked.contains(&line.track.id) || Some(line.track.id) == self.selected;
+            let selected = self.marked.contains(&line.id) || Some(line.id) == self.selected;
             // Grabbing a row that is part of the selection carries all of it;
             // grabbing one outside carries only that one, which is what a
             // drag starting somewhere else means.
-            let carrying: Vec<u32> = match self.marked.contains(&line.track.id) {
+            let carrying: Vec<u32> = match self.marked.contains(&line.id) {
                 true => chosen.clone(),
-                false => vec![line.track.id],
+                false => vec![line.id],
             };
             let menu = rows::Menu {
-                in_library: self.config.holds(&line.track.path),
-                playing: playing == Some(line.track.id),
+                // Unknown for a frame or two, the first time a row is drawn;
+                // nothing is offered to be copied in until it is known.
+                in_library: self
+                    .probe
+                    .fact(&track.path, &self.config)
+                    .is_none_or(|fact| fact.in_library),
+                playing: playing == Some(line.id),
                 in_playlist: self.view == View::Playlist,
                 playlists: &playlist_names,
                 dragging: &carrying,
             };
-            let drawn =
-                rows::row(ui, &line.track, line.branch, line.position, selected, widths, menu);
+            let drawn = rows::row(ui, track, line.branch, line.position, selected, widths, menu);
             if let Some(what) = drawn {
-                hit = Some((line.track.id, what));
+                hit = Some((line.id, what));
             }
         }
         if let Some((id, what)) = hit {
@@ -8662,7 +8741,9 @@ impl App {
             // a button greyed out for the length of a stem render was a track
             // nobody could do anything with for the length of a stem render.
             let behind = self.runner.as_ref().map(|runner| runner.name);
-            let there = track.path.exists();
+            // Taken as there until the probe has said otherwise, so a track
+            // just selected does not flash up as missing.
+            let there = self.probe.fact(&track.path, &self.config).is_none_or(|fact| fact.exists);
             let reason = (!there).then_some("the file is not where it was");
 
             let offer = |ui: &mut Ui, label: &str, hint: &str| {
@@ -9538,7 +9619,9 @@ impl App {
             // A file that has been moved or deleted since it was scanned. The
             // record can be forgotten; nothing on disk is touched either way,
             // which is why this is the one removal offered without asking.
-            if !track.path.exists() {
+            // Taken as there, and as in the library, until the probe says.
+            let fact = self.probe.fact(&track.path, &self.config);
+            if fact.is_some_and(|fact| !fact.exists) {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("{} the file is not where it was", theme::WARN))
@@ -9552,7 +9635,7 @@ impl App {
                 {
                     self.pending.push(Pending::Forget(track.id));
                 }
-            } else if !self.config.holds(&track.path) {
+            } else if fact.is_some_and(|fact| !fact.in_library) {
                 // Outside the library folder. Under the default policy this
                 // will already have been copied; this is for the tracks added
                 // before the setting was changed, and for the ones left behind
@@ -10003,7 +10086,7 @@ impl App {
                         // Selecting from the neighbours list can leave the
                         // query showing something the track is not in; the
                         // browser widens rather than the selection being lost.
-                        if !self.rows.iter().any(|row| row.track.id == id) {
+                        if !self.rows.iter().any(|row| row.id == id) {
                             self.view = View::All;
                             self.text.clear();
                         }
@@ -17326,10 +17409,10 @@ mod tests {
             app.config.separator = crate::config::Separator::Demucs;
             app.config.stem_quality = crate::config::Quality::High;
             app.config.warn_before_stems = false;
-            let weights = app.library_path.with_file_name("torch-checkpoints");
+            let weights = app.library_path().with_file_name("torch-checkpoints");
             std::fs::create_dir_all(&weights).unwrap();
             app.demucs_weights = Some(weights);
-            let path = app.library_path.with_file_name("song.flac");
+            let path = app.library_path().with_file_name("song.flac");
             std::fs::write(&path, b"not really a flac").unwrap();
             let id = app.library.add(&path);
             app.rebuild();
@@ -17423,7 +17506,7 @@ mod tests {
             // A second separation asked for meanwhile joins the question
             // rather than asking it again.
             let other = {
-                let path = app.library_path.with_file_name("other.flac");
+                let path = app.library_path().with_file_name("other.flac");
                 std::fs::write(&path, b"not really a flac").unwrap();
                 app.library.add(&path)
             };
@@ -17606,7 +17689,7 @@ mod tests {
         fn a_rekordbox_import_leaves_out_the_macos_companions_it_lists_as_tracks() {
             use booth_cli::rekordbox::master::{Collection, Track as Theirs};
             let mut app = app("rekordbox-companions");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             let real = dir.join("Sirens.flac");
             std::fs::write(&real, vec![0x66u8; 256 * 1024]).unwrap();
             let fake = dir.join("._Sirens.flac");
@@ -17685,7 +17768,7 @@ mod tests {
         fn a_cloud_upload_comes_in_from_its_original_and_a_lost_one_waits_with_its_name() {
             use booth_cli::rekordbox::master::{Collection, Source, Track};
             let mut app = app("rekordbox-cloud");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             let original = dir.join("Halcyon.wav");
             std::fs::write(&original, b"still here").unwrap();
             let cloud = |id: &str, original: &std::path::Path| Track {
@@ -17776,7 +17859,7 @@ mod tests {
         #[test]
         fn the_missing_tracks_sheet_says_where_each_was_and_puts_a_find_back() {
             let mut app = app("missing-sheet");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             let gone = app.library.add(Path::new("/Volumes/polyclef02/music/Sirens.flac"));
             let track = app.library.get_mut(gone).unwrap();
             track.artist = "Peverelist".into();
@@ -17823,7 +17906,7 @@ mod tests {
         #[test]
         fn find_missing_files_asks_only_missing_or_everything_and_looks_nowhere_until_told() {
             let mut app = app("find-missing-sheet");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             app.library.add(Path::new("/Volumes/polyclef02/music/Sirens.flac"));
             // Held, so the search waits in the queue to be read.
             let (release, held) = std::sync::mpsc::channel::<()>();
@@ -17902,7 +17985,7 @@ mod tests {
             name: &str,
         ) -> (App, PathBuf, (u32, u32), Vec<(String, crate::missing::Candidate)>) {
             let mut app = app(name);
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             let sure = app.library.add(Path::new("/old/Sirens.flac"));
             let lead = app.library.add(Path::new("/old/track03.mp3"));
             let (sure_file, lead_file) = (dir.join("Sirens.flac"), dir.join("Bar A Thym.mp3"));
@@ -17983,7 +18066,7 @@ mod tests {
         fn a_cdj_3000s_nights_each_keep_a_playlist_though_it_numbers_every_one_from_one() {
             use crate::history::{Played, Session};
             let mut app = app("history-nights");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             for id in 1..=3u32 {
                 let mut track = Track::placeholder(id);
                 track.path = dir.join(format!("track{id}.flac"));
@@ -18041,7 +18124,7 @@ mod tests {
         ) {
             use crate::history::{Played, Session};
             let mut app = app("history-dated");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             for id in 1..=4u32 {
                 let mut track = Track::placeholder(id);
                 track.path = dir.join(format!("track{id}.flac"));
@@ -18096,7 +18179,7 @@ mod tests {
         /// A real track and the `._` file macOS left beside it, both in the
         /// collection as they would be after some way in that let it past.
         fn with_a_companion(app: &mut App, name: &str) -> (u32, u32) {
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             let real = dir.join(name);
             std::fs::write(&real, vec![0x66u8; 256 * 1024]).unwrap();
             let fake = dir.join(format!("._{name}"));
@@ -18120,19 +18203,20 @@ mod tests {
             let (real, fake) = with_a_companion(&mut app, "Listed.flac");
             app.rebuild();
 
-            let rows: Vec<u32> = app.rows.iter().map(|row| row.track.id).collect();
+            let rows: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
             assert_eq!(rows, [real]);
             assert!(app.library.get(fake).is_none(), "still in the collection");
             assert!(logged("took ._Listed.flac out of the collection while browsing"));
             // And it stays out: the collection on disk is the one without it.
-            let saved = Library::load(&app.library_path).unwrap();
+            app.save_now();
+            let saved = Library::load(app.library_path()).unwrap();
             assert!(saved.get(fake).is_none(), "the collection was not saved without it");
         }
 
         #[test]
         fn a_companion_in_the_library_folder_is_deleted_as_well_as_forgotten() {
             let mut app = app("companion-library");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             app.config.library_path = dir.clone();
             let (real, fake) = with_a_companion(&mut app, "Deleted.flac");
             app.rebuild();
@@ -18149,7 +18233,7 @@ mod tests {
         #[test]
         fn a_companion_outside_the_library_folder_and_off_any_drive_stays_on_disk() {
             let mut app = app("companion-elsewhere");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             // The library folder somewhere else, and this folder on no drive.
             app.config.library_path = dir.join("Library");
             let (_, fake) = with_a_companion(&mut app, "Kept.flac");
@@ -18173,12 +18257,12 @@ mod tests {
         #[test]
         fn a_real_track_whose_name_starts_like_a_companion_is_listed_as_ever() {
             let mut app = app("companion-lookalike");
-            let dir = app.library_path.parent().unwrap().to_path_buf();
+            let dir = app.library_path().parent().unwrap().to_path_buf();
             let real = dir.join("._Intro.flac");
             std::fs::write(&real, vec![0x66u8; 256 * 1024]).unwrap();
             let id = app.library.add(&real);
             app.rebuild();
-            assert_eq!(app.rows.iter().map(|row| row.track.id).collect::<Vec<_>>(), [id]);
+            assert_eq!(app.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
         }
 
         /// The two workers: the long work, and what the window is waiting on.
@@ -18360,7 +18444,7 @@ mod tests {
                 };
 
                 let mut app = app("lanes-stems-measured");
-                let folder = app.library_path.parent().unwrap().join("stems");
+                let folder = app.library_path().parent().unwrap().join("stems");
                 // Once to warm up: the first read of a file is the disk's
                 // time, not the decoder's.
                 decode(&mut app);
@@ -18688,7 +18772,7 @@ mod tests {
             /// with a missing file is deliberately not drawn.
             fn with_a_kit(name: &str) -> (App, u32) {
                 let mut app = app(name);
-                let dir = app.library_path.parent().unwrap().to_path_buf();
+                let dir = app.library_path().parent().unwrap().to_path_buf();
                 let mix = dir.join("Sirens.flac");
                 std::fs::write(&mix, b"a mix").unwrap();
 
@@ -19191,7 +19275,7 @@ mod tests {
                 let mut app = app(name);
                 // A real file: everything that spends minutes on a track
                 // checks first that it is still where the collection says.
-                let path = app.library_path.with_file_name("track.flac");
+                let path = app.library_path().with_file_name("track.flac");
                 std::fs::write(&path, b"not really a flac").unwrap();
 
                 // A recogniser, as far as these tests are concerned. Whether
@@ -19556,7 +19640,7 @@ mod tests {
             #[test]
             fn analysing_a_track_with_a_kit_hands_the_analysis_its_drum_stem() {
                 let (mut app, id) = sung("analyse-with-drums", &[]);
-                let drums = app.library_path.with_file_name("track (drums).mp3");
+                let drums = app.library_path().with_file_name("track (drums).mp3");
                 std::fs::write(&drums, b"a stem").unwrap();
                 app.library.get_mut(id).unwrap().stems.drums = Some(drums.clone());
                 // Held, so that the analysis waits in the queue to be read.
@@ -19663,7 +19747,7 @@ mod tests {
                 // track in it without the word "stems" appearing anywhere.
                 let (mut app, first) = sung("batch-one", &[]);
                 let second = {
-                    let path = app.library_path.with_file_name("second.flac");
+                    let path = app.library_path().with_file_name("second.flac");
                     std::fs::write(&path, b"not really a flac").unwrap();
                     app.library.add(&path)
                 };
@@ -19685,7 +19769,7 @@ mod tests {
                 // Cues bought the same minutes again.
                 let (mut app, id) = sung("instrumental", &[]);
                 app.library.get_mut(id).unwrap().stems.vocals =
-                    Some(app.library_path.with_file_name("track-vocals.wav"));
+                    Some(app.library_path().with_file_name("track-vocals.wav"));
                 app.library.get_mut(id).unwrap().instrumental = true;
                 app.rebuild();
 
@@ -19704,7 +19788,7 @@ mod tests {
                 // out instead is a stem render and a pass through Whisper.
                 let mut app = app("named-instrumental");
                 let path =
-                    app.library_path.with_file_name("Falco - Der Kommissar (Instrumental).flac");
+                    app.library_path().with_file_name("Falco - Der Kommissar (Instrumental).flac");
                 std::fs::write(&path, b"not really a flac").unwrap();
                 let id = app.library.add(&path);
                 app.rebuild();
@@ -19723,7 +19807,7 @@ mod tests {
                 // carrying cannot say.
                 let (mut app, id) = sung("re-read", &[(40_100, "get down")]);
                 app.library.get_mut(id).unwrap().stems.vocals =
-                    Some(app.library_path.with_file_name("track-vocals.wav"));
+                    Some(app.library_path().with_file_name("track-vocals.wav"));
                 app.rebuild();
 
                 app.precise_cue_tracks(&[id], false);
@@ -19761,7 +19845,7 @@ mod tests {
             fn the_warning_can_be_turned_off_and_then_the_batch_just_runs() {
                 let (mut app, first) = sung("unasked", &[]);
                 let second = {
-                    let path = app.library_path.with_file_name("second.flac");
+                    let path = app.library_path().with_file_name("second.flac");
                     std::fs::write(&path, b"not really a flac").unwrap();
                     app.library.add(&path)
                 };
@@ -22305,7 +22389,7 @@ mod tests {
             let mut app = app("stems-sheet");
             let mut ids = Vec::new();
             for name in ["one.flac", "two.flac"] {
-                let path = app.library_path.with_file_name(name);
+                let path = app.library_path().with_file_name(name);
                 std::fs::write(&path, b"not really a flac").unwrap();
                 let id = app.library.add(&path);
                 app.library.get_mut(id).unwrap().duration_secs = 300.0;
@@ -22506,7 +22590,10 @@ mod tests {
                         edge.note(in_a_panel(ui, SHORT_PANEL, |ui| app.sidebar(ui)).bottom());
                         ui.vertical(|ui| {
                             let widths = rows::Layout::default().widths(ui.available_width());
-                            app.rows_table(ui, &widths)
+                            {
+                                let all = 0..app.rows.len();
+                                app.rows_table(ui, &widths, all)
+                            }
                         });
                     });
                     let ctx = ui.ctx().clone();
@@ -22564,7 +22651,10 @@ mod tests {
                         in_a_panel(ui, PANEL, |ui| app.sidebar(ui));
                         ui.vertical(|ui| {
                             let widths = rows::Layout::default().widths(ui.available_width());
-                            app.rows_table(ui, &widths)
+                            {
+                                let all = 0..app.rows.len();
+                                app.rows_table(ui, &widths, all)
+                            }
                         });
                     });
                     // As the window does: the panels ask, and what they asked
@@ -22602,15 +22692,15 @@ mod tests {
         fn chosen(app: &App) -> Vec<u32> {
             app.rows
                 .iter()
-                .filter(|row| !row.indented() && app.marked.contains(&row.track.id))
-                .map(|row| row.track.id)
+                .filter(|row| !row.indented() && app.marked.contains(&row.id))
+                .map(|row| row.id)
                 .collect()
         }
 
         #[test]
         fn shift_and_an_arrow_takes_a_run_of_rows() {
             let mut app = listing("arrows", 5);
-            let ids: Vec<u32> = app.rows.iter().map(|row| row.track.id).collect();
+            let ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
 
             // A rebuilt list already has its first row under the cursor, so
             // one press down is the second row.
@@ -22634,7 +22724,7 @@ mod tests {
         #[test]
         fn a_range_reads_the_same_drawn_upwards() {
             let mut app = listing("upwards", 5);
-            let ids: Vec<u32> = app.rows.iter().map(|row| row.track.id).collect();
+            let ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
 
             app.selected = Some(ids[3]);
             app.mark_only(ids[3]);
@@ -22645,7 +22735,7 @@ mod tests {
         #[test]
         fn an_action_takes_the_selection_when_there_is_one() {
             let mut app = listing("acting", 5);
-            let ids: Vec<u32> = app.rows.iter().map(|row| row.track.id).collect();
+            let ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
 
             // Nothing chosen: everything showing.
             assert_eq!(app.acting_on(|_| true).len(), 5);
@@ -22690,10 +22780,35 @@ mod tests {
                 header,
                 "the header moved when the list was scrolled"
             );
+            // Scrolled far enough, the first row is not drawn at all: only the
+            // rows in view are.
             assert!(
-                harness.get_by_label("Peverelist — Track 0").rect().top() < row_before.top(),
+                harness
+                    .query_by_label("Peverelist — Track 0")
+                    .is_none_or(|row| row.rect().top() < row_before.top()),
                 "the list did not scroll, so this proves nothing"
             );
+        }
+
+        #[test]
+        fn only_the_rows_in_view_are_drawn_however_long_the_list() {
+            // Drawing every row every frame was most of the cost of a frame at
+            // the size of a real collection, so a row out of sight must cost
+            // nothing — and the rows in sight must still be there to click.
+            let mut app = app("in-view");
+            for n in 0..2_000 {
+                let id = app.library.add(&std::path::PathBuf::from(format!("/music/{n}.flac")));
+                let track = app.library.get_mut(id).unwrap();
+                track.artist = "Peverelist".into();
+                track.title = format!("Track {n:04}");
+            }
+            app.rebuild();
+
+            let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.browser(ui), app);
+            harness.run();
+            harness.get_by_label("Peverelist — Track 0000");
+            assert!(harness.query_by_label("Peverelist — Track 1999").is_none());
+            assert!(harness.query_all_by_label_contains("Peverelist — Track").count() < 100);
         }
 
         #[test]
@@ -22844,7 +22959,7 @@ mod tests {
         /// them: `keys` runs before the panels, as it does in `update`.
         fn browsing(name: &str, n: u32) -> Harness<'static, App> {
             let mut app = listing(name, n);
-            app.selected = app.rows.first().map(|row| row.track.id);
+            app.selected = app.rows.first().map(|row| row.id);
             browse(app)
         }
 
@@ -22885,11 +23000,7 @@ mod tests {
         /// The rows the window would act on, in list order.
         fn picked(harness: &Harness<'_, App>) -> Vec<u32> {
             let app = harness.state();
-            app.rows
-                .iter()
-                .filter(|row| app.marked.contains(&row.track.id))
-                .map(|row| row.track.id)
-                .collect()
+            app.rows.iter().filter(|row| app.marked.contains(&row.id)).map(|row| row.id).collect()
         }
 
         #[test]
@@ -22901,7 +23012,7 @@ mod tests {
             harness.state_mut().text = "Track 1".into();
             harness.state_mut().rebuild();
             harness.run();
-            let showing: Vec<u32> = harness.state().rows.iter().map(|row| row.track.id).collect();
+            let showing: Vec<u32> = harness.state().rows.iter().map(|row| row.id).collect();
             assert!(
                 showing.len() < 12 && !showing.is_empty(),
                 "the query did not narrow anything, so this proves nothing"
@@ -22919,7 +23030,7 @@ mod tests {
         #[test]
         fn shift_and_the_arrow_keys_grow_the_selection_from_where_the_cursor_was() {
             let mut harness = browsing("shift arrows", 6);
-            let ids: Vec<u32> = harness.state().rows.iter().map(|row| row.track.id).collect();
+            let ids: Vec<u32> = harness.state().rows.iter().map(|row| row.id).collect();
 
             for _ in 0..3 {
                 press(&mut harness, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
@@ -22939,7 +23050,7 @@ mod tests {
         #[test]
         fn shift_clicking_a_row_takes_everything_between() {
             let mut harness = browsing("shift click", 6);
-            let ids: Vec<u32> = harness.state().rows.iter().map(|row| row.track.id).collect();
+            let ids: Vec<u32> = harness.state().rows.iter().map(|row| row.id).collect();
 
             let row = |harness: &Harness<'_, App>, at: usize| {
                 harness.get_by_label_contains(&format!("Track {:02}", at + 1)).rect().center()
@@ -22986,7 +23097,7 @@ mod tests {
             // grid. A section that starts three beats into a bar is a section
             // in the wrong place however carefully it was dragged.
             let mut app = listing("phrase edit", 1);
-            let id = app.rows[0].track.id;
+            let id = app.rows[0].id;
             {
                 let track = app.library.get_mut(id).unwrap();
                 track.duration_secs = 120.0;
@@ -23083,7 +23194,7 @@ mod tests {
             /// there.
             fn with_a_kit(name: &str) -> (App, u32, u32) {
                 let mut app = listing(name, 2);
-                let (first, id) = (app.rows[0].track.id, app.rows[1].track.id);
+                let (first, id) = (app.rows[0].id, app.rows[1].id);
                 let kit = &mut app.library.get_mut(id).unwrap().stems;
                 kit.vocals = Some("/stems/2-vocals.mp3".into());
                 kit.drums = Some("/stems/2-drums.mp3".into());
@@ -23095,7 +23206,7 @@ mod tests {
             }
 
             fn listed(app: &App) -> Vec<(u32, Branch)> {
-                app.rows.iter().map(|row| (row.track.id, row.branch)).collect()
+                app.rows.iter().map(|row| (row.id, row.branch)).collect()
             }
 
             #[test]
@@ -23222,7 +23333,7 @@ mod tests {
             // cursor, and what that does to the position is decided in one
             // place whether it came from the pointer or the arrow keys.
             let mut app = listing("stem switch", 2);
-            let ids: Vec<u32> = app.rows.iter().map(|row| row.track.id).collect();
+            let ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
             app.selected = Some(ids[0]);
             app.playhead_ms = Some(40_000);
 
@@ -23466,7 +23577,7 @@ mod tests {
             // The point of popping one out: the space it was taking goes to
             // what is left, rather than the same thing being drawn twice.
             let mut app = listing("popping", 4);
-            app.selected = app.rows.first().map(|row| row.track.id);
+            app.selected = app.rows.first().map(|row| row.id);
             let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.centre(ui), app);
             harness.run();
             assert!(harness.query_by_label("columns").is_some(), "the list was never there");
@@ -23490,7 +23601,7 @@ mod tests {
             // An empty rectangle says neither what is missing nor how to get
             // it back, and both halves of the middle can be out at once.
             let mut app = listing("both out", 4);
-            app.selected = app.rows.first().map(|row| row.track.id);
+            app.selected = app.rows.first().map(|row| row.id);
             app.set_out(Pane::Browser, true);
             app.set_out(Pane::Prep, true);
 
@@ -23544,7 +23655,7 @@ mod tests {
             // an immediate viewport's contents in the context it was asked
             // from, which is exactly the callback the real one runs.
             let mut app = listing("its own window", 3);
-            app.selected = app.rows.first().map(|row| row.track.id);
+            app.selected = app.rows.first().map(|row| row.id);
             app.set_out(Pane::Inspector, true);
 
             let mut harness = Harness::new_state(
@@ -23572,7 +23683,7 @@ mod tests {
             // Cheap to get wrong and invisible until somebody pops that one.
             for pane in Pane::ALL {
                 let mut app = listing("alone", 3);
-                app.selected = app.rows.first().map(|row| row.track.id);
+                app.selected = app.rows.first().map(|row| row.id);
                 let mut harness =
                     Harness::new_ui_state(move |ui, app: &mut App| app.pane(ui, pane), app);
                 harness.run();
@@ -24089,7 +24200,7 @@ mod tests {
             let mut app = app("record-unplugged");
             app.config.recording.device = Some("coreaudio:AppleUSBAudioEngine:nothing".into());
             app.config.recording.device_name = Some("A Mixer Nobody Plugged In".into());
-            app.config.recording.folder = app.library_path.parent().unwrap().join("Recordings");
+            app.config.recording.folder = app.library_path().parent().unwrap().join("Recordings");
             let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.dock(ui), app);
             harness.run();
             harness.get_by_label(&theme::label_text("Rec")).click();
@@ -24108,7 +24219,7 @@ mod tests {
         /// player saved, with the tempo range at Wide.
         fn stick_with_saved_settings(app: &mut App, name: &str) -> PathBuf {
             use booth_cli::export::settings::{File, Kind};
-            let stick = app.library_path.parent().unwrap().join(name);
+            let stick = app.library_path().parent().unwrap().join(name);
             std::fs::create_dir_all(stick.join("PIONEER")).unwrap();
             let mut saved = File::rekordbox(Kind::Player);
             saved.set(36, 0x83);
@@ -24149,7 +24260,8 @@ mod tests {
             harness.get_by_label("rekordbox's").click();
             harness.run();
             assert_eq!(harness.state().library.settings, Some(Settings::rekordbox()));
-            let saved = Library::load(&harness.state().library_path).unwrap();
+            harness.state_mut().save_now();
+            let saved = Library::load(harness.state().library_path()).unwrap();
             assert_eq!(saved.settings, Some(Settings::rekordbox()), "it was not saved");
         }
 
@@ -25006,7 +25118,7 @@ mod tests {
             app.rebuild();
 
             let showing: Vec<u32> =
-                app.rows.iter().filter(|row| !row.indented()).map(|row| row.track.id).collect();
+                app.rows.iter().filter(|row| !row.indented()).map(|row| row.id).collect();
             assert_eq!(showing, ids, "the list showed fewer than the count did");
         }
 
@@ -25034,7 +25146,7 @@ mod tests {
             }
 
             let showing: Vec<u32> =
-                app.rows.iter().filter(|row| !row.indented()).map(|row| row.track.id).collect();
+                app.rows.iter().filter(|row| !row.indented()).map(|row| row.id).collect();
             assert_eq!(showing.len(), 3, "the list did not follow the drops: {showing:?}");
             assert_eq!(showing, ids);
         }
@@ -25060,7 +25172,7 @@ mod tests {
                 app.add_tracks_to_playlist(&ids, name);
             }
             let listed = |app: &App| -> Vec<u32> {
-                app.rows.iter().filter(|row| !row.indented()).map(|row| row.track.id).collect()
+                app.rows.iter().filter(|row| !row.indented()).map(|row| row.id).collect()
             };
             let by_artist = [ids[1], ids[2], ids[0]];
 
@@ -25517,6 +25629,167 @@ mod tests {
                 phase < 1.0 || period - phase < 1.0,
                 "beat at {beat} is off the grid by {phase} ms"
             );
+        }
+    }
+
+    /// How long the whole window takes to draw a frame at the size of a real
+    /// collection: 8,700 tracks, the count of the rekordbox library Booth was
+    /// built against, with cues, phrases and playlists like an import gives.
+    ///
+    /// Ignored because it is a measurement rather than a check — a time on one
+    /// machine is not a pass or a fail on another. Run it on purpose:
+    /// `cargo test --release -p booth --lib frame_time -- --ignored --nocapture`.
+    mod staying_responsive {
+        use super::*;
+        use egui_kittest::Harness;
+
+        pub(super) fn big_library(count: u32) -> Library {
+            let mut library = Library::new();
+            let genres =
+                ["Tech House", "Deep House", "Techno", "Disco", "Drum n Bass", "Goa Trance"];
+            for id in 1..=count {
+                let mut track = Track::placeholder(id);
+                track.path = PathBuf::from(format!(
+                    "/Users/someone/Music/Artist {}/Album {}/{id:05} Title {id}.mp3",
+                    id % 900,
+                    id % 2_000
+                ));
+                track.artist = format!("Artist {}", id % 900);
+                track.title = format!("Title number {id}");
+                track.album = format!("Album {}", id % 2_000);
+                track.format = "mp3".into();
+                track.duration_secs = 300.0 + f64::from(id % 120);
+                track.bitrate_kbps = 320;
+                track.sample_rate = 44_100;
+                track.channels = 2;
+                track.bytes = 12_000_000;
+                track.bpm = 118.0 + f64::from(id % 20);
+                track.has_grid = true;
+                track.grid_confidence = 3.0;
+                track.key = format!("{}A", 1 + id % 12);
+                track.energy = (1 + id % 5) as u8;
+                track.genre = genres[id as usize % genres.len()].into();
+                track.beats = 600;
+                track.file_hash = format!("{id:032x}");
+                track.audio_hash = format!("{:032x}", id * 7);
+                track.phrases = (0..8)
+                    .map(|n| crate::library::Phrase {
+                        start_ms: n * 32_000,
+                        end_ms: (n + 1) * 32_000,
+                        kind: "build".into(),
+                    })
+                    .collect();
+                track.cues = (0..12)
+                    .map(|n| CueMark {
+                        letter: if n < 8 { n as u8 + 1 } else { 0 },
+                        time_ms: n * 16_000,
+                        label: String::new(),
+                        color: [200, 40, 40],
+                        loop_end_ms: None,
+                    })
+                    .collect();
+                library.tracks.push(track);
+            }
+            for n in 0..400u32 {
+                library.playlists.push(crate::library::Playlist {
+                    name: format!("Playlist {n}"),
+                    folder: format!("Folder {}", n % 20),
+                    tracks: (0..40).map(|k| 1 + (n * 37 + k * 13) % count).collect(),
+                });
+            }
+            library
+        }
+
+        fn big_app(name: &str) -> App {
+            let dir = std::env::temp_dir().join(format!("booth-big-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            App::assemble(
+                big_library(8_700),
+                dir.join("library.json"),
+                Config::default(),
+                dir.join("config.json"),
+                String::new(),
+            )
+        }
+
+        fn report(what: &str, times: &mut [std::time::Duration]) {
+            times.sort();
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1_000.0;
+            println!(
+                "{what:<34} median {:>7.2} ms   p90 {:>7.2} ms   worst {:>7.2} ms",
+                ms(times[times.len() / 2]),
+                ms(times[times.len() * 9 / 10]),
+                ms(times[times.len() - 1])
+            );
+        }
+
+        /// `poke` runs inside the timed part, because what it stands for — a
+        /// key pressed, a result arriving — is work the frame pays for.
+        fn time_frames(what: &str, app: App, poke: impl Fn(&mut App)) {
+            // `BOOTH_FRAMES=idle` times only the cases whose name has that in
+            // it, for running one under a profiler.
+            if std::env::var("BOOTH_FRAMES").is_ok_and(|only| !what.contains(&only)) {
+                return;
+            }
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1_240.0, 780.0))
+                .build_state(|ctx, app: &mut App| app.frame(ctx), app);
+            // Settling frames first: the first few lay out fonts and panels.
+            for _ in 0..5 {
+                harness.step();
+            }
+            let mut times = Vec::new();
+            for _ in 0..40 {
+                let started = std::time::Instant::now();
+                poke(harness.state_mut());
+                harness.step();
+                times.push(started.elapsed());
+            }
+            report(what, &mut times);
+        }
+
+        #[test]
+        #[ignore]
+        fn piece_time() {
+            let mut app = big_app("pieces");
+            let time = |what: &str, f: &mut dyn FnMut()| {
+                let mut times: Vec<std::time::Duration> = (0..20)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        f();
+                        started.elapsed()
+                    })
+                    .collect();
+                report(what, &mut times);
+            };
+            time("rebuild", &mut || app.rebuild());
+            time("replan", &mut || app.replan());
+            time("library clone", &mut || drop(std::hint::black_box(app.library.clone())));
+        }
+
+        #[test]
+        #[ignore]
+        fn frame_time() {
+            time_frames("idle, all tracks", big_app("idle"), |_| {});
+            time_frames("one track selected", big_app("selected"), |app| {
+                if app.selected.is_none() {
+                    app.selected = Some(1);
+                }
+            });
+            time_frames("typing in the search box", big_app("typing"), |app| {
+                app.text = if app.text.len() > 6 { String::new() } else { app.text.clone() + "1" };
+                app.rebuild();
+            });
+            time_frames("saving after an edit", big_app("save"), |app| {
+                app.library.tracks[0].title.push('x');
+                app.pending_save = true;
+            });
+            time_frames("an analysed track arriving", big_app("analysed"), |app| {
+                app.library.tracks[0].bpm += 0.01;
+                app.save();
+                app.rebuild();
+            });
         }
     }
 }
