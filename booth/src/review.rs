@@ -37,6 +37,12 @@ pub enum Kind {
     Naming,
     /// A copier's file name that could go back to the original.
     Rename,
+    /// A file found for a track whose file is missing. Asked about in
+    /// Missing tracks rather than here, where the drive to plug in and the
+    /// other finds for the same record are beside it; a kind of its own so
+    /// that it has a threshold, and so that what one relinks is written down
+    /// with the rest of what was done without asking.
+    Relink,
 }
 
 /// Where answering yes to a question changes something.
@@ -77,7 +83,8 @@ impl Lands {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Match, Kind::Genre, Kind::Words, Kind::Naming, Kind::Rename];
+    pub const ALL: [Kind; 6] =
+        [Kind::Match, Kind::Genre, Kind::Words, Kind::Naming, Kind::Rename, Kind::Relink];
 
     /// What a group of them is called in the inbox.
     pub fn plural(self) -> &'static str {
@@ -87,6 +94,7 @@ impl Kind {
             Kind::Words => "Lyrics",
             Kind::Naming => "Tag writes",
             Kind::Rename => "Renames",
+            Kind::Relink => "Missing files",
         }
     }
 
@@ -98,6 +106,7 @@ impl Kind {
             Kind::Words => "Lyrics",
             Kind::Naming => "Tags",
             Kind::Rename => "Rename",
+            Kind::Relink => "Missing file",
         }
     }
 
@@ -108,7 +117,7 @@ impl Kind {
     /// is tidiness. Offering a threshold for either would be offering to
     /// automate a guess about nothing.
     pub fn scored(self) -> bool {
-        matches!(self, Kind::Match | Kind::Genre | Kind::Words)
+        matches!(self, Kind::Match | Kind::Genre | Kind::Words | Kind::Relink)
     }
 
     pub fn lands(self) -> Lands {
@@ -121,6 +130,8 @@ impl Kind {
             Kind::Words => Lands::CollectionAndLyricFile,
             Kind::Naming => Lands::Tags,
             Kind::Rename => Lands::FileName,
+            // Where the track's file is, which is the collection's to say.
+            Kind::Relink => Lands::Collection,
         }
     }
 }
@@ -593,7 +604,7 @@ mod tests {
     #[test]
     fn only_what_carries_evidence_can_be_given_a_threshold() {
         let scored: Vec<Kind> = Kind::ALL.into_iter().filter(|k| k.scored()).collect();
-        assert_eq!(scored, [Kind::Match, Kind::Genre, Kind::Words]);
+        assert_eq!(scored, [Kind::Match, Kind::Genre, Kind::Words, Kind::Relink]);
     }
 
     #[test]

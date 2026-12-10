@@ -180,6 +180,7 @@ impl App {
             Kind::Match => Some(self.config.autotag_score as f32),
             Kind::Genre => self.config.genre_auto,
             Kind::Words => self.config.words_auto,
+            Kind::Relink => self.config.relink_auto,
             Kind::Naming | Kind::Rename => None,
         }
     }
@@ -195,6 +196,7 @@ impl App {
             }
             Kind::Genre => self.config.genre_auto = threshold,
             Kind::Words => self.config.words_auto = threshold,
+            Kind::Relink => self.config.relink_auto = threshold,
             Kind::Naming | Kind::Rename => return,
         }
         if let Err(e) = self.config.save(&self.config_path) {
@@ -269,6 +271,8 @@ impl App {
                 let write = matches!(reply, Reply::Yes | Reply::Edit | Reply::Path);
                 self.pending.push(Pending::AnswerNaming { id, write });
             }
+            // Answered in Missing tracks, so never in the inbox to be replied to.
+            Kind::Relink => {}
             Kind::Rename => {
                 let Some(at) = self.renames.iter().position(|(i, _)| *i == id) else { return };
                 let offer = self.renames.remove(at);
@@ -630,6 +634,8 @@ impl App {
                     |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 format!("{} \u{2192} {}", name(&from), name(plain))
             }
+            // Asked about in Missing tracks, never listed here.
+            Kind::Relink => String::new(),
         }
     }
 
@@ -816,6 +822,7 @@ impl App {
                     vec![Reply::No, Reply::Yes],
                 )
             }
+            Kind::Relink => Default::default(),
         }
     }
 
@@ -954,6 +961,7 @@ impl App {
                         }
                         Kind::Genre => self.config.genre_auto = threshold,
                         Kind::Words => self.config.words_auto = threshold,
+                        Kind::Relink => self.config.relink_auto = threshold,
                         Kind::Naming | Kind::Rename => {}
                     }
                     self.review_cuts.remove(&kind);

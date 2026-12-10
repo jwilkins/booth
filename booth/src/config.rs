@@ -545,6 +545,11 @@ pub struct Config {
     /// to be taken without asking. `None`, the default, asks every time.
     #[serde(default)]
     pub words_auto: Option<f32>,
+    /// How sure a file found for a missing track has to be (see
+    /// `missing::weigh`) for the track to be pointed at it without asking.
+    /// `None`, the default, asks every time, in Missing tracks.
+    #[serde(default)]
+    pub relink_auto: Option<f32>,
     /// How much of what the collection knows reaches the files themselves.
     pub write_tags: WriteTags,
     /// The SQLCipher key rekordbox's own libraries are encrypted with.
@@ -977,6 +982,7 @@ impl Default for Config {
             autotag_score: ALWAYS_ASK,
             genre_auto: None,
             words_auto: None,
+            relink_auto: None,
             write_tags: WriteTags::default(),
             rekordbox_key: String::new(),
             onelibrary_key: String::new(),
