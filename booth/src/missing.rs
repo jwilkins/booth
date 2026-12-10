@@ -640,9 +640,25 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
     (confidence, why)
 }
 
+/// What reading a found file said, kept beside its candidate so that the
+/// log can show everything the confidence was worked out from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// The size it has now, which is the one compared.
+    pub bytes: u64,
+    /// Its own tags, where they could be read.
+    pub tags: Option<booth_cli::tag::Metadata>,
+    /// Its audio hash, where it was worth taking.
+    pub audio_hash: Option<String>,
+    pub evidence: Option<Evidence>,
+}
+
 /// Weigh each candidate again with what reading it says: its tags, and its
 /// audio hash where the track has one to compare with. `read_tags` and
 /// `hash_audio` are parameters so the tests can answer without files.
+///
+/// Returns what was read, one per candidate weighed and in the same order:
+/// fewer than the candidates if `stop` cut it short.
 ///
 /// The audio is only hashed where the name and size have not settled it,
 /// because hashing reads the whole file, and a few hundred leads on a drive
@@ -650,15 +666,19 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
 pub fn refine(
     queue: &[Missing],
     candidates: &mut [Candidate],
-    read_tags: &dyn Fn(&Path) -> Option<(String, String)>,
+    read_tags: &dyn Fn(&Path) -> Option<booth_cli::tag::Metadata>,
     hash_audio: &dyn Fn(&Path) -> Option<String>,
     stop: &dyn Fn() -> bool,
-) {
+) -> Vec<Seen> {
+    let mut seen = Vec::with_capacity(candidates.len());
     for candidate in candidates.iter_mut() {
         if stop() {
             break;
         }
-        let Some(entry) = queue.iter().find(|m| m.gap == candidate.gap) else { continue };
+        let Some(entry) = queue.iter().find(|m| m.gap == candidate.gap) else {
+            seen.push(Seen::default());
+            continue;
+        };
         let bytes = std::fs::metadata(&candidate.path).map(|m| m.len()).unwrap_or(0);
         let file = OnDisk { path: candidate.path.clone(), bytes };
         let tags = read_tags(&candidate.path);
@@ -666,10 +686,180 @@ pub fn refine(
             true => hash_audio(&candidate.path),
             false => None,
         };
-        let tags_ref = tags.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
-        let (confidence, why) = weigh(&evidence(entry, &file, tags_ref, audio.as_deref()));
+        let tags_ref = tags.as_ref().map(|t| {
+            (t.artist.as_deref().unwrap_or_default(), t.title.as_deref().unwrap_or_default())
+        });
+        let found = evidence(entry, &file, tags_ref, audio.as_deref());
+        let (confidence, why) = weigh(&found);
         candidate.confidence = confidence;
         candidate.why = why;
+        seen.push(Seen { bytes, tags, audio_hash: audio, evidence: Some(found) });
+    }
+    seen
+}
+
+/// One find as the log has it: how sure, the file found and what it says
+/// about itself, what the collection knew about the track it is for, and the
+/// evidence weighed between them, all on one line.
+///
+/// All of it, because a find that was taken or left wrongly is put right by
+/// reading why, and the why is only as good as what it was worked out from:
+/// "the same size" means little until the two sizes are side by side.
+pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
+    let opt = |s: &str| match s.trim().is_empty() {
+        true => "?".to_string(),
+        false => format!("\"{}\"", s.trim()),
+    };
+    let hash = |h: &str| match h.is_empty() {
+        true => "none".to_string(),
+        false => h.chars().take(16).collect(),
+    };
+    let mut known =
+        vec![format!("artist {}", opt(&entry.artist)), format!("title {}", opt(&entry.title))];
+    if entry.duration_secs > 0.0 {
+        let secs = entry.duration_secs.round() as u64;
+        known.push(format!("length {}:{:02}", secs / 60, secs % 60));
+    }
+    known.push(format!("was {}", entry.was));
+    if !entry.original.is_empty() {
+        known.push(format!("uploaded from {}", entry.original));
+    }
+    known.push(format!("size {}", sized(entry.bytes)));
+    known.push(format!("audio hash {}", hash(&entry.audio_hash)));
+    if entry.rating > 0 {
+        known.push(format!("{}\u{2605}", entry.rating));
+    }
+    if entry.play_count > 0 {
+        known.push(format!("{} plays", entry.play_count));
+    }
+
+    let mut found = vec![format!("size {}", sized(seen.bytes))];
+    match &seen.tags {
+        None => found.push("tags unread".to_string()),
+        Some(tags) => {
+            let fields = [
+                ("artist", &tags.artist),
+                ("title", &tags.title),
+                ("album", &tags.album),
+                ("album artist", &tags.album_artist),
+                ("date", &tags.date),
+                ("genre", &tags.genre),
+                ("recording", &tags.recording_mbid),
+            ];
+            let said: Vec<String> = fields
+                .iter()
+                .filter_map(|(name, value)| {
+                    let value = value.as_deref()?.trim();
+                    (!value.is_empty()).then(|| format!("{name} \"{value}\""))
+                })
+                .collect();
+            match said.is_empty() {
+                true => found.push("no tags".to_string()),
+                false => found.extend(said),
+            }
+            if let Some(n) = tags.track_number {
+                found.push(format!("track {n}"));
+            }
+        }
+    }
+    found.push(match &seen.audio_hash {
+        Some(h) => format!("audio hash {}", hash(h)),
+        None => "audio not hashed".to_string(),
+    });
+
+    let weighed = match &seen.evidence {
+        None => "not weighed".to_string(),
+        Some(e) => format!(
+            "same name {}, artist and title in name {}, size {:?}, same audio {}, tags {:?}, \
+             folders in common {}, same format {}",
+            yes(e.same_name),
+            yes(e.words_in_name),
+            e.size,
+            e.same_audio.map_or("unknown", yes),
+            e.tags,
+            e.folders,
+            yes(e.same_extension),
+        ),
+    };
+    format!(
+        "find {:.1}% {} | missing track: {} | found file: {} | evidence: {} | why: {}",
+        candidate.confidence * 100.0,
+        candidate.path.display(),
+        known.join(", "),
+        found.join(", "),
+        weighed,
+        candidate.why
+    )
+}
+
+fn yes(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// A size as bytes, exactly: "the same size" is a claim about bytes, and a
+/// rounded size would hide the two that differ by a tag.
+fn sized(bytes: u64) -> String {
+    match bytes {
+        0 => "unknown".to_string(),
+        n => format!("{n} bytes"),
+    }
+}
+
+/// Put the tracks with a find at the top, surest first, and leave the rest in
+/// the order they were in: a find is the one thing in the list that can be
+/// settled with a click, and the order below is what would be missed most.
+pub fn finds_first(queue: &mut [Missing], found: &HashMap<String, Candidate>) {
+    queue.sort_by(|a, b| {
+        let sure = |m: &Missing| found.get(&m.was).map(|c| c.confidence);
+        match (sure(a), sure(b)) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+}
+
+/// How many files the searches have found, kept over every search since
+/// Booth started, so a run of searches folder by folder adds up.
+///
+/// Counted by where each track was, so a file found twice by two searches is
+/// one find, and one brought back is counted once however it was.
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub found: std::collections::HashSet<String>,
+    pub back: std::collections::HashSet<String>,
+}
+
+impl Tally {
+    /// The line the results show: what has been found, what of it is back
+    /// in the collection, and how sure the finds still waiting are.
+    pub fn line(&self, waiting: &HashMap<String, Candidate>) -> String {
+        let count =
+            |pred: &dyn Fn(f32) -> bool| waiting.values().filter(|c| pred(c.confidence)).count();
+        let mut said =
+            vec![format!("{} found so far", crate::library::plural(self.found.len(), "file"))];
+        if !self.back.is_empty() {
+            said.push(format!("{} back in the collection", self.back.len()));
+        }
+        if !waiting.is_empty() {
+            let bands = [
+                (count(&|c| c >= 0.9), "90% sure or more"),
+                (count(&|c| (0.5..0.9).contains(&c)), "50 to 90%"),
+                (count(&|c| c < 0.5), "under 50%"),
+            ];
+            let bands: Vec<String> = bands
+                .iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, band)| format!("{n} {band}"))
+                .collect();
+            said.push(format!("{} waiting ({})", waiting.len(), bands.join(", ")));
+        }
+        said.join(", ")
     }
 }
 
@@ -1178,7 +1368,13 @@ mod tests {
         refine(
             &queue,
             &mut candidates,
-            &|_| Some(("B".into(), "Tune".into())),
+            &|_| {
+                Some(booth_cli::tag::Metadata {
+                    artist: Some("B".into()),
+                    title: Some("Tune".into()),
+                    ..Default::default()
+                })
+            },
             &|path| {
                 hashed.borrow_mut().push(path.to_path_buf());
                 Some("hash".into())
@@ -1188,5 +1384,83 @@ mod tests {
         assert_eq!(*hashed.borrow(), [PathBuf::from("/nowhere/B - Tune.flac")]);
         assert!(candidates[1].confidence > 0.99, "{:?}", candidates[1]);
         assert!(candidates[1].why.contains("the same audio"), "{}", candidates[1].why);
+    }
+
+    fn found(gap: u32, path: &str, confidence: f32) -> Candidate {
+        Candidate {
+            gap: Gap::Track(gap),
+            path: path.into(),
+            sure: false,
+            confidence,
+            why: String::new(),
+        }
+    }
+
+    #[test]
+    fn tracks_with_a_find_come_first_surest_first_and_the_rest_keep_their_order() {
+        let mut queue: Vec<Missing> =
+            ["/a", "/b", "/c", "/d", "/e"].iter().map(|was| gone(was, "A", "T", 0, "")).collect();
+        let finds = HashMap::from([
+            ("/d".to_string(), found(1, "/x/d", 0.4)),
+            ("/b".to_string(), found(1, "/x/b", 0.97)),
+        ]);
+        finds_first(&mut queue, &finds);
+        let order: Vec<&str> = queue.iter().map(|m| m.was.as_str()).collect();
+        assert_eq!(order, ["/b", "/d", "/a", "/c", "/e"]);
+    }
+
+    #[test]
+    fn a_find_in_the_log_carries_the_found_files_tags_and_what_the_track_was_known_by() {
+        let mut entry = gone("/old/Peverelist/Sirens.flac", "Peverelist", "Sirens", 1000, "");
+        entry.duration_secs = 372.0;
+        entry.rating = 5;
+        let file = OnDisk { path: "/Volumes/X/Peverelist/Sirens.flac".into(), bytes: 1000 };
+        let tags = booth_cli::tag::Metadata {
+            artist: Some("Peverelist".into()),
+            title: Some("Sirens".into()),
+            album: Some("Jarvik".into()),
+            genre: Some(" ".into()),
+            ..Default::default()
+        };
+        let e = evidence(&entry, &file, Some(("Peverelist", "Sirens")), None);
+        let (confidence, why) = weigh(&e);
+        let candidate =
+            Candidate { gap: entry.gap, path: file.path.clone(), sure: true, confidence, why };
+        let seen = Seen { bytes: 1000, tags: Some(tags), audio_hash: None, evidence: Some(e) };
+        let line = report(&entry, &candidate, &seen);
+        for part in [
+            "/Volumes/X/Peverelist/Sirens.flac",
+            "missing track: artist \"Peverelist\", title \"Sirens\", length 6:12",
+            "was /old/Peverelist/Sirens.flac",
+            "size 1000 bytes",
+            "album \"Jarvik\"",
+            "audio not hashed",
+            "size Same",
+            "tags Agree",
+            "folders in common 1",
+            "why: the same name",
+        ] {
+            assert!(line.contains(part), "{part:?} not in {line}");
+        }
+        assert!(!line.contains("genre"), "a blank tag is left out: {line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+    }
+
+    #[test]
+    fn the_tally_counts_a_track_found_twice_once_and_bands_what_is_still_waiting() {
+        let mut tally = Tally::default();
+        for was in ["/a", "/b", "/a", "/c"] {
+            tally.found.insert(was.into());
+        }
+        tally.back.insert("/c".into());
+        let waiting = HashMap::from([
+            ("/a".to_string(), found(1, "/x/a", 0.95)),
+            ("/b".to_string(), found(2, "/x/b", 0.3)),
+        ]);
+        assert_eq!(
+            tally.line(&waiting),
+            "3 files found so far, 1 back in the collection, 2 waiting (1 90% sure or more, \
+             1 under 50%)"
+        );
     }
 }

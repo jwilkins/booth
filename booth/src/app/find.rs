@@ -272,8 +272,10 @@ impl App {
         if found > 0 && !was_open {
             self.open_missing();
         }
+        self.find_tally.found.extend(finds.iter().map(|(was, _)| was.clone()));
         if let Some(sheet) = &mut self.missing {
             sheet.found.extend(finds);
+            crate::missing::finds_first(&mut sheet.queue, &sheet.found);
         }
         let relinked = self.relink_confident();
         let left = self.missing.as_ref().map_or(0, |sheet| sheet.found.len());
@@ -282,7 +284,7 @@ impl App {
         if !was_open && left == 0 {
             self.missing = None;
         }
-        let mut said = vec![format!("{found} found")];
+        let mut said = vec![format!("{found} found ({} so far)", self.find_tally.found.len())];
         if relinked > 0 {
             said.push(format!("{relinked} relinked without asking"));
         }

@@ -410,6 +410,9 @@ pub struct App {
     choosing_for: Option<String>,
     /// The find missing files dialog, while it is open.
     finding: Option<find::FindSheet>,
+    /// Every file the searches for missing tracks have found since Booth
+    /// started, and which of them are back in the collection.
+    find_tally: crate::missing::Tally,
     /// Set when a panel has been dragged and the new size is not written out
     /// yet. See [`App::save_layout`].
     layout_moved: bool,
@@ -1293,6 +1296,7 @@ impl App {
             missing: None,
             choosing_for: None,
             finding: None,
+            find_tally: crate::missing::Tally::default(),
             layout_moved: false,
             pending_save: false,
             pending_rebuild: false,
@@ -3141,6 +3145,7 @@ impl App {
         crate::info!("{} missing", plural(queue.len(), "track"));
         let mut sheet = self.missing.take().unwrap_or_default();
         sheet.queue = queue;
+        crate::missing::finds_first(&mut sheet.queue, &sheet.found);
         self.missing = Some(sheet);
     }
 
@@ -3151,22 +3156,27 @@ impl App {
     fn settle_missing(&mut self, finds: &[(String, PathBuf)]) {
         let here = crate::missing::Here::now();
         let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
-        let mut gaps: Vec<(crate::missing::Gap, PathBuf)> = finds
+        let mut gaps: Vec<(crate::missing::Gap, PathBuf, &String)> = finds
             .iter()
             .filter_map(|(was, path)| {
-                queue.iter().find(|m| &m.was == was).map(|m| (m.gap, path.clone()))
+                queue.iter().find(|m| &m.was == was).map(|m| (m.gap, path.clone(), was))
             })
             .collect();
         // Wanted records last and from the end, so each removal leaves the
         // places of the ones still to come where they were.
-        gaps.sort_by_key(|(gap, _)| match gap {
+        gaps.sort_by_key(|(gap, _, _)| match gap {
             crate::missing::Gap::Track(id) => (0, u64::from(*id)),
             crate::missing::Gap::Wanted(at) => (1, u64::MAX - *at as u64),
         });
         let mut settled = Vec::new();
-        for (gap, path) in gaps {
+        for (gap, path, was) in gaps {
             if let Some(id) = crate::missing::settle(&mut self.library, gap, &path) {
                 settled.push(id);
+                // Only what a search found: a file chosen by hand is not a
+                // find, and the tally is of finds.
+                if self.find_tally.found.contains(was) {
+                    self.find_tally.back.insert(was.clone());
+                }
             }
         }
         if settled.is_empty() {
@@ -3215,6 +3225,7 @@ impl App {
         let mut refresh = false;
 
         let drives = crate::missing::drives_wanted(&sheet.queue);
+        let tally = (!self.find_tally.found.is_empty()).then(|| self.find_tally.line(&sheet.found));
         let sure: Vec<(String, PathBuf)> = sheet
             .found
             .iter()
@@ -3247,7 +3258,8 @@ impl App {
                 hint(
                     ui,
                     &format!(
-                        "{} with no file on this computer, best rated and most played first.",
+                        "{} with no file on this computer: those with a find first, surest \
+                         first, then the best rated and most played.",
                         plural(sheet.queue.len(), "track")
                     ),
                 );
@@ -3310,6 +3322,9 @@ impl App {
                         refresh = true;
                     }
                 });
+                if let Some(tally) = &tally {
+                    ui.label(RichText::new(tally).color(theme::go()));
+                }
                 if let Some(looked_at) = sheet.searched {
                     hint(
                         ui,
@@ -4838,9 +4853,11 @@ impl App {
                                 .find(|m| m.gap == candidate.gap)
                                 .map(|m| m.was.clone());
                             if let Some(was) = was {
+                                self.find_tally.found.insert(was.clone());
                                 sheet.found.insert(was, candidate);
                             }
                         }
+                        crate::missing::finds_first(&mut sheet.queue, &sheet.found);
                         let found = sheet.found.len();
                         let relinked = self.relink_confident();
                         let said = format!(
