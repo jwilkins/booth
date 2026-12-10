@@ -1697,6 +1697,95 @@ pub struct Library {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wanted: Vec<crate::missing::Wanted>,
     next_id: u32,
+    /// Where each track was in `tracks` when last looked. See [`Index`].
+    #[serde(skip)]
+    index: Index,
+}
+
+/// Where each track sits in [`Library::tracks`], so [`Library::get`] is a
+/// lookup rather than a walk.
+///
+/// The window asks for tracks by id constantly — every row it draws, every
+/// count on a button — and a walk of 8,700 tracks per question is what made
+/// some of those quadratic. `tracks` is a public `Vec` changed in place all
+/// over the program, so nothing can promise to keep this in step with it.
+/// Nothing has to: every answer is checked against the track actually at that
+/// position, and a wrong or missing one falls back to the walk this replaced
+/// and rebuilds the whole index once from what the walk found. So a stale
+/// index costs one walk, as every lookup used to, and is never believed.
+///
+/// A copy of a library starts with an empty one, which is the same as stale.
+#[derive(Default)]
+struct Index(std::sync::Mutex<std::collections::HashMap<u32, usize, Ids>>);
+
+/// Hashing for track ids, which are small numbers handed out in order and
+/// chosen by nobody who could pick them to collide. The standard hasher is
+/// built to withstand keys chosen by an attacker, and at one lookup per row
+/// per frame that care was a measurable share of drawing the window.
+type Ids = std::hash::BuildHasherDefault<IdHasher>;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u32(&mut self, id: u32) {
+        // Fibonacci hashing: spreads consecutive ids across the top bits,
+        // which are the ones the table uses.
+        self.0 = u64::from(id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl Index {
+    fn position(&self, tracks: &[Track], id: u32) -> Option<usize> {
+        let mut index = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::position_in(&mut index, tracks, id)
+    }
+
+    fn position_mut(&mut self, tracks: &[Track], id: u32) -> Option<usize> {
+        let index = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        Self::position_in(index, tracks, id)
+    }
+
+    fn position_in(
+        index: &mut std::collections::HashMap<u32, usize, Ids>,
+        tracks: &[Track],
+        id: u32,
+    ) -> Option<usize> {
+        if let Some(&at) = index.get(&id) {
+            if tracks.get(at).is_some_and(|track| track.id == id) {
+                return Some(at);
+            }
+        }
+        // Not there, or not there any more. An id that is in no track at all
+        // costs the walk and leaves the index alone: rebuilding it would not
+        // make the next miss any cheaper.
+        let at = tracks.iter().position(|track| track.id == id)?;
+        index.clear();
+        index.extend(tracks.iter().enumerate().map(|(at, track)| (track.id, at)));
+        Some(at)
+    }
+}
+
+impl Clone for Index {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for Index {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Index")
+    }
 }
 
 impl Library {
@@ -1740,11 +1829,11 @@ impl Library {
     }
 
     pub fn get(&self, id: u32) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.id == id)
+        self.index.position(&self.tracks, id).map(|at| &self.tracks[at])
     }
 
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Track> {
-        self.tracks.iter_mut().find(|t| t.id == id)
+        self.index.position_mut(&self.tracks, id).map(|at| &mut self.tracks[at])
     }
 
     /// Take out the macOS `._` companions a collection holds, which one built
@@ -1789,8 +1878,13 @@ impl Library {
     ///
     /// A companion exists exactly when the files it is made of do, so there is
     /// no way for the browser to promise an acapella that is not on disk.
+    /// Whether [`Library::companions`] would make any, without making them.
+    pub fn has_companions(&self, track: &Track) -> bool {
+        track.role == Role::Track && track.stems.is_complete()
+    }
+
     pub fn companions(&self, track: &Track) -> Vec<Track> {
-        if track.role != Role::Track || !track.stems.is_complete() {
+        if !self.has_companions(track) {
             return Vec::new();
         }
         Role::PARTS
@@ -2198,8 +2292,27 @@ impl Library {
     /// `track_04 (1).flac` was made from something, and that something is the
     /// likelier original. Being inside the library folder only breaks what is
     /// left. Never the shortest path or the newest file: both are accidents.
+    /// How many copies [`Library::duplicate_groups`] would offer to fold
+    /// away — every member of every group bar its keeper — without choosing
+    /// the keepers, which is most of its cost. For the sidebar, which counts
+    /// them every frame.
+    pub fn duplicate_count(&self) -> usize {
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for track in self.tracks.iter().filter(|t| t.role == Role::Track) {
+            if !track.audio_hash.is_empty() {
+                *seen.entry(track.audio_hash.as_str()).or_default() += 1;
+            }
+        }
+        seen.values().map(|n| n - 1).sum()
+    }
+
     pub fn duplicate_groups(&self, library_path: &Path) -> Vec<Copies> {
+        // In the order each recording was first met, which is the order the
+        // groups had when this was a list searched end to end — and an index
+        // beside it, because that search made the whole thing quadratic: at
+        // 8,700 tracks it was a third of every frame the sidebar drew.
         let mut by_audio: Vec<(&str, Vec<u32>)> = Vec::new();
+        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for track in self.tracks.iter().filter(|t| t.role == Role::Track) {
             // An unreadable file has bigger problems than being a copy, and
             // one empty hash matching another would put every one of them in a
@@ -2207,9 +2320,12 @@ impl Library {
             if track.audio_hash.is_empty() {
                 continue;
             }
-            match by_audio.iter_mut().find(|(seen, _)| *seen == track.audio_hash) {
-                Some((_, ids)) => ids.push(track.id),
-                None => by_audio.push((&track.audio_hash, vec![track.id])),
+            match at.get(track.audio_hash.as_str()) {
+                Some(&n) => by_audio[n].1.push(track.id),
+                None => {
+                    at.insert(&track.audio_hash, by_audio.len());
+                    by_audio.push((&track.audio_hash, vec![track.id]));
+                }
             }
         }
 
@@ -4349,5 +4465,71 @@ mod what_the_deck_did {
 
         let kinds: Vec<&str> = track.phrases.iter().map(|p| p.kind.as_str()).collect();
         assert_eq!(kinds, vec!["intro", "outro"]);
+    }
+}
+
+#[cfg(test)]
+mod finding_a_track_by_id {
+    use super::*;
+
+    fn library(ids: &[u32]) -> Library {
+        let mut library = Library::new();
+        library.tracks.extend(ids.iter().map(|&id| Track::placeholder(id)));
+        library
+    }
+
+    #[test]
+    fn a_track_is_found_after_the_list_is_reordered_behind_the_index() {
+        let mut library = library(&[1, 2, 3, 4]);
+        assert_eq!(library.get(3).map(|t| t.id), Some(3));
+        library.tracks.reverse();
+        assert_eq!(library.get(3).map(|t| t.id), Some(3));
+        assert_eq!(library.get(1).map(|t| t.id), Some(1));
+    }
+
+    #[test]
+    fn a_removed_track_is_not_found_and_its_neighbours_still_are() {
+        let mut library = library(&[1, 2, 3, 4]);
+        assert!(library.get(4).is_some());
+        library.tracks.retain(|t| t.id != 2);
+        assert!(library.get(2).is_none());
+        assert_eq!(library.get(4).map(|t| t.id), Some(4));
+        assert_eq!(library.get_mut(3).map(|t| t.id), Some(3));
+    }
+
+    #[test]
+    fn a_track_pushed_after_the_index_was_built_is_found() {
+        let mut library = library(&[1, 2]);
+        assert!(library.get(1).is_some());
+        library.tracks.push(Track::placeholder(9));
+        assert_eq!(library.get(9).map(|t| t.id), Some(9));
+    }
+
+    #[test]
+    fn a_change_through_get_mut_is_the_one_get_sees() {
+        let mut library = library(&[5, 6, 7]);
+        library.get_mut(6).unwrap().title = "changed".into();
+        library.tracks.swap(0, 2);
+        assert_eq!(library.get(6).unwrap().title, "changed");
+        assert_eq!(library.clone().get(7).map(|t| t.id), Some(7));
+    }
+}
+
+#[cfg(test)]
+mod counting_copies {
+    use super::*;
+
+    #[test]
+    fn the_count_of_copies_is_what_the_groups_would_fold_away() {
+        let mut library = Library::new();
+        for (id, hash) in [(1, "a"), (2, "a"), (3, "a"), (4, "b"), (5, "b"), (6, "c"), (7, "")] {
+            let mut track = Track::placeholder(id);
+            track.audio_hash = hash.into();
+            library.tracks.push(track);
+        }
+        let folded: usize =
+            library.duplicate_groups(Path::new("/music")).iter().map(|g| g.rest.len()).sum();
+        assert_eq!(folded, 3);
+        assert_eq!(library.duplicate_count(), folded);
     }
 }

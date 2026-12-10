@@ -1064,7 +1064,7 @@ mod tests {
         let library = app.library.clone();
         App::assemble(
             library,
-            app.library_path.clone(),
+            app.library_path().to_path_buf(),
             app.config.clone(),
             app.config_path.clone(),
             String::new(),
