@@ -68,6 +68,11 @@ window of their own.
   without asking** is set, in Find missing files or Settings. Then the finds
   at or above it are used at once and written down with everything else done
   without asking, and the rest wait in **Missing tracks**. It starts off.
+- **Missing tracks** lists the tracks with a find first, surest first, and
+  keeps a tally of every file found since Booth started: how many are back in
+  the collection and how sure the ones still waiting are. Every find is
+  written to the log with everything it was weighed on: the found file's size,
+  tags and audio hash beside what the collection knew about the track.
 
 **Cues**
 

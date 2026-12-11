@@ -1575,16 +1575,28 @@ fn weigh_found(
     candidates: &mut [crate::missing::Candidate],
     reporter: &Channel,
 ) {
-    crate::missing::refine(
+    let seen = crate::missing::refine(
         queue,
         candidates,
-        &|path| {
-            let tags = booth_cli::tag::read_metadata(path).ok()?;
-            Some((tags.artist.unwrap_or_default(), tags.title.unwrap_or_default()))
-        },
+        &|path| booth_cli::tag::read_metadata(path).ok(),
         &|path| booth_cli::hash::audio_sha256(path).ok(),
         &|| reporter.cancelled(),
     );
+    // Every find goes in the log, surest first like the results, with all it
+    // was weighed on: here, where the tags just read are still to hand, and
+    // on this thread rather than the window's.
+    let mut lines: Vec<(f32, String)> = candidates
+        .iter()
+        .zip(&seen)
+        .filter_map(|(candidate, seen)| {
+            let entry = queue.iter().find(|m| m.gap == candidate.gap)?;
+            Some((candidate.confidence, crate::missing::report(entry, candidate, seen)))
+        })
+        .collect();
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, line) in lines {
+        crate::info!("{line}");
+    }
 }
 
 fn import(paths: &[PathBuf], recursive: bool, reporter: &Channel) -> anyhow::Result<()> {
