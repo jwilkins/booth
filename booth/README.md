@@ -274,6 +274,20 @@ its queue. The one thing held back is a stem whose kit is being rendered at that
 moment: it is not drawn or played until the kit lands, because its file is still
 being written.
 
+**How fast it has been here is measured, and the worker counts follow from
+that.** Three quick workers and two long ones are reasoned defaults; the right
+numbers depend on the machine. While Booth runs it times every frame (split by
+the part of the window that took it, and by whether background work was
+running), keeps the frames slow enough to notice with what was running at the
+time, and for every job how long it waited for a worker, how long it ran, and
+how long a track took with its queue to itself against shared. **Performance…**,
+in Settings or the list of running work, shows all of it, lets the quick and
+long counts be changed, and suggests a change with its reason when the numbers
+argue for one — two long jobs at once finishing no sooner than one after the
+other, say. A suggestion is a button; nothing changes until it is pressed. The
+numbers stay on the computer, in `performance.json` beside the settings, and
+**Copy as text** is the only way they leave it.
+
 **Hold shift and every verb on the batch strip turns round**: Analyse becomes
 Re-analyse, Identify becomes Re-identify, Stems becomes Re-stem, and Quick cues
 and Precise cues count every track showing, each acting on everything showing
