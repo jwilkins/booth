@@ -28,7 +28,7 @@ pub enum Job {
     /// Work that lasts until the test holding the other end lets it go, so a
     /// test can have a job running for as long as it needs one to be.
     #[cfg(test)]
-    Hold { lane: Lane, until: std::sync::mpsc::Receiver<()> },
+    Hold { queue: Queue, until: std::sync::mpsc::Receiver<()>, claims: Claims },
     /// Walk the paths and read what each file says about itself. Fast: no
     /// decoding beyond what the tags need.
     Import { paths: Vec<PathBuf>, recursive: bool },
@@ -65,6 +65,12 @@ pub enum Job {
     Convert(Vec<Convertible>),
     /// Bring tracks to the loudness target, however the settings say to.
     Normalize { tracks: Vec<Convertible>, how: crate::config::Normalize },
+    /// Ask the disk whether each of these files is there, for a sheet that
+    /// lists the ones that are not. A stat each: a few hundred milliseconds for
+    /// ten thousand on a local disk, and however long a drive that has gone to
+    /// sleep takes to answer, which is why it is not asked on the window's
+    /// thread when the sheet opens.
+    LookForFiles { paths: Vec<PathBuf>, wanted_by: Looking },
     /// Look on this computer for the files of missing tracks.
     SearchMissing { queue: Vec<crate::missing::Missing>, roots: Vec<PathBuf> },
     /// Look in one folder and everything under it for the files of missing
@@ -177,41 +183,291 @@ pub struct DriveHistory {
     pub key: Option<String>,
 }
 
-/// Which worker a job runs on.
+/// Which queue a job waits in, and so which workers may run it.
 ///
-/// Two, so that what is in front of somebody never waits behind what they set
-/// going. With one, a track could not be heard while its stems rendered: the
-/// decode for the deck sat in the queue behind a separation measured in
-/// minutes a track, and so did the picture of any row clicked meanwhile and
-/// the grid measured again by hand. Each lane runs one job at a time, in the
-/// order asked for, and the two run side by side.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Lane {
-    /// The long work: analysis, stems, words, tags, a sync. Minutes to hours,
-    /// reported by the queue indicator, and stoppable there.
-    Background,
+/// Four, so that what is in front of somebody never waits behind what they
+/// set going, and so that a short answer never waits behind a long one.
+///
+/// It began as one worker, and nothing could be heard while stems rendered:
+/// the decode for the deck sat behind a separation measured in minutes a
+/// track. Then two — the deck's own, and everything else — and the same thing
+/// happened one level down: a lyrics lookup that takes a second a track, or
+/// the genre of the forty tracks just imported, sat behind an analysis of the
+/// whole collection that takes all night. So the long work is split by how
+/// long each piece takes rather than by what it is for, and the queues run
+/// side by side, each with workers of its own:
+///
+/// - [`Queue::Quick`] has the most workers and the most say over the
+///   processor. Its threads keep their normal priority; the long work and the
+///   stems run at a lower one (see [`yield_to_quick_work`]), so that when both
+///   want every core the quick work gets them.
+/// - [`Queue::Long`] has a few, so that a drive being written does not hold
+///   up an analysis, and an analysis does not hold up a drive being written.
+/// - [`Queue::Stems`] has one, and nothing else runs in it. A separation is
+///   the heaviest thing Booth does, minutes a track and a model's worth of
+///   memory; two at once would be slower than one after the other, and
+///   anything sharing its queue would wait minutes for a free worker.
+///
+/// Within a queue, jobs start in the order asked for, except that one which
+/// would write a file another running job is reading (or the other way
+/// round) waits for it, and those behind it go first. See [`Claims`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Queue {
     /// What the window is waiting on to play or show one track: its decode for
     /// the deck, its picture, its stems' loudness, its grid measured again.
-    /// Seconds, and nothing that writes outside the collection's caches.
+    /// Seconds, one at a time, and nothing that writes outside the
+    /// collection's caches. Not shown by the queue indicator.
     Foreground,
+    /// Work that takes a second or so a track, or that is mostly waiting on a
+    /// server: lyrics, tags, the genre, the iTunes Store, reading what files
+    /// and drives say about themselves.
+    Quick,
+    /// Work that takes many seconds a track, or a long time in all: analysis,
+    /// conversion, words heard off a stem, a sync, a drive copied.
+    Long,
+    /// Stem separation, alone.
+    Stems,
+}
+
+impl Queue {
+    /// The queues the indicator reports, quick first: the order free workers
+    /// are handed jobs in, so the quick work always gets its pick.
+    pub const BACKGROUND: [Queue; 3] = [Queue::Quick, Queue::Long, Queue::Stems];
+
+    /// How many of its jobs may run at once.
+    ///
+    /// Picked by reasoning, not measured. Quick work is mostly decoding a
+    /// little and asking a server, so it is the server's rate rather than the
+    /// processor that holds it back, and three at once costs little. Long
+    /// work is the processor's, and every long job already spreads its tracks
+    /// across the cores (see [`Queue::threads`]); two lets a second one start
+    /// rather than wait hours, without doubling what the first was using.
+    pub fn workers(self) -> usize {
+        match self {
+            Queue::Foreground | Queue::Stems => 1,
+            Queue::Quick => 3,
+            Queue::Long => 2,
+        }
+    }
+
+    /// How many threads each of its jobs spreads its tracks over.
+    ///
+    /// A job's tracks are worked through in parallel, and every job used to
+    /// share one pool of threads for the whole program. That made a second
+    /// worker pointless: a pool works through what it already has in hand
+    /// before anything that arrives later, so a genre lookup started during
+    /// an analysis of the collection waited for the analysis to run out. Each
+    /// job now has a pool of its own, sized here. Long work splits the
+    /// processor between its workers, which keeps what it decodes at once —
+    /// whole tracks, tens of megabytes each — near what one job used to;
+    /// everything else may use every core.
+    pub fn threads(self) -> usize {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        match self {
+            Queue::Long => (cores / Queue::Long.workers()).max(1),
+            Queue::Foreground | Queue::Quick | Queue::Stems => cores,
+        }
+    }
+
+    /// Whether its threads give way to quick work.
+    fn yields(self) -> bool {
+        matches!(self, Queue::Long | Queue::Stems)
+    }
+}
+
+/// Tell the operating system that the calling thread's work can wait.
+///
+/// On macOS the thread is marked as utility work, which is what the system
+/// calls work nobody is waiting on; it keeps running, but quick work and the
+/// window go first when every core is busy. On Linux its nice value goes up,
+/// which is per-thread there. Elsewhere, nothing: the queues still keep quick
+/// work from waiting behind long work for a worker, they just cannot keep it
+/// from waiting for a core.
+pub fn yield_to_quick_work() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: changes the calling thread's own scheduling class and nothing
+    // else.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: on Linux the nice value is per-thread and `who` of 0 is the
+    // calling thread; nothing else is touched.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+/// The files a job reads and writes, so that two jobs that would trip over
+/// each other do not run at once.
+///
+/// With one worker this was never a question: a retag waited for the analysis
+/// before it, and a sync never copied a file halfway through being rewritten.
+/// With several, a job that writes a file — tags written back, loudness
+/// written in, a drive written, stems rendered — waits while another job is
+/// reading or writing that file, and so does one that would read a file being
+/// written. Two jobs that only read never wait for each other, which is most
+/// of them.
+///
+/// `*_under` are folders, for what a job reads or writes all of: a drive, the
+/// folder a copy goes into. Everything else is one file each.
+#[derive(Clone, Default, Debug)]
+pub struct Claims {
+    pub reads: std::collections::HashSet<PathBuf>,
+    pub writes: std::collections::HashSet<PathBuf>,
+    pub reads_under: Vec<PathBuf>,
+    pub writes_under: Vec<PathBuf>,
+}
+
+impl Claims {
+    fn writes_anything(&self) -> bool {
+        !self.writes.is_empty() || !self.writes_under.is_empty()
+    }
+
+    /// Whether these and `other` cannot both be held at once.
+    pub fn clash(&self, other: &Claims) -> bool {
+        // Most jobs only read, and two readers never clash: settled before
+        // anything is compared, so a queue of analyses costs nothing to sort.
+        if !self.writes_anything() && !other.writes_anything() {
+            return false;
+        }
+        self.writes_into(other) || other.writes_into(self)
+    }
+
+    /// Whether anything this writes is something `other` reads or writes.
+    fn writes_into(&self, other: &Claims) -> bool {
+        let folders = || other.reads_under.iter().chain(&other.writes_under);
+        let touched = |path: &Path| {
+            other.reads.contains(path)
+                || other.writes.contains(path)
+                || folders().any(|dir| path.starts_with(dir))
+        };
+        if self.writes.iter().any(|path| touched(path)) {
+            return true;
+        }
+        self.writes_under.iter().any(|dir| {
+            other.reads.iter().chain(&other.writes).any(|path| path.starts_with(dir))
+                || folders().any(|d| d.starts_with(dir) || dir.starts_with(d))
+        })
+    }
 }
 
 impl Job {
-    /// Which worker runs it. See [`Lane`].
+    /// Which queue it waits in. See [`Queue`].
     ///
     /// A picture is foreground when it is one row's, which is the row
     /// somebody just clicked; a batch of them is what an analysis queues for
-    /// a kit's stems, and is work like any other.
-    pub fn lane(&self) -> Lane {
+    /// a kit's stems, and is work like any other. A check of the collection is
+    /// quick when it is a stat and a tag read a file, and long when it reads
+    /// every byte.
+    pub fn queue(&self) -> Queue {
         match self {
             #[cfg(test)]
-            Job::Hold { lane, .. } => *lane,
+            Job::Hold { queue, .. } => *queue,
             Job::Decode { .. } | Job::StemEnvelopes { .. } | Job::Regrid(..) | Job::History(..) => {
-                Lane::Foreground
+                Queue::Foreground
             }
-            Job::Draw(rows) if rows.len() <= 1 => Lane::Foreground,
-            _ => Lane::Background,
+            Job::Draw(rows) if rows.len() <= 1 => Queue::Foreground,
+            Job::Separate { .. } => Queue::Stems,
+            Job::LookUpWords { .. }
+            | Job::GuessGenre { .. }
+            | Job::StoreLookup { .. }
+            | Job::Identify { .. }
+            | Job::Retag(_)
+            | Job::Import { .. }
+            | Job::Rekordbox { .. }
+            | Job::Audit { .. }
+            | Job::LookForFiles { .. }
+            | Job::Verify { deep: false, .. } => Queue::Quick,
+            Job::Analyze { .. }
+            | Job::Draw(_)
+            | Job::Adopt { .. }
+            | Job::Convert(_)
+            | Job::Normalize { .. }
+            | Job::SearchMissing { .. }
+            | Job::FindMissingIn { .. }
+            | Job::Verify { deep: true, .. }
+            | Job::Hash(_)
+            | Job::Transcribe { .. }
+            | Job::Sync { .. }
+            | Job::Keep { .. } => Queue::Long,
         }
+    }
+
+    /// What it reads and writes. See [`Claims`].
+    ///
+    /// Only what another job could be writing or reading at the same time: a
+    /// folder walked for files nobody is writing, a server asked, a cache
+    /// beside the collection, are not claimed. The foreground's work is not
+    /// held to its claims, which it never was: it reads one track for a few
+    /// seconds, and the deck does not wait for a drive to finish writing.
+    pub fn claims(&self) -> Claims {
+        fn read<'a>(claims: &mut Claims, paths: impl Iterator<Item = &'a PathBuf>) {
+            claims.reads.extend(paths.cloned());
+        }
+        let mut claims = Claims::default();
+        match self {
+            #[cfg(test)]
+            Job::Hold { claims: held, .. } => claims = held.clone(),
+            Job::Analyze { tracks, drums, .. } => {
+                read(&mut claims, tracks.iter().map(|(_, p)| p));
+                read(&mut claims, drums.values());
+            }
+            Job::GuessGenre { tracks, .. }
+            | Job::Hash(tracks)
+            | Job::Identify { tracks, .. }
+            | Job::Regrid(tracks, _) => read(&mut claims, tracks.iter().map(|(_, p)| p)),
+            Job::Adopt { tracks, .. } => read(&mut claims, tracks.iter().map(|t| &t.path)),
+            Job::Convert(tracks) => read(&mut claims, tracks.iter().map(|t| &t.path)),
+            // Written in place when it is ReplayGain tags, and read whole to
+            // be measured either way.
+            Job::Normalize { tracks, .. } => {
+                claims.writes.extend(tracks.iter().map(|t| t.path.clone()))
+            }
+            Job::Retag(tracks) => claims.writes.extend(tracks.iter().map(|t| t.path.clone())),
+            Job::Draw(rows) => read(&mut claims, rows.iter().flat_map(|r| &r.sources)),
+            Job::Transcribe { tracks, .. } => {
+                read(&mut claims, tracks.iter().flat_map(|t| [&t.mix, &t.vocals]))
+            }
+            Job::Verify { tracks, .. } => read(&mut claims, tracks.iter().map(|t| &t.path)),
+            Job::LookForFiles { paths, .. } => read(&mut claims, paths.iter()),
+            Job::Import { paths, .. } => claims.reads_under.extend(paths.iter().cloned()),
+            Job::Rekordbox { path, .. } => claims.reads_under.push(path.clone()),
+            Job::Audit { drive, .. } => claims.reads_under.push(drive.clone()),
+            // Every file a separation could write, named the way the separator
+            // names them, in the one place it writes them. Worked out from the
+            // names alone rather than by looking: this runs on the window's
+            // thread, and the files mostly are not there yet.
+            Job::Separate { tracks, stems_in, .. } => {
+                for (_, source) in tracks {
+                    claims.reads.insert(source.clone());
+                    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+                    let dir = stems_in.for_source(source);
+                    for part in [Stem::Vocals, Stem::Melody, Stem::Drums] {
+                        for extension in ["wav", "flac", "mp3"] {
+                            let name = format!("{stem}-{}.{extension}", part.name());
+                            claims.writes.insert(dir.join(name));
+                        }
+                    }
+                }
+            }
+            Job::Sync { args, files, .. } => {
+                read(&mut claims, files.iter());
+                claims.writes_under.extend(args.drive.iter().chain(&args.image).cloned());
+            }
+            Job::Keep { root, into, .. } => {
+                claims.reads_under.push(root.clone());
+                claims.writes_under.push(into.clone());
+            }
+            Job::History(of) => claims.reads_under.push(of.root.clone()),
+            Job::Decode { .. }
+            | Job::StemEnvelopes { .. }
+            | Job::SearchMissing { .. }
+            | Job::FindMissingIn { .. }
+            | Job::StoreLookup { .. }
+            | Job::LookUpWords { .. } => {}
+        }
+        claims
     }
 
     /// What the queue indicator calls it.
@@ -242,6 +498,7 @@ impl Job {
             Job::Draw { .. } => "drawing",
             Job::Sync { .. } => "writing",
             Job::History(..) => "reading what was played",
+            Job::LookForFiles { .. } => "looking for files",
             Job::Keep { .. } => "copying a drive",
         }
     }
@@ -377,8 +634,22 @@ impl Retag {
     }
 }
 
+/// Which sheet asked which files are missing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Looking {
+    /// Missing tracks.
+    Missing,
+    /// Find missing files.
+    Find,
+}
+
 /// Something the worker found out.
 pub enum Update {
+    /// The files of a [`Job::LookForFiles`] that are not there.
+    Absent {
+        wanted_by: Looking,
+        paths: std::collections::HashSet<PathBuf>,
+    },
     /// A rekordbox library, read and ready to be merged in.
     Rekordbox(Box<Imported>),
     /// Files on this computer that could be missing tracks, and how many
@@ -1268,6 +1539,7 @@ pub struct Runner {
     handle: Option<JoinHandle<()>>,
     /// What is running, for the queue indicator.
     pub name: &'static str,
+    pub queue: Queue,
 }
 
 impl Runner {
@@ -1275,15 +1547,38 @@ impl Runner {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let name = job.name();
+        let queue = job.queue();
         let reporter = Channel { tx: tx.clone(), cancel: Arc::clone(&cancel), wake };
 
         let handle = std::thread::spawn(move || {
-            let result = run(job, &reporter);
+            if queue.yields() {
+                yield_to_quick_work();
+            }
+            // A pool of the job's own, for the reason given at
+            // `Queue::threads`; its threads give way as this one does.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(queue.threads())
+                .thread_name(move |n| format!("booth {name} {n}"))
+                .start_handler(move |_| {
+                    if queue.yields() {
+                        yield_to_quick_work();
+                    }
+                })
+                .build();
+            let result = match pool {
+                Ok(pool) => pool.install(|| run(job, &reporter)),
+                // Not a reason to refuse the work: the shared pool still runs
+                // it, only without its own threads.
+                Err(e) => {
+                    crate::warn!("no threads of its own for {name}: {e}");
+                    run(job, &reporter)
+                }
+            };
             let _ = tx.send(Update::Done(result.map_err(|e| format!("{e:#}"))));
             (reporter.wake)();
         });
 
-        Self { rx, cancel, handle: Some(handle), name }
+        Self { rx, cancel, handle: Some(handle), name, queue }
     }
 
     /// Everything that has arrived since the last look.
@@ -1330,6 +1625,16 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         Job::Adopt { tracks, config } => adopt(&tracks, &config, reporter),
         Job::Convert(tracks) => convert(&tracks, reporter),
         Job::Normalize { tracks, how } => normalize(&tracks, how, reporter),
+        Job::LookForFiles { paths, wanted_by } => {
+            let paths = paths
+                .into_iter()
+                .take_while(|_| !reporter.cancelled())
+                .filter(|path| !path.exists())
+                .collect();
+            let _ = reporter.tx.send(Update::Absent { wanted_by, paths });
+            (reporter.wake)();
+            Ok(())
+        }
         Job::SearchMissing { queue, roots } => {
             let files = crate::missing::walk(&roots, &|| reporter.cancelled());
             crate::info!(
@@ -3480,7 +3785,7 @@ mod tests {
     }
 
     #[test]
-    fn the_work_in_front_of_somebody_has_a_lane_of_its_own() {
+    fn the_work_in_front_of_somebody_has_a_queue_of_its_own() {
         let one = || Drawable { id: 1, sources: vec![PathBuf::from("/a.flac")] };
         let foreground = [
             Job::Decode { id: 1, sources: Vec::new() },
@@ -3489,16 +3794,166 @@ mod tests {
             Job::Draw(vec![one()]),
         ];
         for job in &foreground {
-            assert_eq!(job.lane(), Lane::Foreground, "{}", job.name());
+            assert_eq!(job.queue(), Queue::Foreground, "{}", job.name());
         }
-        let background = [
-            Job::Draw(vec![one(), one(), one()]),
-            Job::Hash(Vec::new()),
+        let long = [Job::Draw(vec![one(), one(), one()]), Job::Hash(Vec::new())];
+        for job in &long {
+            assert_eq!(job.queue(), Queue::Long, "{}", job.name());
+        }
+    }
+
+    #[test]
+    fn lyrics_and_genre_are_quick_work_and_stems_are_alone() {
+        let quick = [
+            Job::LookUpWords { tracks: Vec::new(), servers: Vec::new() },
+            Job::GuessGenre { tracks: Vec::new(), model: PathBuf::new() },
+            Job::StoreLookup { wanted: Vec::new(), country: String::new() },
             Job::Import { paths: Vec::new(), recursive: false },
+            Job::Verify { tracks: Vec::new(), deep: false, library: PathBuf::new() },
         ];
-        for job in &background {
-            assert_eq!(job.lane(), Lane::Background, "{}", job.name());
+        for job in &quick {
+            assert_eq!(job.queue(), Queue::Quick, "{}", job.name());
         }
+        let deep = Job::Verify { tracks: Vec::new(), deep: true, library: PathBuf::new() };
+        assert_eq!(deep.queue(), Queue::Long, "reading every byte is long work");
+        assert_eq!(separation("/music/a.flac").queue(), Queue::Stems);
+        assert_eq!(Queue::Stems.workers(), 1);
+        assert!(Queue::Quick.workers() > 1 && Queue::Long.workers() > 1);
+        assert_eq!(Queue::BACKGROUND[0], Queue::Quick, "quick work is handed workers first");
+    }
+
+    fn separation(path: &str) -> Job {
+        Job::Separate {
+            tracks: vec![(1, PathBuf::from(path))],
+            stems_in: crate::config::StemsLocation {
+                in_: crate::config::StemsIn::Beside,
+                folder: PathBuf::from("/stems"),
+            },
+            backend: Backend::Demucs,
+            quality: booth_cli::cli::StemQuality::Standard,
+        }
+    }
+
+    fn reading(path: &str) -> Job {
+        Job::Hash(vec![(1, PathBuf::from(path))])
+    }
+
+    fn retagging(path: &str) -> Job {
+        Job::Retag(vec![Retag {
+            id: 1,
+            path: PathBuf::from(path),
+            artist: "Peverelist".into(),
+            title: "Sirens".into(),
+            album: String::new(),
+            date: None,
+            genre: None,
+            on_existing: booth_cli::tag::OnExisting::Overwrite,
+        }])
+    }
+
+    #[test]
+    fn two_jobs_that_only_read_a_file_never_wait_for_each_other() {
+        assert!(!reading("/music/a.flac").claims().clash(&reading("/music/a.flac").claims()));
+    }
+
+    #[test]
+    fn tags_are_not_written_into_a_file_another_job_is_reading() {
+        let retag = retagging("/music/a.flac").claims();
+        assert!(retag.clash(&reading("/music/a.flac").claims()));
+        assert!(reading("/music/a.flac").claims().clash(&retag), "either way round");
+        assert!(!retag.clash(&reading("/music/b.flac").claims()), "another file is no matter");
+    }
+
+    #[test]
+    fn a_drive_being_written_is_not_read_and_its_files_are_not_rewritten_meanwhile() {
+        let sync = Job::Sync {
+            args: Box::new(ExportArgs {
+                drive: Some(PathBuf::from("/Volumes/USB")),
+                ..ExportArgs::defaults()
+            }),
+            files: vec![PathBuf::from("/music/a.flac")],
+            history: None,
+        }
+        .claims();
+        let audit = Job::Audit { drive: PathBuf::from("/Volumes/USB"), key: None }.claims();
+        assert!(sync.clash(&audit), "the drive is being written");
+        assert!(sync.clash(&retagging("/music/a.flac").claims()), "a file it is copying");
+        assert!(!sync.clash(&reading("/music/a.flac").claims()), "reading what it reads is fine");
+        let other = Job::Audit { drive: PathBuf::from("/Volumes/USB2"), key: None }.claims();
+        assert!(!sync.clash(&other), "another drive");
+    }
+
+    #[test]
+    fn a_stem_being_rendered_is_not_read_by_an_analysis_that_listens_to_the_drums() {
+        let analysis = Job::Analyze {
+            tracks: vec![(1, PathBuf::from("/music/a.flac"))],
+            drums: [(1, PathBuf::from("/music/a-drums.wav"))].into(),
+            genre: Default::default(),
+            octaves: Default::default(),
+        };
+        let render = separation("/music/a.flac").claims();
+        assert!(render.clash(&analysis.claims()));
+        assert!(!render.clash(&separation("/music/b.flac").claims()), "another track's kit");
+    }
+
+    /// The measurement behind a pool of threads per job, kept so it can be
+    /// asked again: a quick job's parallel work, started while a long job's
+    /// keeps every core busy, through the one pool every job used to share
+    /// and through a pool each, the long one's threads giving way.
+    ///
+    /// On a 4-core container (2026-12-11), forty 50 ms tasks a core for the
+    /// long job and one 5 ms task a core for the quick one: through the shared
+    /// pool the quick job took 1.80 s, which is the long job running out
+    /// first; through a pool each, 14–21 ms; with the long pool's threads
+    /// niced as well, 9–11 ms.
+    #[test]
+    #[ignore = "a measurement: run on purpose with --nocapture"]
+    fn quick_work_does_not_wait_for_long_work_to_run_out_of_tracks() {
+        use rayon::prelude::*;
+        use std::time::{Duration, Instant};
+        fn spin(d: Duration) {
+            let t = Instant::now();
+            while t.elapsed() < d {
+                std::hint::black_box(0);
+            }
+        }
+        let cores = Queue::Quick.threads();
+        let quick = |own: bool| {
+            let long = std::thread::spawn(move || {
+                let work = || {
+                    (0..cores * 40).into_par_iter().for_each(|_| spin(Duration::from_millis(50)))
+                };
+                match own {
+                    true => rayon::ThreadPoolBuilder::new()
+                        .num_threads(cores)
+                        .start_handler(|_| yield_to_quick_work())
+                        .build()
+                        .unwrap()
+                        .install(work),
+                    false => work(),
+                }
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let began = Instant::now();
+            let work = || (0..cores).into_par_iter().for_each(|_| spin(Duration::from_millis(5)));
+            match own {
+                true => rayon::ThreadPoolBuilder::new()
+                    .num_threads(cores)
+                    .build()
+                    .unwrap()
+                    .install(work),
+                false => work(),
+            }
+            let took = began.elapsed();
+            long.join().unwrap();
+            took
+        };
+        let shared = quick(false);
+        let own = quick(true);
+        println!(
+            "{cores} cores: through one shared pool {shared:.1?}, through a pool each {own:.1?}"
+        );
+        assert!(own * 10 < shared);
     }
 
     #[test]

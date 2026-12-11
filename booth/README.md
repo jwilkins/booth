@@ -126,8 +126,9 @@ tracks a CDJ will refuse, then suggestions waiting, then tracks with no grid,
 then what the drive is missing — with its button, and the step after it in
 grey. It only points: each button does what the button it stands in for does.
 
-**Work goes on in the background.** The running job's line on the query bar
-opens what is queued behind it, and anything not yet started can be taken out.
+**Work goes on in the background.** The running jobs' line on the query bar
+opens everything running and queued, and anything can be stopped or, if not yet
+started, taken out.
 When a job ends the bar says what it applied and what it left to review, with a
 button to the inbox.
 
@@ -235,21 +236,43 @@ is different for a first pass and a re-run. Re-analysing is the same code path
 as analysing — there is no separate re-do, which is how the two would come to
 disagree.
 
-**Long work does not hold up the track in front of you.** There are two workers.
-One takes the long work — analysis, stems, words, tags, a sync — a job at a time,
-in the order it was asked for, and the queue indicator reports it. The other
-takes what the window is waiting on to play or show one track: decoding it for
-the deck, drawing its waveform, measuring its stems' loudness, measuring its
-grid again. The two run side by side, so a track can be auditioned, its cues
-moved and its grid corrected while a batch of stems renders, where before the
-decode for the deck sat in the queue behind the whole batch. Measured here on
-four cores, with an analysis keeping every one of them busy, a five-minute
-record decoded in 0.9 s, the same as with nothing else running. The per-track
-buttons — **Re-analyse**, **Render stems** and the rest — stay pressable while
-long work runs, and what they ask for waits its turn in the queue, which the
-indicator counts. The one thing held back is a stem whose kit is being rendered
-at that moment: it is not drawn or played until the kit lands, because its file
-is still being written.
+**Long work does not hold up the track in front of you, or the quick answers.**
+The work is split into four queues by how long each piece of it takes, and they
+run side by side:
+
+- **The track in hand** — decoding it for the deck, drawing its waveform,
+  measuring its stems' loudness, measuring its grid again. One worker, of its
+  own, so a track can be auditioned, its cues moved and its grid corrected while
+  a batch of stems renders. Measured here on four cores, with an analysis keeping
+  every one of them busy, a five-minute record decoded in 0.9 s, the same as with
+  nothing else running.
+- **Quick work** — lyrics from a server, the genre, tags looked up or written,
+  the iTunes Store, an import, a check that the files are there. Three workers,
+  and always first: their threads keep their normal priority while every other
+  queue's run at a lower one, so when both want every core the quick work gets
+  them.
+- **Long work** — analysis, conversion, levelling, words heard off a stem, a
+  search for missing files, a sync, a drive copied. Two workers, so a sync does
+  not wait all night for an analysis of the collection.
+- **Stems** — separation, alone, one track at a time.
+
+Each job also gets threads of its own to spread its tracks over. When every job
+shared one set, a genre lookup started during an analysis of the collection
+waited for the analysis to run out of tracks: measured on four cores, 1.8 s for
+work that takes 13 ms with threads of its own.
+
+Two jobs that would trip over each other do not run at once: tags are not
+written into a file an analysis is reading, a drive is not read while it is being
+written, a stem is not listened to while it is being rendered again. The one
+that would wait does, and the work behind it in its queue goes ahead.
+
+The query bar's line names the job that has been going longest and counts the
+rest; it opens the list of everything running and waiting, each with its own
+Stop or Remove. The per-track buttons — **Re-analyse**, **Render stems** and the
+rest — stay pressable while work runs, and what they ask for waits its turn in
+its queue. The one thing held back is a stem whose kit is being rendered at that
+moment: it is not drawn or played until the kit lands, because its file is still
+being written.
 
 **Hold shift and every verb on the batch strip turns round**: Analyse becomes
 Re-analyse, Identify becomes Re-identify, Stems becomes Re-stem, and Quick cues

@@ -16,7 +16,7 @@ use booth_cli::export::settings::Step;
 use eframe::egui::{self, Color32, RichText, Ui};
 
 use crate::config::{Config, OnExternal};
-use crate::job::{self, Adoptable, Job, Lane, Retag, Runner, Update};
+use crate::job::{self, Adoptable, Job, Queue, Retag, Runner, Update};
 use crate::library::{now, plural, Bring, Drive, Library, Playlist, SavedQuery, Track, Written};
 use crate::player::Player;
 use crate::query::{self, Context, Paint, Query};
@@ -268,15 +268,17 @@ pub struct App {
     /// The log window, and what it is showing.
     log: Arc<LogWindow>,
 
-    /// The long work, one job at a time: see [`Lane::Background`].
-    runner: Option<Runner>,
-    /// Work waiting for the runner. Jobs chain — an import that turns up
-    /// external files queues the copy behind itself — and a queue is the only
-    /// honest way to say so.
+    /// The background work running now, quick, long and stems together, in
+    /// the order each started: see [`Queue`].
+    working: Vec<tasks::Working>,
+    /// Work waiting for a worker, every queue's in the order asked for; each
+    /// job knows its own queue. Jobs chain — an import that turns up external
+    /// files queues the copy behind itself — and a queue is the only honest
+    /// way to say so.
     queued: VecDeque<Job>,
     /// What the window is waiting on to play or show the track in hand, on a
     /// worker of its own so that it never waits behind the long work: see
-    /// [`Lane::Foreground`].
+    /// [`Queue::Foreground`].
     foreground: Option<Runner>,
     foreground_queued: VecDeque<Job>,
     /// The track the foreground worker is decoding, when that is what it is
@@ -286,10 +288,6 @@ pub struct App {
     /// Tracks a separation has been asked for and not yet delivered: their
     /// stems are being written, so nothing reads them until the kit lands.
     separating: std::collections::HashSet<u32>,
-    progress: Option<(usize, usize)>,
-    /// How far into the file in hand, for work slow enough that finishing it
-    /// is not soon enough to report.
-    step: Option<u8>,
 
     /// The drive the dock is showing, as an index into the library's drives.
     drive: usize,
@@ -423,8 +421,6 @@ pub struct App {
     pending_rebuild: bool,
     /// The tag being typed in the inspector.
     tag_entry: String,
-    /// When the running job started, for saying how long it took.
-    started: Option<std::time::Instant>,
     /// Tracks an import found the hardware will not play, waiting to be shown.
     /// Cleared by answering the sheet, not by looking at it.
     incompatible: Vec<u32>,
@@ -472,9 +468,7 @@ pub struct App {
     review_focus: Option<(crate::review::Kind, u32)>,
     /// Where each kind's bulk-accept slider sits, for this session.
     review_cuts: std::collections::HashMap<crate::review::Kind, f32>,
-    /// The inbox's count and the automatic answers' count when the running
-    /// job began, and what that job left once it ended. See `tasks.rs`.
-    began_with: (usize, usize),
+    /// What the last job to end left behind. See `tasks.rs`.
     finished: Option<tasks::Finished>,
     /// A track's words, open for correcting. See [`App::words_sheet`].
     editing_words: Option<EditingWords>,
@@ -1247,14 +1241,12 @@ impl App {
             player: None,
             player_problem: None,
             loading: None,
-            runner: None,
+            working: Vec::new(),
             queued: VecDeque::new(),
             foreground: None,
             foreground_queued: VecDeque::new(),
             decoding: None,
             separating: std::collections::HashSet::new(),
-            progress: None,
-            step: None,
             drive: 0,
             plan: Plan::default(),
             sheet: false,
@@ -1301,7 +1293,6 @@ impl App {
             pending_save: false,
             pending_rebuild: false,
             tag_entry: String::new(),
-            started: None,
             incompatible: Vec::new(),
             to_retag: Vec::new(),
             unlike: Vec::new(),
@@ -1319,7 +1310,6 @@ impl App {
             reviewing: false,
             review_focus: None,
             review_cuts: std::collections::HashMap::new(),
-            began_with: (0, 0),
             finished: None,
             editing_words: None,
             editing_grid: false,
@@ -1577,8 +1567,9 @@ impl App {
         app
     }
 
+    /// Whether any background work is running, in any queue.
     fn running(&self) -> bool {
-        self.runner.is_some()
+        !self.working.is_empty()
     }
 
     /// Say something to the user, and to the log.
@@ -2392,14 +2383,10 @@ impl App {
 
     // -- jobs --------------------------------------------------------------
 
-    /// Queue a job on its lane, and run it if nothing else on that lane is.
+    /// Queue a job in its queue, and run it if a worker there is free.
     fn start(&mut self, job: Job) {
-        match job.lane() {
-            Lane::Background => {
-                crate::debug!("queued {} ({} waiting)", job.name(), self.queued.len());
-                self.queued.push_back(job);
-            }
-            Lane::Foreground => {
+        match job.queue() {
+            Queue::Foreground => {
                 // Only the last track asked for is worth decoding: two clicks
                 // in a row are a change of mind, and hearing the first one
                 // arrive after the second would be the deck disagreeing with
@@ -2414,11 +2401,25 @@ impl App {
                 );
                 self.foreground_queued.push_back(job);
             }
+            queue => {
+                crate::debug!(
+                    "queued {} as {} work ({} waiting)",
+                    job.name(),
+                    tasks::queue_name(queue),
+                    self.queued.len()
+                );
+                self.queued.push_back(job);
+            }
         }
         self.pump();
     }
 
-    /// Start the next job on each lane whose worker is free.
+    /// Start the next job in each queue that has a worker free, quick work
+    /// first.
+    ///
+    /// The next job is the first one asked for that would not write what a
+    /// running job reads, or read what one writes (see [`job::Claims`]); one
+    /// that would waits, and those behind it in its queue go ahead.
     fn pump(&mut self) {
         if self.foreground.is_none() {
             if let Some(job) = self.foreground_queued.pop_front() {
@@ -2430,15 +2431,55 @@ impl App {
                 self.foreground = Some(Runner::start(job, self.wake.clone()));
             }
         }
-        if self.running() {
-            return;
+        for queue in Queue::BACKGROUND {
+            while self.working.iter().filter(|w| w.runner.queue == queue).count() < queue.workers()
+            {
+                let mut next = None;
+                for (at, job) in self.queued.iter().enumerate().filter(|(_, j)| j.queue() == queue)
+                {
+                    let claims = job.claims();
+                    match self.working.iter().find(|w| w.claims.clash(&claims)) {
+                        Some(busy) => crate::debug!(
+                            "{} waits for {}, which has its files",
+                            job.name(),
+                            busy.runner.name
+                        ),
+                        None => {
+                            next = Some((at, claims));
+                            break;
+                        }
+                    }
+                }
+                let Some((at, claims)) = next else { break };
+                let Some(job) = self.queued.remove(at) else { break };
+                self.begin(job, claims);
+            }
         }
-        let Some(job) = self.queued.pop_front() else { return };
-        crate::info!("started {}", job.name());
-        self.started = Some(std::time::Instant::now());
-        self.progress = Some((0, 0));
-        self.job_began();
-        self.runner = Some(Runner::start(job, self.wake.clone()));
+    }
+
+    /// Hand a job to a worker of its queue.
+    fn begin(&mut self, job: Job, claims: job::Claims) {
+        crate::info!(
+            "started {} as {} work ({} running)",
+            job.name(),
+            tasks::queue_name(job.queue()),
+            self.working.len() + 1
+        );
+        let separating = match &job {
+            Job::Separate { tracks, .. } => tracks.iter().map(|(id, _)| *id).collect(),
+            _ => Vec::new(),
+        };
+        let verifies = matches!(job, Job::Verify { .. });
+        self.working.push(tasks::Working {
+            runner: Runner::start(job, self.wake.clone()),
+            claims,
+            started: std::time::Instant::now(),
+            progress: (0, 0),
+            step: None,
+            began_with: (self.review_count(), self.applied.len()),
+            separating,
+            verifies,
+        });
     }
 
     /// Whether the foreground worker has something in hand. A job asked for
@@ -3125,7 +3166,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.open_missing();
+                    self.look_for_files(job::Looking::Missing);
                     ui.close();
                 }
             })
@@ -3134,14 +3175,55 @@ impl App {
         });
     }
 
-    /// Build the missing tracks queue and open the sheet on it.
+    /// Ask, in the background, which tracks have no file, for the sheet that
+    /// lists them: see [`Job::LookForFiles`]. The sheet opens, or is brought
+    /// up to date, when the answer lands.
+    fn look_for_files(&mut self, wanted_by: job::Looking) {
+        let paths = self
+            .library
+            .tracks
+            .iter()
+            .filter(|track| track.parent.is_none() && !track.path.as_os_str().is_empty())
+            .map(|track| track.path.clone())
+            .collect();
+        self.start(Job::LookForFiles { paths, wanted_by });
+    }
+
+    /// The answer to [`App::look_for_files`].
     ///
-    /// Asks the disk about every track, which is a stat each: a few hundred
-    /// milliseconds for ten thousand tracks on a local disk, and the reason
-    /// it happens when the sheet opens rather than every frame.
+    /// A track added since the question was asked is not in `absent`, and is
+    /// taken as there: it was added from a file a moment ago.
+    fn files_looked_for(
+        &mut self,
+        wanted_by: job::Looking,
+        absent: &std::collections::HashSet<PathBuf>,
+    ) {
+        match wanted_by {
+            job::Looking::Missing => self.open_missing_on(|path| !absent.contains(path)),
+            job::Looking::Find => {
+                let here = crate::missing::Here::now();
+                let queue = crate::missing::queue(&self.library, &here, |p| !absent.contains(p));
+                if let Some(sheet) = &mut self.finding {
+                    sheet.queue = Some(queue);
+                }
+            }
+        }
+    }
+
+    /// Build the missing tracks queue and open the sheet on it, asking the
+    /// disk about every track on this thread.
+    ///
+    /// A stat each: a few hundred milliseconds for ten thousand tracks on a
+    /// local disk. What somebody clicks goes through [`App::look_for_files`]
+    /// instead; this is for bringing the sheet up to date after a relink,
+    /// where the answer is needed before the next line can run.
     fn open_missing(&mut self) {
+        self.open_missing_on(|path| path.exists());
+    }
+
+    fn open_missing_on(&mut self, exists: impl Fn(&Path) -> bool) {
         let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
+        let queue = crate::missing::queue(&self.library, &here, exists);
         crate::info!("{} missing", plural(queue.len(), "track"));
         let mut sheet = self.missing.take().unwrap_or_default();
         sheet.queue = queue;
@@ -3358,7 +3440,7 @@ impl App {
             return;
         }
         if refresh {
-            self.open_missing();
+            self.look_for_files(job::Looking::Missing);
         }
         if search {
             let here = crate::missing::Here::now();
@@ -4596,18 +4678,19 @@ impl App {
     }
 
     fn collect(&mut self) {
-        if self.runner.is_none() && self.foreground.is_none() {
+        if self.working.is_empty() && self.foreground.is_none() {
             return;
         }
-        // Both lanes' news, each marked with where it came from: the two
-        // workers report the same kinds of update, and what a progress count
-        // or a finish means depends on whose it is.
-        let mut updates: Vec<(Lane, Update)> = Vec::new();
+        // Every worker's news, each marked with where it came from — `None`
+        // for the foreground, otherwise its place in `working`: they report
+        // the same kinds of update, and what a progress count or a finish
+        // means depends on whose it is.
+        let mut updates: Vec<(Option<usize>, Update)> = Vec::new();
         if let Some(runner) = &self.foreground {
-            updates.extend(runner.drain().into_iter().map(|update| (Lane::Foreground, update)));
+            updates.extend(runner.drain().into_iter().map(|update| (None, update)));
         }
-        if let Some(runner) = &self.runner {
-            updates.extend(runner.drain().into_iter().map(|update| (Lane::Background, update)));
+        for (at, work) in self.working.iter().enumerate() {
+            updates.extend(work.runner.drain().into_iter().map(|update| (Some(at), update)));
         }
         let mut foreground_finished = false;
         // A grid measured again is the one foreground result that is the
@@ -4616,7 +4699,8 @@ impl App {
         // Taken once, before the loop: an import looks for a kit already on
         // disk for every file it finds, and the collection is borrowed by then.
         let stems_in = self.config.stems_location();
-        let mut finished = false;
+        // The jobs that ended, by their place in `working`.
+        let mut ended: Vec<usize> = Vec::new();
         let mut changed = false;
         // What this job brought in, so that the copy-in policy can be applied
         // to it once, when the import is done rather than per file.
@@ -4636,11 +4720,11 @@ impl App {
         // once at the end of the batch rather than once per track.
         let mut paced = false;
 
-        for (lane, update) in updates {
+        for (from, update) in updates {
             // The foreground's own bookkeeping, which is not the queue
             // indicator's: that reports the long work, and a decode finishing
             // is not "done" in the sense somebody waiting on stems means it.
-            if lane == Lane::Foreground {
+            if from.is_none() {
                 match update {
                     Update::Progress { .. } | Update::Step { .. } => continue,
                     Update::Done(result) => {
@@ -4662,6 +4746,7 @@ impl App {
                 }
             }
             match update {
+                Update::Absent { wanted_by, paths } => self.files_looked_for(wanted_by, &paths),
                 Update::Imported(record) => {
                     let id = self.library.add(&record.path);
                     if let Some(track) = self.library.get_mut(id) {
@@ -5046,18 +5131,24 @@ impl App {
                     changed = true;
                 }
                 Update::Progress { done, total } => {
-                    self.progress = Some((done, total));
-                    // A new file: whatever the last one had got to is not
-                    // this one's position.
-                    self.step = None;
+                    if let Some(work) = from.and_then(|at| self.working.get_mut(at)) {
+                        work.progress = (done, total);
+                        // A new file: whatever the last one had got to is not
+                        // this one's position.
+                        work.step = None;
+                    }
                 }
-                Update::Step { percent } => self.step = Some(percent),
+                Update::Step { percent } => {
+                    if let Some(work) = from.and_then(|at| self.working.get_mut(at)) {
+                        work.step = Some(percent);
+                    }
+                }
                 Update::Line(text) => self.note(text, theme::text()),
                 Update::Failed { path, message } => {
                     // A failure on the foreground is the decode the deck was
                     // waiting for, so nothing is arriving for it now. One on
                     // the long work is about some other file.
-                    if lane == Lane::Foreground {
+                    if from.is_none() {
                         self.loading = None;
                     }
                     crate::error!("{}: {message}", path.display());
@@ -5071,18 +5162,16 @@ impl App {
                     );
                 }
                 Update::Done(result) => {
-                    finished = true;
-                    let took = self
-                        .started
-                        .take()
-                        .map(|at| format!(" in {:.1}s", at.elapsed().as_secs_f32()))
-                        .unwrap_or_default();
-                    let name = self.runner.as_ref().map(|r| r.name).unwrap_or("job");
+                    let Some(at) = from else { continue };
+                    ended.push(at);
+                    let work = &self.working[at];
+                    let (name, began_with) = (work.runner.name, work.began_with);
+                    let took = format!(" in {:.1}s", work.started.elapsed().as_secs_f32());
                     match result {
                         Ok(()) => {
                             crate::info!("finished {name}{took}");
                             self.status = "done".into();
-                            self.job_ended(name);
+                            self.job_ended(name, began_with);
                         }
                         Err(message) => {
                             crate::error!("{name} failed{took}: {message}");
@@ -5104,18 +5193,20 @@ impl App {
                 self.save();
             }
         }
-        if finished {
-            if let Some(runner) = &mut self.runner {
-                runner.join();
-            }
-            self.runner = None;
-            self.progress = None;
-            self.step = None;
+        // From the end, so each removal leaves the places of the rest as the
+        // updates above had them.
+        ended.sort_unstable();
+        for at in ended.iter().rev() {
+            let mut work = self.working.remove(*at);
+            work.runner.join();
             // Whatever the separation delivered has been folded in, and what
             // it did not — a track that failed, a run that was stopped — is
-            // no longer being written either.
-            self.separating.clear();
-            if let Some(checked) = &mut self.checked {
+            // no longer being written either. Only its own tracks: a kit
+            // asked for since is waiting for the stems worker, not abandoned.
+            for id in &work.separating {
+                self.separating.remove(id);
+            }
+            if let (true, Some(checked)) = (work.verifies, &mut self.checked) {
                 checked.running = false;
                 // Worst first, and then in the order the collection is in, so
                 // that running the same check twice reads the same way — the
@@ -5125,6 +5216,8 @@ impl App {
                     (report.troubles.first().map(|t| t.rank()).unwrap_or(u8::MAX), report.id)
                 });
             }
+        }
+        if !ended.is_empty() {
             self.save();
         }
         if !imported.is_empty() {
@@ -5158,9 +5251,13 @@ impl App {
             self.rebuild();
         }
         // Whatever was queued behind this — the copy an import turned up, say —
-        // starts now.
+        // starts now. Only when a worker came free: with every one busy there
+        // is nothing to start, and working out which waiting job could go is
+        // a pass over each one's files that need not happen every frame.
         self.flush_retags();
-        self.pump();
+        if foreground_finished || !ended.is_empty() {
+            self.pump();
+        }
     }
 
     /// Where the collection is kept.
@@ -7428,34 +7525,16 @@ impl App {
             // running job is reported. A modal progress dialog over a library
             // is a library you cannot use while it works.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let running = self.runner.as_ref().map(|r| r.name);
-                match running {
-                    Some(name) => {
-                        let (done, total) = self.progress.unwrap_or((0, 0));
-                        let mut text = match total > 0 {
-                            true => format!("{} {} {done}/{total}", theme::SPINNER, name),
-                            false => format!("{} {}", theme::SPINNER, name),
-                        };
-                        // Minutes a track means the count alone sits still long
-                        // enough to look stuck, so how far into the one in hand
-                        // goes beside it.
-                        if let Some(percent) = self.step {
-                            text.push_str(&format!(" · {percent}%"));
-                        }
-                        // Work asked for meanwhile is queued rather than
-                        // refused, so the queue is worth seeing the length of.
-                        if !self.queued.is_empty() {
-                            text.push_str(&format!(" · {} waiting", self.queued.len()));
-                        }
+                match self.working_line() {
+                    Some(text) => {
                         if ui
                             .add(egui::Button::new(
                                 RichText::new("stop").font(theme::mono(10.5)).color(theme::dim()),
                             ))
+                            .on_hover_text("Stops everything running. What is waiting stays.")
                             .clicked()
                         {
-                            if let Some(runner) = &self.runner {
-                                runner.cancel();
-                            }
+                            self.stop_working();
                         }
                         self.tasks_button(ui, text);
                     }
@@ -8753,11 +8832,11 @@ impl App {
         // with a stem render.
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            // Asked for while the long work runs, these wait their turn behind
-            // it rather than being refused: they are the queue's to order, and
+            // Asked for while other work runs, these wait their turn in their
+            // queue rather than being refused: they are the queue's to order, and
             // a button greyed out for the length of a stem render was a track
             // nobody could do anything with for the length of a stem render.
-            let behind = self.runner.as_ref().map(|runner| runner.name);
+            let behind = self.working.first().map(|work| work.runner.name);
             // Taken as there until the probe has said otherwise, so a track
             // just selected does not flash up as missing.
             let there = self.probe.fact(&track.path, &self.config).is_none_or(|fact| fact.exists);
@@ -8769,7 +8848,8 @@ impl App {
                     (Some(why), _) => button.on_disabled_hover_text(why).clicked(),
                     (None, Some(running)) => button
                         .on_hover_text(format!(
-                            "{hint}\n\nQueued behind what is running now: {running}."
+                            "{hint}\n\nBooth is busy with {running}. This goes in its queue \
+                             and starts as soon as a worker for it is free."
                         ))
                         .clicked(),
                     (None, None) => button.on_hover_text(hint).clicked(),
@@ -17367,6 +17447,21 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         use egui_kittest::Harness;
 
+        /// Every worker of each of `queues` kept busy until the senders are
+        /// dropped, so that what is asked for next waits in the queue to be
+        /// looked at.
+        fn occupy(app: &mut App, queues: &[Queue]) -> Vec<std::sync::mpsc::Sender<()>> {
+            let mut senders = Vec::new();
+            for &queue in queues {
+                for _ in 0..queue.workers() {
+                    let (release, held) = std::sync::mpsc::channel();
+                    app.start(Job::Hold { queue, until: held, claims: Default::default() });
+                    senders.push(release);
+                }
+            }
+            senders
+        }
+
         /// A window on an empty collection, writing to a scratch directory so a
         /// save cannot land on the collection of whoever runs the tests.
         fn app(name: &str) -> App {
@@ -17926,10 +18021,22 @@ mod tests {
             let dir = app.library_path().parent().unwrap().to_path_buf();
             app.library.add(Path::new("/Volumes/polyclef02/music/Sirens.flac"));
             // Held, so the search waits in the queue to be read.
-            let (release, held) = std::sync::mpsc::channel::<()>();
-            app.start(Job::Hold { lane: Lane::Background, until: held });
+            let release = occupy(&mut app, &[Queue::Long]);
             app.open_find();
-            assert_eq!(app.finding.as_ref().unwrap().missing, 1);
+            assert_eq!(
+                app.finding.as_ref().unwrap().missing(),
+                None,
+                "asked on the window's thread"
+            );
+            // Quick work, so it is answered with the long work still held.
+            let asked = std::time::Instant::now();
+            while app.finding.as_ref().unwrap().missing().is_none()
+                && asked.elapsed().as_secs() < 10
+            {
+                app.collect();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(app.finding.as_ref().unwrap().missing(), Some(1));
 
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(900.0, 700.0))
@@ -17962,8 +18069,7 @@ mod tests {
         #[test]
         fn with_no_threshold_a_search_relinks_nothing_and_every_find_waits_with_its_confidence() {
             let (mut app, dir, (sure, lead), finds) = found_twice("find-missing-asks");
-            let (release, held) = std::sync::mpsc::channel::<()>();
-            app.start(Job::Hold { lane: Lane::Background, until: held });
+            let release = occupy(&mut app, &[Queue::Quick]);
             app.found_in(&dir, finds, vec![dir.join("New One.flac")], 3);
             let imported = app.queued.iter().find_map(|job| match job {
                 Job::Import { paths, .. } => Some(paths.clone()),
@@ -18267,7 +18373,7 @@ mod tests {
             app.analyze_tracks(&[fake]);
 
             assert!(app.library.get(fake).is_none(), "still in the collection");
-            assert!(app.runner.is_none() && app.queued.is_empty(), "an analysis was started");
+            assert!(app.working.is_empty() && app.queued.is_empty(), "an analysis was started");
             assert!(logged("took ._Analysed.flac out of the collection while analysing"));
         }
 
@@ -18283,21 +18389,122 @@ mod tests {
         }
 
         /// The two workers: the long work, and what the window is waiting on.
+        mod queues {
+            use super::*;
+
+            /// A job in `queue` that holds `claims` until the sender it
+            /// returns is dropped.
+            fn hold(
+                app: &mut App,
+                queue: Queue,
+                claims: job::Claims,
+            ) -> std::sync::mpsc::Sender<()> {
+                let (release, held) = std::sync::mpsc::channel();
+                app.start(Job::Hold { queue, until: held, claims });
+                release
+            }
+
+            fn reads(path: &str) -> job::Claims {
+                job::Claims { reads: [PathBuf::from(path)].into(), ..Default::default() }
+            }
+
+            fn writes(path: &str) -> job::Claims {
+                job::Claims { writes: [PathBuf::from(path)].into(), ..Default::default() }
+            }
+
+            fn running_in(app: &App, queue: Queue) -> usize {
+                app.working.iter().filter(|w| w.runner.queue == queue).count()
+            }
+
+            /// Collect until `done` says so, or give up after a while.
+            fn until(app: &mut App, done: impl Fn(&App) -> bool) {
+                let started = std::time::Instant::now();
+                while !done(app) && started.elapsed().as_secs() < 10 {
+                    app.collect();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+
+            #[test]
+            fn a_quick_job_starts_while_every_long_worker_and_the_stems_worker_are_busy() {
+                let mut app = app("queues-quick");
+                let long: Vec<_> = (0..Queue::Long.workers())
+                    .map(|_| hold(&mut app, Queue::Long, Default::default()))
+                    .collect();
+                let stems = hold(&mut app, Queue::Stems, Default::default());
+                let more_long = hold(&mut app, Queue::Long, Default::default());
+                let quick = hold(&mut app, Queue::Quick, Default::default());
+
+                assert_eq!(running_in(&app, Queue::Quick), 1, "the quick job waited");
+                assert_eq!(running_in(&app, Queue::Long), Queue::Long.workers());
+                assert_eq!(app.queued.len(), 1, "only the long job beyond the workers waits");
+
+                drop((long, stems, more_long, quick));
+                until(&mut app, |app| app.working.is_empty() && app.queued.is_empty());
+            }
+
+            #[test]
+            fn long_work_runs_side_by_side_and_stems_one_at_a_time() {
+                let mut app = app("queues-workers");
+                let first = hold(&mut app, Queue::Long, Default::default());
+                let second = hold(&mut app, Queue::Long, Default::default());
+                let render = hold(&mut app, Queue::Stems, Default::default());
+                let next_render = hold(&mut app, Queue::Stems, Default::default());
+                assert_eq!(running_in(&app, Queue::Long), 2, "the second long job waited");
+                assert_eq!(running_in(&app, Queue::Stems), 1, "two renders at once");
+
+                drop(render);
+                until(&mut app, |app| app.queued.is_empty());
+                assert_eq!(running_in(&app, Queue::Stems), 1, "the next render did not start");
+
+                drop((first, second, next_render));
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
+            fn tags_wait_for_the_job_reading_that_file_and_the_work_behind_them_does_not() {
+                let mut app = app("queues-claims");
+                let analysis = hold(&mut app, Queue::Long, reads("/music/a.flac"));
+                let retag = hold(&mut app, Queue::Quick, writes("/music/a.flac"));
+                let lookup = hold(&mut app, Queue::Quick, reads("/music/b.flac"));
+                assert_eq!(running_in(&app, Queue::Quick), 1);
+                assert_eq!(app.queued.len(), 1, "the tags were written into a file being read");
+
+                drop(analysis);
+                until(&mut app, |app| app.queued.is_empty());
+                assert_eq!(running_in(&app, Queue::Quick), 2, "the tags never got their turn");
+
+                drop((retag, lookup));
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
+            fn one_render_ending_does_not_forget_the_tracks_waiting_for_the_next() {
+                let mut app = app("queues-separating");
+                app.separating.extend([1, 2]);
+                let render = hold(&mut app, Queue::Stems, Default::default());
+                app.working[0].separating = vec![1];
+                drop(render);
+                until(&mut app, |app| app.working.is_empty());
+                assert_eq!(app.separating.iter().copied().collect::<Vec<_>>(), [2]);
+            }
+        }
+
         mod two_lanes {
             use super::*;
             use crate::library::Role;
 
             /// A job that runs until the sender it returns is dropped.
-            fn hold(app: &mut App, lane: Lane) -> std::sync::mpsc::Sender<()> {
+            fn hold(app: &mut App, queue: Queue) -> std::sync::mpsc::Sender<()> {
                 let (release, held) = std::sync::mpsc::channel();
-                app.start(Job::Hold { lane, until: held });
+                app.start(Job::Hold { queue, until: held, claims: Default::default() });
                 release
             }
 
             /// Collect until both workers are idle, or give up after a while.
             fn settle(app: &mut App) {
                 let started = std::time::Instant::now();
-                while (app.runner.is_some() || app.foreground.is_some())
+                while (!app.working.is_empty() || app.foreground.is_some())
                     && started.elapsed().as_secs() < 10
                 {
                     app.collect();
@@ -18310,7 +18517,7 @@ mod tests {
                 // The report: nothing could be auditioned while stems
                 // rendered, because the decode waited behind the separation.
                 let mut app = app("lanes-decode");
-                let render = hold(&mut app, Lane::Background);
+                let render = hold(&mut app, Queue::Long);
                 app.start(Job::Decode { id: 7, sources: vec![PathBuf::from("/nowhere.flac")] });
 
                 assert!(app.running(), "the render stopped");
@@ -18324,7 +18531,7 @@ mod tests {
             #[test]
             fn of_two_tracks_asked_for_in_a_row_only_the_second_is_decoded() {
                 let mut app = app("lanes-latest");
-                let busy = hold(&mut app, Lane::Foreground);
+                let busy = hold(&mut app, Queue::Foreground);
                 app.start(Job::Decode { id: 1, sources: Vec::new() });
                 app.start(Job::Decode { id: 2, sources: Vec::new() });
 
@@ -18348,7 +18555,7 @@ mod tests {
                 // track the deck is waiting for.
                 let mut app = app("lanes-failure");
                 app.loading = Some((7, true));
-                let render = hold(&mut app, Lane::Background);
+                let render = hold(&mut app, Queue::Long);
                 drop(render);
                 settle(&mut app);
                 assert_eq!(app.loading, Some((7, true)), "a background finish cancelled the load");
@@ -18483,7 +18690,7 @@ mod tests {
                 let beside = decode(&mut app);
                 let after = ticks();
                 let still_rendering = app.running();
-                while app.runner.is_some() {
+                while !app.working.is_empty() {
                     app.collect();
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -19662,7 +19869,11 @@ mod tests {
                 app.library.get_mut(id).unwrap().stems.drums = Some(drums.clone());
                 // Held, so that the analysis waits in the queue to be read.
                 let (release, held) = std::sync::mpsc::channel::<()>();
-                app.start(Job::Hold { lane: Lane::Background, until: held });
+                app.start(Job::Hold {
+                    queue: Queue::Long,
+                    until: held,
+                    claims: Default::default(),
+                });
 
                 app.analyze_tracks(&[id]);
                 let handed = app.queued.iter().find_map(|job| match job {
@@ -20835,7 +21046,11 @@ mod tests {
                     app.selected = Some(id);
                     app.waveform = Some((id, vec![0; 300]));
                     let (release, held) = std::sync::mpsc::channel();
-                    app.start(Job::Hold { lane: Lane::Background, until: held });
+                    app.start(Job::Hold {
+                        queue: Queue::Long,
+                        until: held,
+                        claims: Default::default(),
+                    });
                     assert!(app.running());
 
                     let mut harness = Harness::builder()
