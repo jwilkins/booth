@@ -27,6 +27,12 @@ pub(super) struct Working {
     /// What it reads and writes, which a job waiting to start is held to.
     pub claims: job::Claims,
     pub started: std::time::Instant,
+    /// How long it waited for a worker, for the performance numbers.
+    pub waited: std::time::Duration,
+    /// Seconds of other jobs in its queue while it ran, summed: divided by
+    /// the time it ran, how many it shared its queue with on average. See
+    /// [`crate::telemetry::Ended::company`].
+    pub company: f64,
     /// Files done of files in all.
     pub progress: (usize, usize),
     /// How far into the file in hand, for work slow enough that finishing it
@@ -66,12 +72,7 @@ impl Working {
 
 /// What a queue is called where the list says which a job is in.
 pub(super) fn queue_name(queue: Queue) -> &'static str {
-    match queue {
-        Queue::Foreground => "foreground",
-        Queue::Quick => "quick",
-        Queue::Long => "long",
-        Queue::Stems => "stems",
-    }
+    crate::telemetry::queue_name(queue)
 }
 
 /// What a job left behind, said once it ends.
@@ -149,6 +150,7 @@ impl App {
         let waiting: Vec<(&'static str, Queue)> =
             self.queued.iter().map(|job| (job.name(), job.queue())).collect();
         let mut drop = None;
+        let mut open_performance = false;
         ui.menu_button(RichText::new(text).font(theme::mono(11.5)).color(theme::amber()), |ui| {
             ui.set_min_width(300.0);
             ui.label(
@@ -196,11 +198,21 @@ impl App {
                     }
                 });
             }
+            ui.add_space(4.0);
+            open_performance |= ui
+                .small_button("Performance\u{2026}")
+                .on_hover_text(
+                    "How long these have been waiting and running, and how many run at once",
+                )
+                .clicked();
         })
         .response
         .on_hover_text("What is running and what is waiting");
+        if open_performance {
+            self.performance = true;
+        }
         if let Some(at) = drop {
-            if let Some(job) = self.queued.remove(at) {
+            if let Some((job, _)) = self.take_queued(at) {
                 crate::info!("took {} out of the queue", job.name());
             }
         }

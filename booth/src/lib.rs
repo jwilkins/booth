@@ -36,6 +36,7 @@ pub mod rows;
 pub mod saving;
 pub mod storage;
 pub mod sync;
+pub mod telemetry;
 pub mod theme;
 pub mod verify;
 pub mod watch;

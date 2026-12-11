@@ -29,6 +29,7 @@ mod choice;
 mod find;
 mod guide;
 mod inbox;
+mod performance;
 mod tasks;
 
 /// What the log window is showing.
@@ -276,6 +277,17 @@ pub struct App {
     /// files queues the copy behind itself — and a queue is the only honest
     /// way to say so.
     queued: VecDeque<Job>,
+    /// When each job in `queued` was asked for, in the same order, so how
+    /// long it waited for a worker can be measured.
+    queued_at: VecDeque<std::time::Instant>,
+    /// How fast this run has been, and the runs before it. See
+    /// [`crate::telemetry`].
+    telemetry: crate::telemetry::Telemetry,
+    /// When the numbers were last written, so a run that ends in a crash
+    /// still leaves most of itself behind.
+    telemetry_saved: std::time::Instant,
+    /// Set while the Performance window is open.
+    performance: bool,
     /// What the window is waiting on to play or show the track in hand, on a
     /// worker of its own so that it never waits behind the long work: see
     /// [`Queue::Foreground`].
@@ -1170,6 +1182,12 @@ impl App {
         let companions = library.forget_apple_doubles();
 
         let mut app = Self::assemble(library, library_path, config, config_path, status);
+        // Only the real window keeps its numbers between runs; a test's would
+        // be measurements of a test.
+        app.telemetry = crate::telemetry::Telemetry::start(
+            Some(crate::telemetry::Telemetry::path()),
+            app.config.workers,
+        );
         app.let_go_of_apple_doubles(companions, "opening it");
         app.rekordbox = booth_cli::rekordbox::master::Installation::find();
         match &app.rekordbox {
@@ -1216,6 +1234,7 @@ impl App {
             rows::Column::Order => rows::Sort::default(),
             _ => config.sort,
         };
+        let workers = config.workers;
         let mut app = Self {
             library,
             config,
@@ -1243,6 +1262,10 @@ impl App {
             loading: None,
             working: Vec::new(),
             queued: VecDeque::new(),
+            queued_at: VecDeque::new(),
+            telemetry: crate::telemetry::Telemetry::start(None, workers),
+            telemetry_saved: std::time::Instant::now(),
+            performance: false,
             foreground: None,
             foreground_queued: VecDeque::new(),
             decoding: None,
@@ -1429,6 +1452,7 @@ impl App {
         if let Some(which) = std::env::var_os("BOOTH_OPEN_SHEET") {
             match which.to_string_lossy().as_ref() {
                 "settings" => app.settings = true,
+                "performance" => app.performance = true,
                 "find" => {
                     app.open_find();
                     if let Some(sheet) = &mut app.finding {
@@ -2409,6 +2433,7 @@ impl App {
                     self.queued.len()
                 );
                 self.queued.push_back(job);
+                self.queued_at.push_back(std::time::Instant::now());
             }
         }
         self.pump();
@@ -2432,7 +2457,8 @@ impl App {
             }
         }
         for queue in Queue::BACKGROUND {
-            while self.working.iter().filter(|w| w.runner.queue == queue).count() < queue.workers()
+            while self.working.iter().filter(|w| w.runner.queue == queue).count()
+                < self.config.workers.of(queue)
             {
                 let mut next = None;
                 for (at, job) in self.queued.iter().enumerate().filter(|(_, j)| j.queue() == queue)
@@ -2451,14 +2477,23 @@ impl App {
                     }
                 }
                 let Some((at, claims)) = next else { break };
-                let Some(job) = self.queued.remove(at) else { break };
-                self.begin(job, claims);
+                let Some((job, asked)) = self.take_queued(at) else { break };
+                self.begin(job, claims, asked.elapsed());
             }
         }
     }
 
+    /// Take a waiting job out of the queue, with when it was asked for.
+    fn take_queued(&mut self, at: usize) -> Option<(Job, std::time::Instant)> {
+        let job = self.queued.remove(at)?;
+        // The two are pushed and removed together; should they ever drift,
+        // a wait measured as nothing is better than a job lost.
+        let asked = self.queued_at.remove(at).unwrap_or_else(std::time::Instant::now);
+        Some((job, asked))
+    }
+
     /// Hand a job to a worker of its queue.
-    fn begin(&mut self, job: Job, claims: job::Claims) {
+    fn begin(&mut self, job: Job, claims: job::Claims, waited: std::time::Duration) {
         crate::info!(
             "started {} as {} work ({} running)",
             job.name(),
@@ -2470,10 +2505,13 @@ impl App {
             _ => Vec::new(),
         };
         let verifies = matches!(job, Job::Verify { .. });
+        let threads = self.config.workers.threads(job.queue());
         self.working.push(tasks::Working {
-            runner: Runner::start(job, self.wake.clone()),
+            runner: Runner::start_with(job, self.wake.clone(), threads),
             claims,
             started: std::time::Instant::now(),
+            waited,
+            company: 0.0,
             progress: (0, 0),
             step: None,
             began_with: (self.review_count(), self.applied.len()),
@@ -5166,7 +5204,17 @@ impl App {
                     ended.push(at);
                     let work = &self.working[at];
                     let (name, began_with) = (work.runner.name, work.began_with);
-                    let took = format!(" in {:.1}s", work.started.elapsed().as_secs_f32());
+                    let ran = work.started.elapsed();
+                    let took = format!(" in {:.1}s", ran.as_secs_f32());
+                    self.telemetry.ended(crate::telemetry::Ended {
+                        name,
+                        queue: work.runner.queue,
+                        waited: work.waited,
+                        ran,
+                        tracks: work.progress.1,
+                        company: work.company / ran.as_secs_f64().max(1e-3),
+                        failed: result.is_err(),
+                    });
                     match result {
                         Ok(()) => {
                             crate::info!("finished {name}{took}");
@@ -6450,6 +6498,9 @@ impl eframe::App for App {
         self.stop_recording();
         self.save_now();
         self.save_review();
+        if let Err(e) = self.telemetry.save() {
+            crate::warn!("could not keep this run's performance numbers: {e:#}");
+        }
     }
 }
 
@@ -6457,6 +6508,8 @@ impl App {
     /// One frame of the whole window. Apart from `update` so that a test can
     /// drive the window entire, which needs no `eframe::Frame`.
     fn frame(&mut self, ctx: &egui::Context) {
+        use crate::telemetry::Part;
+        let mut lap = crate::telemetry::Lap::start();
         self.wake_from(ctx);
         theme::help_delay(ctx, self.config.help_delay_ms);
         self.collect();
@@ -6469,8 +6522,10 @@ impl App {
         self.keys(ctx);
         self.follow_playback(ctx);
         self.look_for_drives();
+        lap.mark(Part::Collect);
 
         egui::TopBottomPanel::top("bar").frame(bar_frame()).show(ctx, |ui| self.command_bar(ui));
+        lap.mark(Part::Bar);
         // The dock drags up, and the log fills whatever it is given. At its
         // shortest that is the one line that answers "did that work"; pulled
         // up, it is as much of the run as there is room for, without leaving
@@ -6494,6 +6549,7 @@ impl App {
                 .show(ctx, |ui| pinned(ui, |ui| self.dock(ui)));
             self.remember_panel(dragging, |panels| &mut panels.dock, dock.response.rect.height());
         }
+        lap.mark(Part::Dock);
 
         // Both side panels drag. The inspector especially: it carries the
         // cue list, the stem rows and the notes field, and how much room those
@@ -6516,6 +6572,7 @@ impl App {
                 collection.response.rect.width(),
             );
         }
+        lap.mark(Part::Collection);
 
         if !self.is_out(Pane::Inspector) {
             let inspector = egui::SidePanel::right("inspector")
@@ -6530,8 +6587,10 @@ impl App {
                 inspector.response.rect.width(),
             );
         }
+        lap.mark(Part::Inspector);
 
         egui::CentralPanel::default().frame(pane_frame()).show(ctx, |ui| self.centre(ui));
+        lap.mark(Part::Centre);
 
         // After the main window's own panels, so that a section drawn in a
         // window of its own is drawn with the same collection the rest of this
@@ -6589,6 +6648,9 @@ impl App {
         if self.checked.is_some() {
             self.verify_sheet(ctx);
         }
+        if self.performance {
+            self.performance_window(ctx);
+        }
         self.log_window(ctx);
         self.downloads_window(ctx);
 
@@ -6599,6 +6661,8 @@ impl App {
         self.flush_retags();
         self.save_review_if_changed();
         self.send_save();
+        lap.mark(Part::Rest);
+        self.measure(&lap);
     }
 }
 
@@ -13167,6 +13231,20 @@ impl App {
                     });
 
                     ui.add_space(14.0);
+                    pane_label(ui, "Performance");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} quick and {} long jobs at once.",
+                                self.config.workers.quick, self.config.workers.long
+                            ))
+                            .color(theme::dim())
+                            .size(theme::SMALL),
+                        );
+                        self.performance_button(ui);
+                    });
+
+                    ui.add_space(14.0);
                     pane_label(ui, "Music from elsewhere");
                     for policy in OnExternal::ALL {
                         if ui
@@ -18476,6 +18554,36 @@ mod tests {
 
                 drop((retag, lookup));
                 until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
+            fn a_long_worker_more_in_the_settings_starts_a_long_job_that_was_waiting() {
+                let mut app = app("queues-more-workers");
+                let held: Vec<_> =
+                    (0..3).map(|_| hold(&mut app, Queue::Long, Default::default())).collect();
+                assert_eq!(running_in(&app, Queue::Long), 2);
+                app.set_workers(crate::telemetry::Workers { long: 3, ..app.config.workers });
+                assert_eq!(running_in(&app, Queue::Long), 3, "the third worker sat idle");
+                assert_eq!(Config::load(&app.config_path).workers.long, 3, "not saved");
+                drop(held);
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
+            fn a_finished_job_leaves_how_long_it_waited_and_ran_in_the_performance_numbers() {
+                let mut app = app("queues-telemetry");
+                let first = hold(&mut app, Queue::Long, Default::default());
+                let second = hold(&mut app, Queue::Long, Default::default());
+                let third = hold(&mut app, Queue::Long, Default::default());
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                drop(first);
+                until(&mut app, |app| app.queued.is_empty());
+                drop((second, third));
+                until(&mut app, |app| app.working.is_empty());
+                let held = &app.telemetry.run.jobs["holding"];
+                assert_eq!((held.waited.count, held.ran.count), (3, 3));
+                assert!(held.waited.max_ms >= 30.0, "the third job's wait was not measured");
+                assert_eq!(held.queue, "long");
             }
 
             #[test]

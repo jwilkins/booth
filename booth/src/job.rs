@@ -236,7 +236,9 @@ impl Queue {
 
     /// How many of its jobs may run at once.
     ///
-    /// Picked by reasoning, not measured. Quick work is mostly decoding a
+    /// Picked by reasoning, not measured; these are the defaults, and the
+    /// quick and long counts can be changed in the Performance window from
+    /// what was measured (see [`crate::telemetry`]). Quick work is mostly decoding a
     /// little and asking a server, so it is the server's rate rather than the
     /// processor that holds it back, and three at once costs little. Long
     /// work is the processor's, and every long job already spreads its tracks
@@ -262,11 +264,7 @@ impl Queue {
     /// whole tracks, tens of megabytes each — near what one job used to;
     /// everything else may use every core.
     pub fn threads(self) -> usize {
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        match self {
-            Queue::Long => (cores / Queue::Long.workers()).max(1),
-            Queue::Foreground | Queue::Quick | Queue::Stems => cores,
-        }
+        crate::telemetry::Workers::default().threads(self)
     }
 
     /// Whether its threads give way to quick work.
@@ -1544,6 +1542,14 @@ pub struct Runner {
 
 impl Runner {
     pub fn start(job: Job, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let threads = job.queue().threads();
+        Self::start_with(job, wake, threads)
+    }
+
+    /// Start a job whose tracks are spread over `threads`: what the window
+    /// uses, so that a long worker more or fewer in the settings changes each
+    /// long job's share of the cores as well (see [`Queue::threads`]).
+    pub fn start_with(job: Job, wake: Arc<dyn Fn() + Send + Sync>, threads: usize) -> Self {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let name = job.name();
@@ -1557,7 +1563,7 @@ impl Runner {
             // A pool of the job's own, for the reason given at
             // `Queue::threads`; its threads give way as this one does.
             let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(queue.threads())
+                .num_threads(threads.max(1))
                 .thread_name(move |n| format!("booth {name} {n}"))
                 .start_handler(move |_| {
                     if queue.yields() {
