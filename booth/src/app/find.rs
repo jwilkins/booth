@@ -34,8 +34,17 @@ const RELINK_FIRST_CUT: f32 = 0.95;
 pub(super) struct FindSheet {
     /// The folder to look in, once one has been chosen.
     pub folder: Option<PathBuf>,
-    /// How many tracks have no file, counted when the dialog opened.
-    pub missing: usize,
+    /// The tracks with no file, once the disk has been asked: see
+    /// [`App::look_for_files`]. What the search looks for, so the answer
+    /// that was shown is the one acted on.
+    pub queue: Option<Vec<crate::missing::Missing>>,
+}
+
+impl FindSheet {
+    /// How many tracks have no file, once that is known.
+    pub fn missing(&self) -> Option<usize> {
+        self.queue.as_ref().map(Vec::len)
+    }
 }
 
 impl App {
@@ -61,13 +70,17 @@ impl App {
         }
     }
 
-    /// Open the dialog. Asks the disk about every track, as Missing tracks
-    /// does, so it happens on the click and not every frame.
+    /// Open the dialog, and ask in the background which tracks have no file.
+    ///
+    /// That is a stat for every track, which used to happen here on the
+    /// click: the window stood still for it, and for as long as a sleeping
+    /// drive took to answer. The dialog opens at once and fills in the count
+    /// when the answer lands, a quick job that does not wait behind whatever
+    /// long work is running.
     pub(super) fn open_find(&mut self) {
-        let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
         let folder = self.finding.take().and_then(|sheet| sheet.folder);
-        self.finding = Some(FindSheet { folder, missing: queue.len() });
+        self.finding = Some(FindSheet { folder, queue: None });
+        self.look_for_files(job::Looking::Find);
     }
 
     /// The question: where to look, and whether to add what else is there.
@@ -77,11 +90,13 @@ impl App {
         let mut answer = None;
         let mut choose = false;
         let tracks = self.library.tracks.iter().filter(|t| t.parent.is_none()).count();
-        let ready = sheet.folder.is_some();
-        let up_to = match (sheet.missing, self.config.relink_auto) {
-            (0, _) => "none: every track has its file".to_string(),
+        let counted = sheet.missing().is_some();
+        let ready = sheet.folder.is_some() && counted;
+        let up_to = match (sheet.missing(), self.config.relink_auto) {
+            (None, _) => "counting the tracks with no file\u{2026}".to_string(),
+            (Some(0), _) => "none: every track has its file".to_string(),
             (_, None) => "only those you say yes to".to_string(),
-            (n, Some(cut)) => {
+            (Some(n), Some(cut)) => {
                 format!("finds {:.0}% sure or more, of up to {}", cut * 100.0, plural(n, "track"))
             }
         };
@@ -89,11 +104,17 @@ impl App {
             None => "Every find waits in Missing tracks with how sure it is and why.",
             Some(_) => "Finds under that wait in Missing tracks with how sure each is and why.",
         };
-        let first = "Choose a folder to look in first.";
+        let first = match sheet.folder {
+            None => "Choose a folder to look in first.",
+            Some(_) => "Still counting the tracks with no file.",
+        };
         let lines = [
             choice::Line::now("Leave it", "Close this and look nowhere.")
                 .same("tracks", plural(tracks, "track"))
-                .same("with no file", sheet.missing.to_string())
+                .same(
+                    "with no file",
+                    sheet.missing().map_or("counting\u{2026}".to_string(), |n| n.to_string()),
+                )
                 .context("Nothing is looked at, and nothing changes."),
             choice::Line::change(
                 "Only missing files",
@@ -159,19 +180,22 @@ impl App {
         if choose {
             self.want_pick = Some(Picking::FindIn);
         }
-        if let (Some(n), Some(folder)) = (answer, sheet.folder.clone()) {
+        if let (Some(n), Some(folder), Some(queue)) = (answer, &sheet.folder, &sheet.queue) {
+            self.start_find(folder.clone(), n == 2, queue.clone());
             self.finding = None;
-            self.start_find(folder, n == 2);
             return;
         }
         self.finding = Some(sheet);
     }
 
-    /// Queue the search of `folder`, relinking only, or adding what else is
-    /// there too when `others` is set.
-    pub(super) fn start_find(&mut self, folder: PathBuf, others: bool) {
-        let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
+    /// Queue the search of `folder` for `queue`, relinking only, or adding
+    /// what else is there too when `others` is set.
+    pub(super) fn start_find(
+        &mut self,
+        folder: PathBuf,
+        others: bool,
+        queue: Vec<crate::missing::Missing>,
+    ) {
         if queue.is_empty() && !others {
             self.note("every track has its file, so there is nothing to find", theme::go());
             return;

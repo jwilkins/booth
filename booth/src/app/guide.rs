@@ -128,7 +128,7 @@ impl App {
 
     /// Whether an analysis is running or waiting its turn.
     fn analysing(&self) -> bool {
-        self.runner.as_ref().is_some_and(|r| r.name == "analysing")
+        self.working.iter().any(|w| matches!(w.runner.name, "analysing"))
             || self.queued.iter().any(|job| matches!(job, Job::Analyze { .. }))
     }
 

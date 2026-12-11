@@ -7,6 +7,11 @@
 //! the job had come back with — forty questions, a dozen matches applied — was
 //! found later by accident. This adds a list of what is queued, each removable,
 //! and a line after a job ends that says what it left and links to it.
+//!
+//! Since the work was split into queues (see [`Queue`]) several jobs run at
+//! once. The bar headlines the one that has been going longest, says how many
+//! more are running and waiting, and the list beneath it has every one, each
+//! stoppable or removable on its own.
 
 use super::*;
 
@@ -15,6 +20,59 @@ use super::*;
 /// Long enough to be read by somebody who looked away while it ran, short
 /// enough that the bar is not still talking about the job before last.
 const SAID_FOR: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// A background job a worker has in hand.
+pub(super) struct Working {
+    pub runner: Runner,
+    /// What it reads and writes, which a job waiting to start is held to.
+    pub claims: job::Claims,
+    pub started: std::time::Instant,
+    /// Files done of files in all.
+    pub progress: (usize, usize),
+    /// How far into the file in hand, for work slow enough that finishing it
+    /// is not soon enough to report.
+    pub step: Option<u8>,
+    /// The inbox's count and the automatic answers' count when it began, so
+    /// what it added can be said when it ends.
+    ///
+    /// With other jobs running beside it, what they added in the meantime is
+    /// counted as well. Said as it is rather than attributed answer by answer,
+    /// which would mean every update carrying the job it came from for a line
+    /// that is up for forty-five seconds.
+    pub began_with: (usize, usize),
+    /// The tracks it is rendering stems for, when it is a separation.
+    pub separating: Vec<u32>,
+    /// Whether it is a check of the collection, whose report is sorted when
+    /// it ends.
+    pub verifies: bool,
+}
+
+impl Working {
+    /// What it is doing, as far as it has got, for the bar and the list.
+    pub(super) fn line(&self) -> String {
+        let (done, total) = self.progress;
+        let mut text = match total > 0 {
+            true => format!("{} {done}/{total}", self.runner.name),
+            false => self.runner.name.to_string(),
+        };
+        // Minutes a track means the count alone sits still long enough to
+        // look stuck, so how far into the one in hand goes beside it.
+        if let Some(percent) = self.step {
+            text.push_str(&format!(" · {percent}%"));
+        }
+        text
+    }
+}
+
+/// What a queue is called where the list says which a job is in.
+pub(super) fn queue_name(queue: Queue) -> &'static str {
+    match queue {
+        Queue::Foreground => "foreground",
+        Queue::Quick => "quick",
+        Queue::Long => "long",
+        Queue::Stems => "stems",
+    }
+}
 
 /// What a job left behind, said once it ends.
 pub(super) struct Finished {
@@ -51,14 +109,8 @@ fn capitalised(name: &str) -> String {
 }
 
 impl App {
-    /// Note where the inbox stood when a background job began, so what it
-    /// added can be said when it ends.
-    pub(super) fn job_began(&mut self) {
-        self.began_with = (self.review_count(), self.applied.len());
-    }
-
-    pub(super) fn job_ended(&mut self, name: &'static str) {
-        let (asked, applied) = self.began_with;
+    pub(super) fn job_ended(&mut self, name: &'static str, began_with: (usize, usize)) {
+        let (asked, applied) = began_with;
         self.finished = Some(Finished {
             name,
             asked: self.review_count().saturating_sub(asked),
@@ -67,27 +119,74 @@ impl App {
         });
     }
 
-    /// The running job, as a button that opens the list of what is queued.
+    /// The bar's line for the background work, right-aligned: the job that
+    /// has been going longest, how many more are running, how many wait.
+    pub(super) fn working_line(&self) -> Option<String> {
+        let first = self.working.first()?;
+        let mut text = format!("{} {}", theme::SPINNER, first.line());
+        if self.working.len() > 1 {
+            text.push_str(&format!(" · {} more running", self.working.len() - 1));
+        }
+        // Work asked for meanwhile is queued rather than refused, so the
+        // queue is worth seeing the length of.
+        if !self.queued.is_empty() {
+            text.push_str(&format!(" · {} waiting", self.queued.len()));
+        }
+        Some(text)
+    }
+
+    /// Stop everything running. What is waiting stays, as it always has: it
+    /// starts as the workers come free, and has its own Remove.
+    pub(super) fn stop_working(&self) {
+        for work in &self.working {
+            work.runner.cancel();
+        }
+    }
+
+    /// The running jobs, as a button that opens the list of every one and of
+    /// what is queued.
     pub(super) fn tasks_button(&mut self, ui: &mut Ui, text: String) {
-        let waiting: Vec<&'static str> = self.queued.iter().map(Job::name).collect();
+        let waiting: Vec<(&'static str, Queue)> =
+            self.queued.iter().map(|job| (job.name(), job.queue())).collect();
         let mut drop = None;
         ui.menu_button(RichText::new(text).font(theme::mono(11.5)).color(theme::amber()), |ui| {
-            ui.set_min_width(260.0);
+            ui.set_min_width(300.0);
             ui.label(
-                RichText::new("Booth stays usable while these run. Anything they find to ask about waits in To review.")
-                    .color(theme::dim())
-                    .size(theme::SMALL),
+                RichText::new(
+                    "Booth stays usable while these run. Quick work has workers of its own and \
+                     goes first, so it never waits behind an analysis or a stem render. \
+                     Anything they find to ask about waits in To review.",
+                )
+                .color(theme::dim())
+                .size(theme::SMALL),
             );
             ui.add_space(4.0);
-            if let Some(runner) = &self.runner {
-                ui.label(RichText::new(format!("Now: {}", runner.name)).color(theme::text()));
+            for work in &self.working {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Now: {}", work.line())).color(theme::text()));
+                    ui.label(
+                        RichText::new(queue_name(work.runner.queue))
+                            .color(theme::dim())
+                            .size(theme::SMALL),
+                    );
+                    if ui
+                        .small_button("Stop")
+                        .on_hover_text("Stops this one. What it has finished stays.")
+                        .clicked()
+                    {
+                        work.runner.cancel();
+                    }
+                });
             }
             if waiting.is_empty() {
-                ui.label(RichText::new("Nothing waiting after it.").color(theme::dim()).size(theme::SMALL));
+                ui.label(RichText::new("Nothing waiting.").color(theme::dim()).size(theme::SMALL));
             }
-            for (at, name) in waiting.iter().enumerate() {
+            for (at, (name, queue)) in waiting.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Then: {name}")).color(theme::text()));
+                    ui.label(
+                        RichText::new(queue_name(*queue)).color(theme::dim()).size(theme::SMALL),
+                    );
                     if ui
                         .small_button("Remove")
                         .on_hover_text("Takes it out of the queue. Nothing of it has started.")
