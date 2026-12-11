@@ -642,6 +642,11 @@ pub struct Config {
     /// Which servers to look the words up on.
     #[serde(default)]
     pub lyrics: Lyrics,
+    /// How many quick and long jobs may run at once. Set in the Performance
+    /// window, from what was measured here; the defaults are reasoned, at
+    /// [`crate::job::Queue::workers`].
+    #[serde(default)]
+    pub workers: crate::telemetry::Workers,
 }
 
 /// What to run when nothing says otherwise: whisper.cpp's own binary name, as
@@ -997,6 +1002,7 @@ impl Default for Config {
             whisper: Whisper::default(),
             genre: Genre::default(),
             lyrics: Lyrics::default(),
+            workers: crate::telemetry::Workers::default(),
         }
     }
 }
