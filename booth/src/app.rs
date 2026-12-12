@@ -1181,6 +1181,9 @@ impl App {
         // taken out before anything is listed, so no row for one is ever shown.
         let companions = library.forget_apple_doubles();
 
+        // Before anything reads a path for a name: the library folder is
+        // where the music is kept, not who made it.
+        crate::guess::keep_out(&config.library_path);
         let mut app = Self::assemble(library, library_path, config, config_path, status);
         // Only the real window keeps its numbers between runs; a test's would
         // be measurements of a test.
@@ -11090,6 +11093,26 @@ impl App {
     fn write_tags(&mut self, id: u32, on_existing: booth_cli::tag::OnExisting) {
         let Some(write) = self.names_to_write(id, on_existing) else { return };
 
+        // An artist that came off a folder rather than out of the file is a
+        // guess about somebody's filing, and writing it into the tags makes it
+        // the file's own claim, which every other program then believes. That
+        // is how a library's own folder became the artist of every untagged
+        // file in it. So it is asked about, however much it resembles the
+        // file name — it will, since it came from the same path.
+        let guessed = self.library.get(id).is_some_and(|track| !track.from_tags);
+        if let Some(folder) =
+            guessed.then(|| crate::guess::folder_named(&write.path, &write.artist)).flatten()
+        {
+            crate::warn!(
+                "{} would be tagged as by {}, which was read off the folder {folder:?} rather \
+                 than out of the file; asking first",
+                write.path.display(),
+                write.artist
+            );
+            self.unlike.push(write);
+            return;
+        }
+
         // A file whose own name has nothing in common with the names about to
         // go into it is the shape of a mistake worth stopping for: a
         // fingerprint that found the wrong record, or the wrong row acted on.
@@ -12353,7 +12376,18 @@ impl App {
         let mut forget: Vec<u32> = Vec::new();
         let mut adopt_strays = false;
         let mut change_names = false;
+        let mut unname: Vec<u32> = Vec::new();
 
+        let folder_artists: Vec<u32> = reports
+            .iter()
+            .filter(|report| {
+                report
+                    .troubles
+                    .iter()
+                    .any(|t| matches!(t, crate::verify::Trouble::FolderArtist { .. }))
+            })
+            .map(|report| report.id)
+            .collect();
         let fixable: Vec<u32> = reports
             .iter()
             .filter(|report| report.troubles.iter().any(|t| t.is_fixable()))
@@ -12504,6 +12538,11 @@ impl App {
                                         if let crate::verify::Trouble::Unlike {
                                             stored,
                                             from_path,
+                                        }
+                                        | crate::verify::Trouble::FolderArtist {
+                                            stored,
+                                            from_path,
+                                            ..
                                         } = trouble
                                         {
                                             if let Some(track) = self.library.get(report.id) {
@@ -12645,6 +12684,28 @@ impl App {
                     {
                         adopt_strays = true;
                     }
+                    if !folder_artists.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "Unname {}",
+                                        plural(folder_artists.len(), "track filed under a folder")
+                                    ))
+                                    .strong(),
+                                )
+                                .fill(theme::booth_2()),
+                            )
+                            .on_hover_text(
+                                "The collection only: each loses the artist it was given from \
+                                 the folder it is kept in, keeps anything the path inside the \
+                                 library does say, and is looked up by fingerprint again on the \
+                                 next Identify. No file is touched",
+                            )
+                            .clicked()
+                    {
+                        unname = folder_artists.clone();
+                    }
                     // Only when something has actually been ticked. A button
                     // that does nothing is worse than no button.
                     let ticked: Vec<&NameEdit> = names.values().filter(|e| e.change).collect();
@@ -12689,6 +12750,9 @@ impl App {
         }
         if change_names {
             self.change_the_ticked_names();
+        }
+        if !unname.is_empty() {
+            self.unname_folder_artists(&unname);
         }
         if adopt_strays {
             self.import(orphans);
@@ -12801,6 +12865,46 @@ impl App {
         }
 
         self.note(format!("{} changed as ticked", plural(ticked.len(), "track")), theme::text());
+        self.checked = None;
+        self.rebuild();
+        self.save();
+    }
+
+    /// Take back an artist that was only ever a folder's name.
+    ///
+    /// The collection only, and only the tracks the check found filed under a
+    /// folder that holds music rather than naming who made it. Each gets what
+    /// its path says now, which is usually no artist at all — the honest
+    /// answer, and one a fingerprint lookup is then free to fill — and is
+    /// marked as not yet looked up, since the earlier lookup was asked under
+    /// the wrong name or never asked. A file whose own tags carry the folder's
+    /// name keeps them: rewriting somebody's files is the ticked rows' job,
+    /// where the name that goes in is one a person typed.
+    fn unname_folder_artists(&mut self, ids: &[u32]) {
+        let mut unnamed = 0usize;
+        for &id in ids {
+            let Some(track) = self.library.get_mut(id) else { continue };
+            if !crate::guess::is_misread_artist(&track.path, &track.artist) {
+                continue;
+            }
+            let from_path = crate::guess::from_path(&track.path);
+            crate::info!(
+                "#{id} unnamed in the check: {:?} was the folder it is kept in; the path now says {}",
+                track.artist,
+                from_path.describe()
+            );
+            if crate::guess::is_misread_artist(&track.path, &track.album) {
+                track.album = from_path.album.clone();
+            }
+            track.artist = from_path.artist;
+            track.from_tags = false;
+            track.identified = false;
+            unnamed += 1;
+        }
+        self.note(
+            format!("{} no longer filed under a folder's name", plural(unnamed, "track")),
+            theme::text(),
+        );
         self.checked = None;
         self.rebuild();
         self.save();
@@ -13219,6 +13323,7 @@ impl App {
                             .changed()
                         {
                             self.config.library_path = PathBuf::from(shown.trim());
+                            crate::guess::keep_out(&self.config.library_path);
                             changed = true;
                         }
                         if ui
@@ -16266,6 +16371,7 @@ impl App {
             }
             Picking::LibraryFolder => {
                 if let Some(path) = paths.into_iter().next() {
+                    crate::guess::keep_out(&path);
                     self.config.library_path = path;
                     if let Err(e) = self.config.save(&self.config_path) {
                         self.note(format!("could not save the settings: {e:#}"), theme::alert());
@@ -25078,6 +25184,74 @@ mod tests {
             harness.run();
             assert!(!harness.state().0.change);
             assert_eq!(harness.state().0.artist, "Batu");
+        }
+
+        #[test]
+        fn an_artist_read_off_a_folder_is_asked_about_before_it_goes_into_the_file() {
+            // The way a library's own folder became the artist of every
+            // untagged file in it: the name came off the path, resembled the
+            // file name (it came from the same path), and went straight in.
+            let dir =
+                std::env::temp_dir().join(format!("booth-folder-artist-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Booth")).unwrap();
+            let mut app = app("folder-artist");
+            let path = dir.join("Booth").join("Marius.flac");
+            std::fs::write(&path, b"not really a flac").unwrap();
+            let guessed = app.library.add(&path);
+            let track = app.library.get_mut(guessed).unwrap();
+            track.artist = "Booth".into();
+            track.title = "Marius".into();
+            track.from_tags = false;
+
+            app.write_tags(guessed, booth_cli::tag::OnExisting::Keep);
+
+            assert!(app.to_retag.is_empty(), "a folder's name was written without asking");
+            let held = app.unlike.iter().find(|w| w.id == guessed).expect("not asked about");
+            assert_eq!(held.artist, "Booth");
+
+            // The same names out of the file's own tags are the file's claim
+            // already, and writing them back is not a new one.
+            app.unlike.clear();
+            app.library.get_mut(guessed).unwrap().from_tags = true;
+            app.write_tags(guessed, booth_cli::tag::OnExisting::Keep);
+            assert!(app.to_retag.iter().any(|w| w.id == guessed));
+            assert!(app.unlike.is_empty());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn unnaming_a_track_filed_under_a_folder_changes_the_collection_and_not_the_file() {
+            let dir = std::env::temp_dir().join(format!("booth-unname-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Booth").join("Peverelist")).unwrap();
+            let mut app = app("unname");
+            let mut add = |at: PathBuf, artist: &str| {
+                std::fs::write(&at, b"not really a flac").unwrap();
+                let id = app.library.add(&at);
+                let track = app.library.get_mut(id).unwrap();
+                track.artist = artist.into();
+                track.title = "Marius".into();
+                track.identified = true;
+                id
+            };
+            let loose = add(dir.join("Booth").join("Marius.flac"), "Booth");
+            let filed = add(dir.join("Booth").join("Peverelist").join("Marius.flac"), "Booth");
+            let bytes_before = std::fs::read(dir.join("Booth").join("Marius.flac")).unwrap();
+
+            app.unname_folder_artists(&[loose, filed]);
+
+            let track = app.library.get(loose).unwrap();
+            assert_eq!(track.artist, "", "nothing on the path names an artist");
+            assert_eq!(track.title, "Marius", "only the misread name goes");
+            assert!(!track.identified, "worth a fingerprint again");
+            let track = app.library.get(filed).unwrap();
+            assert_eq!(track.artist, "Peverelist", "what the path inside does say is kept");
+            assert_eq!(std::fs::read(dir.join("Booth").join("Marius.flac")).unwrap(), bytes_before);
+            assert!(app.to_retag.is_empty() && app.unlike.is_empty(), "no file is written");
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

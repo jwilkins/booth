@@ -940,11 +940,15 @@ pub fn read_record(id: u32, path: &Path, hashes: bool) -> Track {
 /// has already said who made it and what it is called. Reporting "unknown
 /// artist" for it because its tags are empty throws away the best evidence on
 /// the disk.
-pub fn name_from_path(track: &mut Track) {
+///
+/// `roots` are the folders the import was pointed at. Those are where somebody
+/// keeps music rather than whose it is, so a file directly inside one is not
+/// filed under anyone.
+pub fn name_from_path(track: &mut Track, roots: &[PathBuf]) {
     if track.from_tags {
         return;
     }
-    let from_path = crate::guess::from_path(&track.path);
+    let from_path = crate::guess::from_path_under(&track.path, roots);
     crate::debug!(
         "{}: no tags worth having; the path says {}",
         track.path.display(),
@@ -1921,6 +1925,9 @@ fn import(paths: &[PathBuf], recursive: bool, reporter: &Channel) -> anyhow::Res
         crate::library::plural(paths.len(), "path"),
         crate::library::plural(total, "playable file")
     );
+    // A file handed over on its own says nothing about where its library
+    // starts; a folder handed over does.
+    let roots: Vec<PathBuf> = paths.iter().filter(|path| path.is_dir()).cloned().collect();
     for (done, path) in files.iter().enumerate() {
         if reporter.cancelled() {
             break;
@@ -1928,7 +1935,7 @@ fn import(paths: &[PathBuf], recursive: bool, reporter: &Channel) -> anyhow::Res
         // The id is filled in by the window, which owns the counter; zero here
         // means "not yet placed".
         let mut record = read_record(0, path, true);
-        name_from_path(&mut record);
+        name_from_path(&mut record, &roots);
         crate::debug!(
             "imported {} ({}, {})",
             record.path.display(),
@@ -3469,6 +3476,35 @@ mod tests {
         assert!(matches!(updates.last(), Some(Update::Done(Ok(())))));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_folder_an_import_was_pointed_at_is_nobodys_name() {
+        // `scratch` hands back a folder with an ordinary name; a file directly
+        // in it would otherwise be filed under it, as every untagged file in
+        // a library folder called Booth was.
+        let dir = scratch("import-root").join("Crates");
+        write_beats(&dir.join("Marius.wav"), 128.0, 1);
+        write_beats(&dir.join("Batu").join("Lithe.wav"), 128.0, 1);
+
+        let mut runner = Runner::start(
+            Job::Import { paths: vec![dir.clone()], recursive: true },
+            Arc::new(|| {}),
+        );
+        runner.join();
+
+        let artists: Vec<(String, String)> = runner
+            .drain()
+            .into_iter()
+            .filter_map(|u| match u {
+                Update::Imported(track) => Some((track.title.clone(), track.artist.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(artists.contains(&("Marius".into(), String::new())), "{artists:?}");
+        assert!(artists.contains(&("Lithe".into(), "Batu".into())), "{artists:?}");
+
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// A genre setting that is switched on and names a file that is not there.

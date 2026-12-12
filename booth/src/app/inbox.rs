@@ -781,14 +781,24 @@ impl App {
                     return Default::default();
                 };
                 let file = r.path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                // Held for one of two reasons, and the row says which: the
+                // advice is different. A folder name is checked by looking at
+                // where the file is; a wrong fingerprint by listening.
+                let why = match crate::guess::folder_named(&r.path, &r.artist) {
+                    Some(folder) => format!(
+                        "The artist was read off the folder \u{201c}{folder}\u{201d} the file \
+                         is in, not out of its tags. Check that the folder is the artist's \
+                         before it is written."
+                    ),
+                    None => "The file is named nothing like these tags, which is usually a \
+                             fingerprint that found the wrong record."
+                        .to_string(),
+                };
                 (
                     vec![
                         choice::Line::now("Leave the file", "K. The file's tags are not written.")
                             .same("file", &file)
-                            .context(
-                                "The file is named nothing like these tags, which is usually a \
-                                 fingerprint that found the wrong record.",
-                            ),
+                            .context(&why),
                         choice::Line::change(
                             "Write the tags",
                             "Return. Writes these into the file.",

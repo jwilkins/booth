@@ -24,8 +24,20 @@
 //! A directory whose name is a container rather than a name — `Music`,
 //! `Downloads`, `FLAC`, `Disc 2`, `Various Artists` — is never taken for an
 //! artist.
+//!
+//! # What it never reads
+//!
+//! Anything at or above the library folder, or a folder music was imported
+//! from, and anything at or above a home folder or a drive. Those are where
+//! somebody keeps music, not who made it, and reading them is how a library
+//! full of untagged files in `~/Music/Booth` came out with every one of them
+//! by an artist called "Booth" — the library's own folder, one level up from
+//! the files and so exactly where `<artist>/<title>` looks. A word list cannot
+//! catch that on its own, because the library folder can be called anything;
+//! knowing where the library starts can.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 /// How much of a guess came from structure rather than assumption.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,8 +87,35 @@ impl Guess {
     }
 }
 
+/// Folders that hold a library rather than name anything in it.
+///
+/// Every library folder this run has been told about, not only the current
+/// one: a folder that was the library last month is still nobody's name, and
+/// tracks filed under it are still there. Process-wide rather than passed in
+/// because the guess is asked from the window, from the collection check on a
+/// worker and from import, and a caller that forgot to pass the root would be
+/// this bug again.
+static ROOTS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// Never read `root`, or any folder above it, as somebody's name.
+pub fn keep_out(root: &Path) {
+    if root.as_os_str().is_empty() {
+        return;
+    }
+    let mut roots = ROOTS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for form in [root.to_path_buf(), root.canonicalize().unwrap_or_else(|_| root.to_path_buf())] {
+        if !roots.contains(&form) {
+            roots.push(form);
+        }
+    }
+}
+
+fn kept_out() -> Vec<PathBuf> {
+    ROOTS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
 /// Folder names that are a filing system rather than a name.
-const CONTAINERS: [&str; 26] = [
+const CONTAINERS: &[&str] = &[
     "music",
     "musik",
     "downloads",
@@ -103,6 +142,35 @@ const CONTAINERS: [&str; 26] = [
     "mixes",
     "sets",
     "promo",
+    "promos",
+    // Where programs keep music, including this one. The library folder is
+    // also kept out by where it is (see [`keep_out`]); these are here for the
+    // copies of it that turn up on other disks and in backups, where nothing
+    // has said where the library starts.
+    "booth",
+    "booth recordings",
+    "recordings",
+    "rekordbox",
+    "pioneerdj",
+    "pioneer",
+    "serato",
+    "traktor",
+    "itunes music",
+    "apple music",
+    "music library",
+    "stems",
+    "samples",
+    "splice",
+    // Places on a disk, which are about a person's computer and not their
+    // records.
+    "desktop",
+    "documents",
+    "dropbox",
+    "google drive",
+    "icloud drive",
+    "users",
+    "tmp",
+    "temp",
 ];
 
 /// Whether a folder name is a container rather than somebody's name.
@@ -182,8 +250,75 @@ fn split_on_dash(text: &str) -> Vec<String> {
     parts
 }
 
+/// The folders between `path`'s library (or home, or drive) and the file,
+/// outermost first: the only ones that can be anybody's name.
+fn named_folders(path: &Path, roots: &[PathBuf]) -> Vec<String> {
+    use std::path::Component;
+
+    let Some(parent) = path.parent() else { return Vec::new() };
+    let parts: Vec<String> = parent
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => name.to_str().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+
+    // A home folder or a mounted drive, and everything above it, is the
+    // computer's filing rather than the music's: `/Users/j/Title.flac` is not
+    // by "j", and `/Volumes/USB/Title.flac` is not by "USB".
+    let lower: Vec<String> = parts.iter().map(|part| part.to_lowercase()).collect();
+    let mut skip = match lower.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["run", "media", ..] => 4,
+        ["media", ..] => 3,
+        ["users" | "home" | "volumes" | "mnt", ..] => 2,
+        _ => 0,
+    };
+
+    // And the library itself, or a folder the music was imported from. Asked
+    // of the path as given and of it resolved, so that a library reached
+    // through a symlink is still recognised; the depth is then counted on
+    // whichever form matched, since the two can differ.
+    let resolved = match roots.iter().all(|root| !parent.starts_with(root)) && !roots.is_empty() {
+        true => parent.canonicalize().ok(),
+        false => None,
+    };
+    for root in roots {
+        let depth = match (parent.starts_with(root), &resolved) {
+            (true, _) => normal_count(root),
+            (false, Some(resolved)) if resolved.starts_with(root) => {
+                let below = normal_count(resolved) - normal_count(root);
+                parts.len().saturating_sub(below)
+            }
+            _ => continue,
+        };
+        skip = skip.max(depth);
+    }
+    parts.into_iter().skip(skip).collect()
+}
+
+fn normal_count(path: &Path) -> usize {
+    path.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count()
+}
+
 /// Read what a path says about the track in it.
+///
+/// Never reads a folder at or above a library folder (see [`keep_out`]), a
+/// home folder or a drive.
 pub fn from_path(path: &Path) -> Guess {
+    from_path_under(path, &[])
+}
+
+/// [`from_path`], also never reading `roots` or anything above them — the
+/// folders an import was pointed at, which are where somebody keeps music and
+/// not whose it is.
+pub fn from_path_under(path: &Path, roots: &[PathBuf]) -> Guess {
+    let mut all = kept_out();
+    all.extend(roots.iter().cloned());
+    reading(path, &all)
+}
+
+fn reading(path: &Path, roots: &[PathBuf]) -> Guess {
     let mut guess = Guess::default();
 
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -192,16 +327,7 @@ pub fn from_path(path: &Path) -> Guess {
 
     // The folders above the file, nearest first, ignoring the ones that are a
     // filing system rather than a name.
-    let folders: Vec<String> = path
-        .parent()
-        .map(|parent| {
-            parent
-                .components()
-                .filter_map(|part| part.as_os_str().to_str())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let folders = named_folders(path, roots);
     let above: Vec<&String> = folders.iter().rev().take(2).collect();
     let parent = above.first().filter(|name| !is_container(name));
     let grandparent = above.get(1).filter(|name| !is_container(name));
@@ -250,6 +376,49 @@ pub fn from_path(path: &Path) -> Guess {
     guess.title = tidy(&guess.title);
     guess.album = tidy(&guess.album);
     guess
+}
+
+/// The folder above `path` that is called `name`, if one is.
+///
+/// What a name that was read off a path looks like afterwards: the artist is
+/// one of the folders the file is in. Asked before such a name is written
+/// into the file, because a folder is evidence about filing, and a tag is the
+/// file's own claim that every other program will believe.
+pub fn folder_named(path: &Path, name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    path.parent()?
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(folder) => folder.to_str(),
+            _ => None,
+        })
+        .find(|folder| folder.trim().eq_ignore_ascii_case(name) || tidy(folder) == name)
+        .map(str::to_string)
+}
+
+/// Whether `artist` is a name that no folder-reading should have produced:
+/// the library folder, a folder above it, a home or a drive, or a folder that
+/// is only ever a filing system.
+///
+/// For finding tracks the old reading got wrong. It asks where a folder of
+/// that name sits relative to the file — a `Booth` at the top of the library
+/// is the library, and a `Booth` two folders inside it is somebody called
+/// Booth — rather than whether the word is on a list.
+pub fn is_misread_artist(path: &Path, artist: &str) -> bool {
+    misread_under(path, artist, &kept_out())
+}
+
+fn misread_under(path: &Path, artist: &str, roots: &[PathBuf]) -> bool {
+    let artist = artist.trim();
+    if artist.is_empty() || folder_named(path, artist).is_none() {
+        return false;
+    }
+    !named_folders(path, roots)
+        .iter()
+        .any(|folder| folder.trim().eq_ignore_ascii_case(artist) && !is_container(folder))
 }
 
 /// Trim the decoration a download picks up on its way to a disk.
@@ -330,7 +499,6 @@ pub fn resembles(file_name: &str, artist: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn guess(path: &str) -> Guess {
         from_path(&PathBuf::from(path))
@@ -383,6 +551,124 @@ mod tests {
             assert!(found.artist.is_empty(), "{container} was taken for an artist: {found:?}");
             assert_eq!(found.strength(), Strength::Weak);
         }
+    }
+
+    fn under(path: &str, root: &str) -> Guess {
+        from_path_under(&PathBuf::from(path), &[PathBuf::from(root)])
+    }
+
+    #[test]
+    fn the_library_folder_is_never_an_artist_whatever_it_is_called() {
+        // The bug this is here for: every untagged file directly in the
+        // library came out by an artist named after the library's folder.
+        // `Crates` is on no list; knowing where the library starts is what
+        // keeps it out.
+        let found = under("/srv/Crates/Roll With The Punches.flac", "/srv/Crates");
+        assert!(found.artist.is_empty(), "the library was taken for an artist: {found:?}");
+        assert_eq!(found.title, "Roll With The Punches");
+        assert!(!found.is_strong());
+    }
+
+    #[test]
+    fn a_folder_above_the_library_is_never_an_artist_or_an_album() {
+        // `<artist>/<album>/<title>` read across the library's edge would make
+        // the library an album and the folder above it an artist.
+        let found =
+            under("/srv/Peverelist/Crates/Roll With The Punches.flac", "/srv/Peverelist/Crates");
+        assert!(found.artist.is_empty(), "{found:?}");
+        assert!(found.album.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn folders_inside_the_library_are_still_read() {
+        let found = under(
+            "/srv/Crates/Peverelist/Tessellations/02 - Roll With The Punches.flac",
+            "/srv/Crates",
+        );
+        assert_eq!(found.artist, "Peverelist");
+        assert_eq!(found.album, "Tessellations");
+        let found = under("/srv/Crates/Peverelist/Roll With The Punches.flac", "/srv/Crates");
+        assert_eq!(found.artist, "Peverelist");
+        assert!(found.album.is_empty(), "the library is not an album: {found:?}");
+    }
+
+    #[test]
+    fn the_default_library_folder_is_not_an_artist_even_before_anyone_says_where_it_is() {
+        // A copy on a backup disk, or a collection check run before the
+        // settings are read: the name and the home folder still keep it out.
+        for path in [
+            "/Users/j/Music/Booth/Roll With The Punches.flac",
+            "/Volumes/Backup/Booth/Roll With The Punches.flac",
+            "/home/dj/Booth/Roll With The Punches.flac",
+        ] {
+            let found = guess(path);
+            assert!(found.artist.is_empty(), "{path} gave {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_home_folder_or_a_drive_is_not_an_artist() {
+        for path in [
+            "/Users/j/Roll With The Punches.flac",
+            "/home/dj/Roll With The Punches.flac",
+            "/Volumes/USB STICK/Roll With The Punches.flac",
+            "/media/dj/USB STICK/Roll With The Punches.flac",
+            "/run/media/dj/USB STICK/Roll With The Punches.flac",
+            "/mnt/crates/Roll With The Punches.flac",
+        ] {
+            let found = guess(path);
+            assert!(found.artist.is_empty(), "{path} gave {found:?}");
+        }
+        // And one folder inside them is somebody's name again.
+        assert_eq!(
+            guess("/Volumes/USB STICK/Peverelist/Roll With The Punches.flac").artist,
+            "Peverelist"
+        );
+    }
+
+    #[test]
+    fn a_library_reached_through_a_symlink_is_still_the_library() {
+        let base = std::env::temp_dir().join(format!("booth-guess-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("Real Crates");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("Linked Crates");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(unix)]
+        {
+            let found = from_path_under(
+                &link.join("Roll With The Punches.flac"),
+                std::slice::from_ref(&real),
+            );
+            assert!(found.artist.is_empty(), "{found:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_artist_that_is_the_library_folder_is_known_for_a_misreading() {
+        let root = [PathBuf::from("/srv/Crates")];
+        let at = Path::new("/srv/Crates/Roll With The Punches.flac");
+        assert!(misread_under(at, "Crates", &root));
+        assert!(misread_under(at, "crates", &root), "case is not a difference");
+        // The same name two folders in is somebody called that.
+        let inside = Path::new("/srv/Crates/Crates/Album/Roll With The Punches.flac");
+        assert!(!misread_under(inside, "Crates", &root));
+        // A real artist folder inside the library is not a misreading.
+        let filed = Path::new("/srv/Crates/Peverelist/Roll With The Punches.flac");
+        assert!(!misread_under(filed, "Peverelist", &root));
+        // And a name that is no folder at all is not this question.
+        assert!(!misread_under(at, "Peverelist", &root));
+        assert!(!misread_under(at, "", &root));
+    }
+
+    #[test]
+    fn a_name_that_is_a_folder_above_the_file_is_found() {
+        let at = Path::new("/srv/Crates/Peverelist/Roll With The Punches.flac");
+        assert_eq!(folder_named(at, "peverelist").as_deref(), Some("Peverelist"));
+        assert_eq!(folder_named(at, "Batu"), None);
+        assert_eq!(folder_named(at, "  "), None);
     }
 
     #[test]
