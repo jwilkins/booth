@@ -74,6 +74,18 @@ window of their own.
   written to the log with everything it was weighed on: the found file's size,
   tags and audio hash beside what the collection knew about the track.
 
+**Performance**
+
+- **Performance…**, in Settings and in the list of running work, shows how
+  fast Booth has been on this computer: frame times with nothing, quick work or
+  long work running, which part of the window each frame went on, every frame
+  over a tenth of a second with what was running, and for each kind of job how
+  long it waited and ran. The quick and long worker counts can be changed
+  there, and when the numbers argue for a different count it says so and why,
+  with a button to apply it. Nothing changes without that press, and nothing is
+  sent anywhere: the numbers are kept in `performance.json` beside the
+  settings.
+
 **Cues**
 
 - How Booth places cues is now `docs/cue-rules.md`, numbered so a change can
