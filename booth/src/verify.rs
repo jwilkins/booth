@@ -53,6 +53,15 @@ pub enum Trouble {
     /// without that there is nothing to offer in place of what is there and
     /// the report would be a complaint about somebody's filing.
     Unlike { stored: String, from_path: crate::guess::Guess },
+    /// The artist is the name of a folder that holds music rather than
+    /// naming who made it: the library folder, one above it, or one like
+    /// `Downloads`.
+    ///
+    /// What an older reading of paths did to untagged files, filing every one
+    /// in `~/Music/Booth` under an artist called "Booth". A question rather
+    /// than a correction, like [`Trouble::Unlike`], because the right artist
+    /// is not on the disk to be taken: the path says only who it is not.
+    FolderArtist { stored: String, folder: String, from_path: crate::guess::Guess },
 }
 
 impl Trouble {
@@ -64,7 +73,7 @@ impl Trouble {
             Trouble::Resized { .. } => 2,
             Trouble::StemGone { .. } => 3,
             Trouble::Field { .. } => 4,
-            Trouble::Unlike { .. } => 5,
+            Trouble::Unlike { .. } | Trouble::FolderArtist { .. } => 5,
             Trouble::Slow(_) => 6,
         }
     }
@@ -77,7 +86,7 @@ impl Trouble {
     /// which acts on every one of them at once, and a question must never be
     /// swept up by a button somebody pressed to mean something else.
     pub fn is_a_choice(&self) -> bool {
-        matches!(self, Trouble::Unlike { .. })
+        matches!(self, Trouble::Unlike { .. } | Trouble::FolderArtist { .. })
     }
 
     /// Whether this is something the collection can put right on its own.
@@ -88,7 +97,7 @@ impl Trouble {
     /// to read — and what to do about it is the user's call.
     pub fn is_fixable(&self) -> bool {
         match self {
-            Trouble::Missing | Trouble::Unlike { .. } => false,
+            Trouble::Missing | Trouble::Unlike { .. } | Trouble::FolderArtist { .. } => false,
             // A quarantine flag comes off. Where the file lives does not:
             // moving somebody's music out of Dropbox is their decision and
             // not one to sweep up in a button marked "take the files' word".
@@ -109,6 +118,9 @@ impl Trouble {
             Trouble::Field { field, .. } => format!("{} disagrees with the file", field.name()),
             Trouble::StemGone { part } => format!("the {part} stem is gone"),
             Trouble::Unlike { .. } => "the file's own name says otherwise".to_string(),
+            Trouble::FolderArtist { folder, .. } => {
+                format!("the artist is the folder \u{201c}{folder}\u{201d}, which holds music rather than naming who made it")
+            }
             Trouble::Slow(slow) => slow.text(),
         }
     }
@@ -168,7 +180,12 @@ pub fn check(track: &Track, deep: bool) -> Report {
             });
         }
     };
-    said(Field::Artist, &track.artist, &fresh.artist);
+    // Not an artist the file got from a folder: taking the file's word for
+    // that would put the misreading back. It is asked about below instead.
+    let file_misread = crate::guess::is_misread_artist(&track.path, &fresh.artist);
+    if !file_misread {
+        said(Field::Artist, &track.artist, &fresh.artist);
+    }
     said(Field::Album, &track.album, &fresh.album);
     // The title only when the file was tagged with one. `read_record` falls
     // back to the file name for a track with no title tag, and reporting that
@@ -203,7 +220,19 @@ pub fn check(track: &Track, deep: bool) -> Report {
     let named = format!("{} {}", track.artist.trim(), track.title.trim());
     let file_name = track.path.file_name().unwrap_or_default().to_string_lossy();
     let from_path = crate::guess::from_path(&track.path);
-    if !named.trim().is_empty()
+    // The collection's artist, or failing that the file's: a misreading
+    // written into the tags is still there after the collection is put right.
+    let misread = [&track.artist, &fresh.artist]
+        .into_iter()
+        .filter(|artist| crate::guess::is_misread_artist(&track.path, artist))
+        .find_map(|artist| crate::guess::folder_named(&track.path, artist));
+    if let Some(folder) = misread {
+        troubles.push(Trouble::FolderArtist {
+            stored: format!("{} — {}", track.artist.trim(), track.title.trim()),
+            folder,
+            from_path,
+        });
+    } else if !named.trim().is_empty()
         && from_path.is_strong()
         && !crate::guess::resembles(&file_name, &track.artist, &track.title)
     {
@@ -383,6 +412,54 @@ mod tests {
         // that takes the files' word for everything at once.
         let trouble = report.troubles.iter().find(|t| t.is_a_choice()).unwrap();
         assert!(!trouble.is_fixable());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_artist_named_after_the_library_folder_is_a_question_to_repair() {
+        let (dir, mut library, id) = a_file_named("library-artist", "Crates/Marius.flac");
+        crate::guess::keep_out(&dir.join("Crates"));
+        {
+            let track = library.get_mut(id).unwrap();
+            track.artist = "Crates".into();
+            track.title = "Marius".into();
+        }
+        let report = check(library.get(id).unwrap(), false);
+        let found = report.troubles.iter().find_map(|trouble| match trouble {
+            Trouble::FolderArtist { folder, from_path, .. } => {
+                Some((folder.clone(), from_path.clone()))
+            }
+            _ => None,
+        });
+        let (folder, from_path) =
+            found.unwrap_or_else(|| panic!("not noticed: {:?}", report.troubles));
+        assert_eq!(folder, "Crates");
+        assert!(
+            from_path.artist.is_empty(),
+            "the repair offered the same misreading: {from_path:?}"
+        );
+        let trouble =
+            report.troubles.iter().find(|t| matches!(t, Trouble::FolderArtist { .. })).unwrap();
+        // Asked, never swept up by "take the files' word".
+        assert!(trouble.is_a_choice());
+        assert!(!trouble.is_fixable());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_default_library_folder_as_an_artist_is_noticed_without_being_told_where_it_is() {
+        let (dir, mut library, id) = a_file_named("booth-artist", "Booth/Marius.flac");
+        {
+            let track = library.get_mut(id).unwrap();
+            track.artist = "Booth".into();
+            track.title = "Marius".into();
+        }
+        let report = check(library.get(id).unwrap(), false);
+        assert!(
+            report.troubles.iter().any(|t| matches!(t, Trouble::FolderArtist { .. })),
+            "{:?}",
+            report.troubles
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
