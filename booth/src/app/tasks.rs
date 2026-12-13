@@ -38,14 +38,15 @@ pub(super) struct Working {
     /// How far into the file in hand, for work slow enough that finishing it
     /// is not soon enough to report.
     pub step: Option<u8>,
-    /// The inbox's count and the automatic answers' count when it began, so
-    /// what it added can be said when it ends.
+    /// The inbox's count, the automatic answers' count and the count of
+    /// things found already right when it began, so what it added can be
+    /// said when it ends.
     ///
     /// With other jobs running beside it, what they added in the meantime is
     /// counted as well. Said as it is rather than attributed answer by answer,
     /// which would mean every update carrying the job it came from for a line
     /// that is up for forty-five seconds.
-    pub began_with: (usize, usize),
+    pub began_with: (usize, usize, usize),
     /// The tracks it is rendering stems for, when it is a separation.
     pub separating: Vec<u32>,
     /// Whether it is a check of the collection, whose report is sorted when
@@ -80,6 +81,9 @@ pub(super) struct Finished {
     pub name: &'static str,
     pub asked: usize,
     pub applied: usize,
+    /// Checked and found already right: nothing to apply or ask, but not
+    /// nothing done.
+    pub confirmed: usize,
     pub at: std::time::Instant,
 }
 
@@ -92,6 +96,9 @@ impl Finished {
         }
         if self.asked > 0 {
             parts.push(format!("{} to review", self.asked));
+        }
+        if self.confirmed > 0 {
+            parts.push(format!("{} already right", self.confirmed));
         }
         if !parts.is_empty() {
             said.push_str(": ");
@@ -110,12 +117,13 @@ fn capitalised(name: &str) -> String {
 }
 
 impl App {
-    pub(super) fn job_ended(&mut self, name: &'static str, began_with: (usize, usize)) {
-        let (asked, applied) = began_with;
+    pub(super) fn job_ended(&mut self, name: &'static str, began_with: (usize, usize, usize)) {
+        let (asked, applied, confirmed) = began_with;
         self.finished = Some(Finished {
             name,
             asked: self.review_count().saturating_sub(asked),
             applied: self.applied.len().saturating_sub(applied),
+            confirmed: self.confirmed.saturating_sub(confirmed),
             at: std::time::Instant::now(),
         });
     }
@@ -251,7 +259,17 @@ mod tests {
     use super::*;
 
     fn finished(asked: usize, applied: usize) -> String {
-        Finished { name: "identifying", asked, applied, at: std::time::Instant::now() }.sentence()
+        said(asked, applied, 0)
+    }
+
+    fn said(asked: usize, applied: usize, confirmed: usize) -> String {
+        Finished { name: "identifying", asked, applied, confirmed, at: std::time::Instant::now() }
+            .sentence()
+    }
+
+    #[test]
+    fn a_job_that_found_things_already_right_says_so_rather_than_only_finished() {
+        assert_eq!(said(1, 0, 2), "Identifying finished: 1 to review, 2 already right");
     }
 
     #[test]
