@@ -469,6 +469,11 @@ pub struct App {
     /// [`crate::review`] and `inbox.rs`.
     later: Vec<(crate::review::Kind, u32)>,
     applied: Vec<crate::review::Applied>,
+    /// How many things a job checked and found already right, ever, so the
+    /// line after a job can say so. Without it a guess that agreed with the
+    /// genre a track has ended as a bare "finished", which reads the same as
+    /// a guess that did nothing at all.
+    confirmed: usize,
     answered: (u64, u32),
     review_path: PathBuf,
     /// What the inbox held when it was last written, so it is written when
@@ -1330,6 +1335,7 @@ impl App {
             wondering: Vec::new(),
             later: Vec::new(),
             applied: Vec::new(),
+            confirmed: 0,
             answered: (0, 0),
             review_path: crate::review::Saved::path_beside(&library_path),
             review_signature: 0,
@@ -2517,7 +2523,7 @@ impl App {
             company: 0.0,
             progress: (0, 0),
             step: None,
-            began_with: (self.review_count(), self.applied.len()),
+            began_with: (self.review_count(), self.applied.len(), self.confirmed),
             separating,
             verifies,
         });
@@ -2828,11 +2834,17 @@ impl App {
 
     /// What a guess at a track's genre comes to.
     ///
-    /// Filled in where the track has no genre, since there is nothing to
-    /// overwrite; taken as the measurement where it agrees; and put to the
-    /// user where it would replace one, in the same sheet an analysis asks in.
-    /// "The genre it has" is the collection's, or the file's tag where the
-    /// collection has none.
+    /// Taken as the measurement where it agrees with the genre the track has,
+    /// and otherwise put in To review, whether it would replace a genre or
+    /// fill a blank one, unless the genre threshold is set and the model was
+    /// at least that sure. "The genre it has" is the collection's, or the
+    /// file's tag where the collection has none.
+    ///
+    /// A blank used to be filled without asking, on the grounds that there
+    /// was nothing to overwrite. But filling it is still a change to the
+    /// collection, and with tags written back a change to the file, and
+    /// somebody who asks for a guess and then sees no question cannot tell a
+    /// guess that was taken from one that went nowhere.
     fn genre_guessed(&mut self, id: u32, heard: Option<(String, f32)>, tagged: &str) {
         use crate::identify::GuessDecision;
         let Some(track) = self.library.get(id) else { return };
@@ -2848,33 +2860,31 @@ impl App {
         let decision = crate::identify::decide_guess(&has, &heard);
         crate::info!("#{id} guessed as {heard} ({confidence:.2}), has {has:?}: {decision:?}");
         match decision {
-            GuessDecision::Fill | GuessDecision::Agrees => {
+            GuessDecision::Agrees => {
                 if let Some(track) = self.library.get_mut(id) {
                     track.genre = heard.clone();
                     track.genre_confidence = confidence;
                 }
-                match decision {
-                    GuessDecision::Fill => {
-                        self.note(format!("{name}: {heard} ({confidence:.2})"), theme::dim());
-                        if let Some(on_existing) = self.config.write_tags.on_existing() {
-                            self.write_genre(id, on_existing);
-                        }
-                    }
-                    _ => self
-                        .note(format!("{name}: heard {heard}, which it already has"), theme::dim()),
-                }
+                self.confirmed += 1;
+                // Answered: the model now agrees with what it has, so a
+                // question left from an earlier guess no longer stands.
+                self.genre_questions.retain(|question| question.id != id);
+                self.note(format!("{name}: heard {heard}, which it already has"), theme::dim());
             }
-            GuessDecision::Ask if self.config.genre_auto.is_some_and(|t| confidence >= t) => {
+            GuessDecision::Fill | GuessDecision::Ask
+                if self.config.genre_auto.is_some_and(|t| confidence >= t) =>
+            {
                 if let Some(track) = self.library.get_mut(id) {
                     track.genre = heard.clone();
                     track.genre_confidence = confidence;
                 }
+                self.genre_questions.retain(|question| question.id != id);
                 self.note_applied(id, crate::review::Kind::Genre, has, heard, confidence);
                 if let Some(on_existing) = self.config.write_tags.on_existing() {
                     self.write_genre(id, on_existing);
                 }
             }
-            GuessDecision::Ask => {
+            GuessDecision::Fill | GuessDecision::Ask => {
                 // A guess asked twice is the later one's question.
                 self.genre_questions.retain(|question| question.id != id);
                 self.genre_questions.push(crate::identify::GenreQuestion {
@@ -19038,11 +19048,45 @@ mod tests {
             }
 
             #[test]
-            fn a_guess_fills_a_track_with_no_genre_without_asking() {
+            fn a_guess_for_a_track_with_no_genre_waits_in_review_rather_than_filling_it() {
+                // The report: Guess genre on untagged tracks asked nothing and
+                // showed nothing, because a blank was filled without asking.
                 let (mut app, id) = with_genre("guess-fills", "", 0.0);
+                app.genre_guessed(id, Some(("Techno".into(), 0.4)), "");
+                assert_eq!(app.genre_questions.len(), 1);
+                assert_eq!(app.genre_questions[0].file_says, "");
+                assert_eq!(genre(&app, id), ("".into(), 0.0, false));
+
+                answer(&mut app, id, GenreAnswer::Heard);
+                assert_eq!(genre(&app, id), ("Techno".into(), 0.4, true));
+            }
+
+            #[test]
+            fn keeping_a_blank_genre_after_a_guess_leaves_it_blank() {
+                let (mut app, id) = with_genre("guess-blank-kept", "", 0.0);
+                app.genre_guessed(id, Some(("Techno".into(), 0.4)), "");
+                answer(&mut app, id, GenreAnswer::File);
+                assert!(app.genre_questions.is_empty());
+                assert_eq!(genre(&app, id).0, "");
+            }
+
+            #[test]
+            fn a_guess_for_a_blank_genre_is_taken_without_asking_at_or_above_the_threshold() {
+                let (mut app, id) = with_genre("guess-blank-auto", "", 0.0);
+                app.config.genre_auto = Some(0.3);
+                let applied = app.applied.len();
                 app.genre_guessed(id, Some(("Techno".into(), 0.4)), "");
                 assert!(app.genre_questions.is_empty());
                 assert_eq!(genre(&app, id), ("Techno".into(), 0.4, false));
+                assert_eq!(app.applied.len(), applied + 1, "not recorded as applied");
+            }
+
+            #[test]
+            fn a_guess_below_the_threshold_still_asks() {
+                let (mut app, id) = with_genre("guess-below", "", 0.0);
+                app.config.genre_auto = Some(0.5);
+                app.genre_guessed(id, Some(("Techno".into(), 0.4)), "");
+                assert_eq!(app.genre_questions.len(), 1);
             }
 
             #[test]
@@ -19056,9 +19100,11 @@ mod tests {
             #[test]
             fn a_guess_that_agrees_asks_nothing_and_takes_the_measurement() {
                 let (mut app, id) = with_genre("guess-agrees", "techno", 0.0);
+                let confirmed = app.confirmed;
                 app.genre_guessed(id, Some(("Techno".into(), 0.4)), "techno");
                 assert!(app.genre_questions.is_empty());
                 assert_eq!(genre(&app, id), ("Techno".into(), 0.4, false));
+                assert_eq!(app.confirmed, confirmed + 1, "the agreement goes unsaid");
             }
 
             #[test]

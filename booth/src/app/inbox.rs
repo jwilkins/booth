@@ -696,11 +696,21 @@ impl App {
                     return Default::default();
                 };
                 let has = if q.guessed { "What it has now." } else { "What the file's tag says." };
-                (
-                    vec![
+                // A blank genre said as "none" rather than as nothing, which
+                // drew a line with a label and no value after it.
+                let keep = match q.file_says.trim().is_empty() {
+                    true => {
+                        choice::Line::now("Leave it blank", "K. The track stays without a genre.")
+                            .same("genre", "none")
+                    }
+                    false => {
                         choice::Line::now("Keep the genre it has", "K. The genre stays as it is.")
                             .same("genre", &q.file_says)
-                            .context(has),
+                    }
+                };
+                (
+                    vec![
+                        keep.context(has),
                         choice::Line::change(
                             "Use what was heard",
                             "Return. The genre becomes the style the model heard.",
