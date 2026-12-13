@@ -15,8 +15,8 @@ commits as their new names.
 
 Background work on three queues of its own instead of one at a time, a window
 that shows how fast Booth is on this computer and sets the worker counts from
-it, the library folder no longer read as an artist, and a genre guess that says
-what it did.
+it, every tag in a file shown and editable in the inspector, the library folder
+no longer read as an artist, and a genre guess that says what it did.
 
 **Background work**
 
@@ -45,6 +45,19 @@ what it did.
   with a button to apply it. Nothing changes without that press, and nothing is
   sent anywhere: the numbers are kept in `performance.json` beside the
   settings.
+
+**Tags in the file**
+
+- The inspector lists every tag the file holds, as its format names it (a
+  Vorbis comment, an ID3 frame with its description, an MP4 atom), with a
+  plain name beside the familiar ones. Text tags can be changed, taken out or
+  added; pictures, ratings and private frames are shown and left alone.
+- Nothing is written until a sheet has shown each tag that would change, old
+  beside new, and **Write these into the file** is pressed. Only those tags
+  are touched, the write is refused if the file has changed since it was read,
+  an ID3 tag stays at the version it was, and the file is read back to check
+  each tag took. The collection's title, artist, album, year and genre follow
+  the file where the write changed them.
 
 **Artists and genres**
 
