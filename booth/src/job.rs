@@ -61,6 +61,9 @@ pub enum Job {
     Adopt { tracks: Vec<Adoptable>, config: Box<Config> },
     /// Write a track's artist, title and album back into the file's own tags.
     Retag(Vec<Retag>),
+    /// Write the changes somebody made to one file's tags in the inspector,
+    /// and nothing else: see `booth_cli::tag::every::write`.
+    WriteTags { id: u32, path: PathBuf, changes: Vec<booth_cli::tag::every::Change> },
     /// Re-encode files a player will not open into ones it will.
     Convert(Vec<Convertible>),
     /// Bring tracks to the loudness target, however the settings say to.
@@ -372,6 +375,7 @@ impl Job {
             | Job::StoreLookup { .. }
             | Job::Identify { .. }
             | Job::Retag(_)
+            | Job::WriteTags { .. }
             | Job::Import { .. }
             | Job::Rekordbox { .. }
             | Job::Audit { .. }
@@ -423,6 +427,9 @@ impl Job {
                 claims.writes.extend(tracks.iter().map(|t| t.path.clone()))
             }
             Job::Retag(tracks) => claims.writes.extend(tracks.iter().map(|t| t.path.clone())),
+            Job::WriteTags { path, .. } => {
+                claims.writes.insert(path.clone());
+            }
             Job::Draw(rows) => read(&mut claims, rows.iter().flat_map(|r| &r.sources)),
             Job::Transcribe { tracks, .. } => {
                 read(&mut claims, tracks.iter().flat_map(|t| [&t.mix, &t.vocals]))
@@ -480,6 +487,7 @@ impl Job {
             Job::SearchMissing { .. } | Job::FindMissingIn { .. } => "looking for missing files",
             Job::StoreLookup { .. } => "asking the iTunes Store",
             Job::Retag(_) => "tagging",
+            Job::WriteTags { .. } => "writing tags",
             Job::Decode { .. } => "loading",
             Job::StemEnvelopes { .. } => "measuring stems",
             Job::Identify { .. } => "identifying",
@@ -632,6 +640,26 @@ impl Retag {
     }
 }
 
+/// Write one file's changed tags, and say which of the fields the collection
+/// keeps came out different, so the record can follow the file it now
+/// describes. Measured by reading the fields before and after, rather than by
+/// knowing which key is which field in which format: that mapping already
+/// lives in `booth_cli::tag::read_metadata`, and a second copy would drift.
+fn write_file_tags(
+    path: &Path,
+    changes: &[booth_cli::tag::every::Change],
+) -> anyhow::Result<Vec<(booth_cli::tag::Field, Option<String>)>> {
+    use booth_cli::tag::{read_metadata, Field};
+    let before = read_metadata(path)?;
+    booth_cli::tag::every::write(path, changes)?;
+    let after = read_metadata(path)?;
+    Ok([Field::Title, Field::Artist, Field::Album, Field::Date, Field::Genre]
+        .into_iter()
+        .filter(|field| before.get(*field) != after.get(*field))
+        .map(|field| (field, after.get(field)))
+        .collect())
+}
+
 /// Which sheet asked which files are missing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Looking {
@@ -643,6 +671,13 @@ pub enum Looking {
 
 /// Something the worker found out.
 pub enum Update {
+    /// The inspector's changes to one file's tags were written, with the
+    /// collection's own fields that now read differently; or why not.
+    TagsWritten {
+        id: u32,
+        path: PathBuf,
+        result: Result<Vec<(booth_cli::tag::Field, Option<String>)>, String>,
+    },
     /// The files of a [`Job::LookForFiles`] that are not there.
     Absent {
         wanted_by: Looking,
@@ -1735,6 +1770,12 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             Ok(())
         }
         Job::Retag(tracks) => retag(&tracks, reporter),
+        Job::WriteTags { id, path, changes } => {
+            let result = write_file_tags(&path, &changes).map_err(|e| format!("{e:#}"));
+            let _ = reporter.tx.send(Update::TagsWritten { id, path, result });
+            (reporter.wake)();
+            Ok(())
+        }
         Job::Identify { tracks, key } => identify(&tracks, &key, reporter),
         Job::Hash(tracks) => hash_all(&tracks, reporter),
         Job::Audit { drive, key } => {

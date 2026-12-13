@@ -12,6 +12,7 @@
 pub mod acoustid;
 pub mod copy;
 pub mod coverart;
+pub mod every;
 pub mod fingerprint;
 pub mod http;
 pub mod lyrics;

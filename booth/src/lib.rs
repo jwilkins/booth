@@ -19,6 +19,7 @@ pub mod backup;
 // arithmetic for a history row's export date.
 pub use booth_cli::clock;
 pub mod config;
+pub mod filetags;
 pub mod grid;
 pub mod guess;
 pub mod history;

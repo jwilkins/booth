@@ -30,6 +30,7 @@ mod find;
 mod guide;
 mod inbox;
 mod performance;
+mod tags;
 mod tasks;
 
 /// What the log window is showing.
@@ -544,6 +545,11 @@ pub struct App {
     /// Answers whether files are there off the painting thread. See
     /// `probe.rs`.
     probe: crate::probe::Probe,
+    /// Reads the selected file's whole tag block off the painting thread.
+    /// See `filetags.rs`.
+    tag_reader: crate::filetags::Reader,
+    /// What has been typed into the selected file's own tags. See `tags.rs`.
+    file_tags: Option<tags::TagEdit>,
     /// Writes the collection off the painting thread. See `saving.rs`.
     saver: crate::saving::Saver,
     /// Whether something asked for the collection to be saved this frame.
@@ -1357,6 +1363,11 @@ impl App {
                 true => crate::probe::Probe::inline(),
                 false => crate::probe::Probe::new(),
             },
+            tag_reader: match cfg!(test) {
+                true => crate::filetags::Reader::inline(),
+                false => crate::filetags::Reader::new(),
+            },
+            file_tags: None,
             saver: crate::saving::Saver::new(library_path),
             save_wanted: false,
         };
@@ -4788,6 +4799,9 @@ impl App {
             }
             match update {
                 Update::Absent { wanted_by, paths } => self.files_looked_for(wanted_by, &paths),
+                Update::TagsWritten { id, path, result } => {
+                    self.file_tags_written(id, &path, result)
+                }
                 Update::Imported(record) => {
                     let id = self.library.add(&record.path);
                     if let Some(track) = self.library.get_mut(id) {
@@ -6625,6 +6639,9 @@ impl App {
         if self.stems_ahead.is_some() {
             self.stems_sheet(ctx);
         }
+        if self.file_tags.as_ref().is_some_and(|edit| edit.confirming) {
+            self.file_tags_sheet(ctx);
+        }
         if self.weights_ahead.is_some() {
             self.weights_sheet(ctx);
         }
@@ -7177,6 +7194,7 @@ impl App {
         self.wake = Arc::new(move || ctx.request_repaint());
         self.saver.wake_with(self.wake.clone());
         self.probe.wake_with(self.wake.clone());
+        self.tag_reader.wake_with(self.wake.clone());
         self.wake_installed = true;
     }
 
@@ -9818,6 +9836,8 @@ impl App {
                     self.pending.push(Pending::Adopt(track.id));
                 }
             }
+
+            self.file_tags_section(ui, &track);
 
             ui.add_space(14.0);
             pane_label(ui, "Stem kit");
