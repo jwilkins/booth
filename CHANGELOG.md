@@ -11,7 +11,61 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
-## 0.2.2 — not yet tagged
+## 0.2.3 — not yet tagged
+
+Background work on three queues of its own instead of one at a time, a window
+that shows how fast Booth is on this computer and sets the worker counts from
+it, the library folder no longer read as an artist, and a genre guess that says
+what it did.
+
+**Background work**
+
+- Quick work (lyrics, genre, tag lookups and writes, the iTunes Store, import,
+  rekordbox, a shallow check), long work (analysis, conversion, searches for
+  missing files, a deep check, transcription, sync) and stem separation each
+  have workers of their own, so a lyrics lookup no longer waits behind an
+  analysis of the whole collection, and nothing waits behind a stem render.
+  Long work and stems run at a lower priority than the window.
+- Two jobs that would write the same file, tags, ReplayGain, drive or stems
+  take turns; the jobs behind them go ahead.
+- The query bar names the oldest running job and counts the rest, and its
+  list has a **Stop** for each.
+- Opening **Find missing files** or **Missing tracks** no longer checks every
+  track's file on the window's thread; the sheet fills in when the answer
+  lands.
+
+**Performance**
+
+- **Performance…**, in Settings and in the list of running work, shows how
+  fast Booth has been on this computer: frame times with nothing, quick work or
+  long work running, which part of the window each frame went on, every frame
+  over a tenth of a second with what was running, and for each kind of job how
+  long it waited and ran. The quick and long worker counts can be changed
+  there, and when the numbers argue for a different count it says so and why,
+  with a button to apply it. Nothing changes without that press, and nothing is
+  sent anywhere: the numbers are kept in `performance.json` beside the
+  settings.
+
+**Artists and genres**
+
+- Untagged files kept directly in the library folder (`~/Music/Booth` unless
+  it was moved) came out by an artist called "Booth", and a tag write could
+  then put that in the file. A file's folders are now read as artist and title
+  only below the library, below a folder an import was pointed at, or below a
+  home folder or drive.
+- A tag write that would give a file an artist taken from a folder above it
+  waits in **To review**, saying why it is asking.
+- **Check** reports tracks already filed under a folder name as their artist,
+  as a question, and offers **Unname N tracks filed under a folder**. That
+  changes the collection only, and marks them for a fresh fingerprint lookup.
+- **Guess genre** fills a blank genre without asking, as before, but now lists
+  it under **Applied** and counts it on the line after the job. A guess that
+  would replace a genre waits in **To review** unless the genre threshold is
+  set and the model was at least that sure, and one that agrees with the
+  genre a track has is counted as already right. The job used to end on a bare
+  "Hearing the genre finished" whatever it had done.
+
+## 0.2.2 — 10 December 2026
 
 A rekordbox library imported from the computer it is on, the tracks it has no
 file for found or bought again, the cue rules written down as a numbered spec
@@ -73,18 +127,6 @@ window of their own.
   the collection and how sure the ones still waiting are. Every find is
   written to the log with everything it was weighed on: the found file's size,
   tags and audio hash beside what the collection knew about the track.
-
-**Performance**
-
-- **Performance…**, in Settings and in the list of running work, shows how
-  fast Booth has been on this computer: frame times with nothing, quick work or
-  long work running, which part of the window each frame went on, every frame
-  over a tenth of a second with what was running, and for each kind of job how
-  long it waited and ran. The quick and long worker counts can be changed
-  there, and when the numbers argue for a different count it says so and why,
-  with a button to apply it. Nothing changes without that press, and nothing is
-  sent anywhere: the numbers are kept in `performance.json` beside the
-  settings.
 
 **Cues**
 
