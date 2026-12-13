@@ -11,7 +11,7 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
-## 0.2.3 — not yet tagged
+## 0.2.3 — 13 December 2026
 
 Background work on three queues of its own instead of one at a time, a window
 that shows how fast Booth is on this computer and sets the worker counts from
