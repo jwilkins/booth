@@ -7079,6 +7079,18 @@ fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) {
     track.analyzed = true;
 }
 
+/// The answer that relinks a missing track to a find.
+///
+/// How sure the find is goes in green for the same name and size and amber
+/// for a name alone, as before the sheet was a choice, because the two are
+/// told apart at a glance down a long list where the percentage is read only
+/// once one stands out.
+fn found_line(was: &Path, found: &crate::missing::Candidate) -> choice::Line {
+    choice::Line::change("Use this file", "Point the track at this file.")
+        .path_diff("file", was, &found.path)
+        .context_in(found.describe(), if found.sure { theme::go() } else { theme::amber() })
+}
+
 /// One missing track: what it is, where it was, what was found, and where it
 /// could be bought.
 fn missing_row(
@@ -7117,12 +7129,7 @@ fn missing_row(
         let was = Path::new(&entry.was);
         let mut shown = vec![choice::Line::now("", "").path("file", was).context("not there now")];
         if let Some(found) = sheet.found.get(&entry.was) {
-            shown.push(
-                choice::Line::change("Use this file", "Point the track at this file.")
-                    .path_diff("file", was, &found.path)
-                    .context(found.describe())
-                    .enabled(idle),
-            );
+            shown.push(found_line(was, found).enabled(idle));
         }
         if choice::lines(ui, &shown) == Some(1) {
             if let Some(found) = sheet.found.get(&entry.was) {
@@ -17577,6 +17584,32 @@ mod tests {
 
     /// How long a wait is described as, for the sheet that says what a batch
     /// of separations will cost.
+    mod colouring_a_find {
+        use super::*;
+
+        fn find(sure: bool) -> crate::missing::Candidate {
+            crate::missing::Candidate {
+                gap: crate::missing::Gap::Track(1),
+                path: "/Volumes/X/Sirens.flac".into(),
+                sure,
+                confidence: if sure { 0.99 } else { 0.6 },
+                why: "the name".into(),
+            }
+        }
+
+        #[test]
+        fn a_find_with_the_same_name_and_size_says_how_sure_in_green() {
+            let line = found_line(Path::new("/Music/Sirens.flac"), &find(true));
+            assert_eq!(line.context_colours(), [theme::go()]);
+        }
+
+        #[test]
+        fn a_find_on_the_name_alone_says_how_sure_in_amber() {
+            let line = found_line(Path::new("/Music/Sirens.flac"), &find(false));
+            assert_eq!(line.context_colours(), [theme::amber()]);
+        }
+    }
+
     mod saying_how_long {
         use super::*;
 

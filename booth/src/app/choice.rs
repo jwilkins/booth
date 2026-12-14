@@ -73,7 +73,8 @@ pub(super) struct Line {
     answer: String,
     hover: String,
     parts: Vec<Part>,
-    context: Vec<String>,
+    /// Each with its colour: dim unless the line has a reason to say more.
+    context: Vec<(String, Color32)>,
     chosen: Option<bool>,
     enabled: bool,
     primary: bool,
@@ -153,8 +154,21 @@ impl Line {
 
     /// A dim line under the values: the reason, the cost, the source.
     pub fn context(mut self, text: impl Into<String>) -> Self {
-        self.context.push(text.into());
+        self.context.push((text.into(), theme::dim()));
         self
+    }
+
+    /// A context line in a colour of its own, for the one thing on the line
+    /// that a glance should catch, as how sure a find is.
+    pub fn context_in(mut self, text: impl Into<String>, colour: Color32) -> Self {
+        self.context.push((text.into(), colour));
+        self
+    }
+
+    /// The colour of each context line, for a test to ask about.
+    #[cfg(test)]
+    pub fn context_colours(&self) -> Vec<Color32> {
+        self.context.iter().map(|(_, colour)| *colour).collect()
     }
 
     /// For a choice that is ticked now and acted on later, as the sync
@@ -279,8 +293,8 @@ fn draw(ui: &mut Ui, line: &Line, width: f32) -> bool {
                         }
                     }
                 });
-                for context in &line.context {
-                    ui.label(RichText::new(context).size(theme::SMALL).color(theme::dim()));
+                for (context, colour) in &line.context {
+                    ui.label(RichText::new(context).size(theme::SMALL).color(*colour));
                 }
             });
         });
