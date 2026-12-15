@@ -1156,6 +1156,59 @@ mod tests {
         assert_eq!(answered, ids[..2]);
     }
 
+    /// A file in the window's own scratch folder, called `name`, and a track
+    /// for it.
+    fn file(app: &mut App, name: &str) -> (u32, PathBuf) {
+        let path = app.library_path().with_file_name(name);
+        std::fs::write(&path, b"the music").unwrap();
+        (app.library.add(&path), path)
+    }
+
+    #[test]
+    fn a_rename_can_never_be_given_a_threshold_so_nothing_answers_it_but_a_person() {
+        let mut app = window("rename-threshold");
+        let (id, _) = file(&mut app, "track_04 (1).flac");
+        app.renames.push((id, app.library_path().with_file_name("track_04.flac")));
+
+        app.set_automation(Kind::Rename, Some(0.0));
+        assert_eq!(app.automation(Kind::Rename), None, "a rename took a threshold");
+
+        // And with no confidence, a bulk accept at any cut takes none of them.
+        let confidences: Vec<f32> = app
+            .review_entries()
+            .iter()
+            .filter(|e| e.kind == Kind::Rename)
+            .filter_map(|e| e.confidence)
+            .collect();
+        assert_eq!(review::at_or_above(confidences, 0.0), 0, "a bulk accept would rename");
+    }
+
+    #[test]
+    fn a_rename_offered_in_the_inbox_leaves_the_file_alone_until_it_is_answered_yes() {
+        let mut app = window("rename-asked");
+        let (kept, numbered) = file(&mut app, "track_04 (1).flac");
+        let (refused, other) = file(&mut app, "track_05 (1).flac");
+        let plain = |p: &Path| crate::library::name_without_copy_number(p).unwrap();
+        app.renames.push((kept, plain(&numbered)));
+        app.renames.push((refused, plain(&other)));
+        // Waiting is not an answer, and neither is the inbox being drawn.
+        app.reviewing = true;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut App| app.review_pane(ui), app);
+        harness.run();
+        let app = harness.state_mut();
+        assert!(numbered.exists() && other.exists(), "a file was renamed before being asked");
+
+        app.reply(Kind::Rename, refused, Reply::No);
+        assert!(other.exists(), "a rename answered no was done anyway");
+        assert!(!plain(&other).exists());
+
+        app.reply(Kind::Rename, kept, Reply::Yes);
+        assert!(plain(&numbered).exists(), "a rename answered yes was not done");
+        assert!(!numbered.exists());
+    }
+
     #[test]
     fn return_answers_the_open_question_and_opens_the_next() {
         let mut app = window("keys");

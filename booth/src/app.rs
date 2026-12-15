@@ -10972,8 +10972,17 @@ impl App {
         if !edit.differs_from(track) {
             return;
         }
-        track.artist = edit.names.artist.trim().to_string();
-        track.title = edit.names.title.trim().to_string();
+        // An artist or title somebody typed is their answer, as much as one in
+        // the file's tags. Left marked as a guess, the next Identify that found
+        // no fingerprint put the file name back over it, without asking, and
+        // a fingerprint replaced it at the threshold rather than asking.
+        let artist = edit.names.artist.trim();
+        let title = edit.names.title.trim();
+        if artist != track.artist || title != track.title {
+            track.from_tags = true;
+        }
+        track.artist = artist.to_string();
+        track.title = title.to_string();
         track.album = edit.names.album.trim().to_string();
         track.year = edit.names.year.trim().parse().ok();
 
@@ -24502,6 +24511,70 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// An untagged file whose name says who and what, renamed in the
+        /// inspector to something else.
+        fn typed_over_a_file_name(name: &str, path: &str) -> (App, u32) {
+            let mut app = app(name);
+            app.config.write_tags = crate::config::WriteTags::Never;
+            let id = app.library.add(Path::new(path));
+            let track = app.library.get_mut(id).unwrap();
+            track.artist = "Peverelist".into();
+            track.title = "Roll With The Punches".into();
+            let mut edit = Edit::of(app.library.get(id).unwrap());
+            edit.names.artist = "Kowton".into();
+            edit.names.title = "Glock & Roll".into();
+            app.apply_edit(edit);
+            (app, id)
+        }
+
+        #[test]
+        fn a_name_typed_in_the_inspector_is_not_put_back_to_the_file_name_by_identify() {
+            let (mut app, id) = typed_over_a_file_name(
+                "typed-path",
+                "/music/Peverelist - Roll With The Punches.flac",
+            );
+            // No fingerprint came back, so the path is the only other word.
+            app.consider_path(id);
+            let track = app.library.get(id).unwrap();
+            assert_eq!(
+                (track.artist.as_str(), track.title.as_str()),
+                ("Kowton", "Glock & Roll"),
+                "the file name replaced what was typed without asking"
+            );
+        }
+
+        #[test]
+        fn a_fingerprint_that_disagrees_with_a_typed_name_asks_rather_than_replacing_it() {
+            // A file name that says nothing, so there is no clash with the
+            // path to make this a question on other grounds.
+            let (mut app, id) = typed_over_a_file_name("typed-match", "/music/track01.flac");
+            // A threshold the match clears, which is what would have let it in.
+            app.config.autotag_score = 0.9;
+            app.consider(
+                id,
+                crate::identify::Match {
+                    score: 0.99,
+                    artist: "Batu".into(),
+                    title: "Marrow".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(app.library.get(id).unwrap().artist, "Kowton", "replaced without asking");
+            assert_eq!(app.questions.len(), 1, "and not asked about either");
+        }
+
+        #[test]
+        fn an_edit_that_leaves_the_names_alone_leaves_them_a_guess() {
+            // Typing a year is not vouching for an artist read off a file name.
+            let mut app = app("typed-year");
+            app.config.write_tags = crate::config::WriteTags::Never;
+            let id = app.library.add(Path::new("/music/Peverelist - Roll With The Punches.flac"));
+            let mut edit = Edit::of(app.library.get(id).unwrap());
+            edit.names.year = "2011".into();
+            app.apply_edit(edit);
+            assert!(!app.library.get(id).unwrap().from_tags);
+        }
+
         #[test]
         fn a_kept_copy_is_offered_the_name_the_one_it_replaced_gave_up() {
             // The tidy-up the whole rule is for: the file a copier numbered
@@ -24532,6 +24605,10 @@ mod tests {
                 vec![(keep, dir.join("track_04.flac"))],
                 "no rename was offered though the plain name is now free"
             );
+            // Offered, which is all: the file keeps its name until somebody
+            // answers yes.
+            assert!(numbered.exists(), "the kept copy was renamed without being asked");
+            assert!(!plain.exists(), "the kept copy was renamed without being asked");
 
             app.rename_files(&app.renames.clone());
             assert!(dir.join("track_04.flac").exists(), "the file was not renamed on disk");
