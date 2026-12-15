@@ -24467,6 +24467,10 @@ mod tests {
                 vec![(keep, dir.join("track_04.flac"))],
                 "no rename was offered though the plain name is now free"
             );
+            // Offered, which is all: the file keeps its name until somebody
+            // answers yes.
+            assert!(numbered.exists(), "the kept copy was renamed without being asked");
+            assert!(!plain.exists(), "the kept copy was renamed without being asked");
 
             app.rename_files(&app.renames.clone());
             assert!(dir.join("track_04.flac").exists(), "the file was not renamed on disk");

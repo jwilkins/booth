@@ -607,6 +607,7 @@ acceptance criterion is not a requirement, it is an aspiration, and belongs in Â
 | SAFE-5 | Safe eject that is actually safe. | Sync flushes, verifies, then unmounts; interrupting the copy leaves a drive whose previous state is still complete and playable. |
 | SAFE-6 | No feature is gated at runtime by a licence check. | The application runs, exports and reads the library with no network and no account. |
 | SAFE-7 | Crash-only design for the library. | `kill -9` at any point during any operation leaves a database that opens cleanly on the next run. |
+| SAFE-8 | **No file is renamed without the user's permission.** A rename of somebody's music is a question they answer, one at a time; no threshold or bulk accept answers it for them. | Renames come only from a Rename answered yes in the review inbox or a row ticked in the collection check. `booth/tests/renaming_only_when_asked.rs` counts every rename in the source and fails on a new one. |
 
 ### 7.6 Round trip and history (HIST)
 
