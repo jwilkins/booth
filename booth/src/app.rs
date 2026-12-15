@@ -19213,6 +19213,215 @@ mod tests {
             }
         }
 
+        /// What a genre or a match does to the file, on the settings a new
+        /// Booth starts with. The genre tests above run with Write tags set to
+        /// never, so they say what the collection does and nothing about the
+        /// file; every one of these was found by breaking the code on purpose
+        /// and watching the whole suite stay green.
+        mod reaching_the_file {
+            use super::*;
+            use crate::identify::GenreAnswer;
+            use booth_cli::tag::OnExisting;
+
+            /// A window on the settings a new Booth starts with, holding one
+            /// FLAC with this genre in the collection.
+            fn as_installed(name: &str, genre: &str) -> (App, u32) {
+                let mut app = app(name);
+                assert_eq!(
+                    app.config.write_tags,
+                    crate::config::WriteTags::Fill,
+                    "these say what the default does, so they need the default"
+                );
+                let id =
+                    app.library.add(Path::new("/music/Peverelist - Roll With The Punches.flac"));
+                let track = app.library.get_mut(id).unwrap();
+                track.genre = genre.into();
+                (app, id)
+            }
+
+            /// Every write waiting to go into a file: what it would write and
+            /// whether it would replace a value the file already has.
+            fn waiting(app: &App) -> Vec<(Option<String>, OnExisting)> {
+                app.to_retag.iter().map(|w| (w.genre.clone(), w.on_existing)).collect()
+            }
+
+            fn answer(app: &mut App, id: u32, answer: GenreAnswer) {
+                app.pending.push(Pending::AnswerGenre { id, answer });
+                app.apply_pending(&egui::Context::default());
+            }
+
+            #[test]
+            fn a_genre_the_analysis_asks_about_goes_nowhere_near_the_file_until_it_is_answered() {
+                let (mut app, id) = as_installed("ask-not-written", "House");
+                app.hear_genre(id, "Techno", 0.4, "House");
+                assert_eq!(app.genre_questions.len(), 1, "this was meant to be a question");
+                assert_eq!(waiting(&app), [], "a question was written into the file unanswered");
+            }
+
+            #[test]
+            fn taking_the_heard_genre_overwrites_the_files_because_somebody_answered() {
+                let (mut app, id) = as_installed("ask-answered", "House");
+                app.hear_genre(id, "Techno", 0.4, "House");
+                answer(&mut app, id, GenreAnswer::Heard);
+                assert_eq!(waiting(&app), [(Some("Techno".into()), OnExisting::Overwrite)]);
+            }
+
+            #[test]
+            fn keeping_the_files_genre_writes_nothing() {
+                let (mut app, id) = as_installed("ask-kept", "House");
+                app.hear_genre(id, "Techno", 0.4, "House");
+                answer(&mut app, id, GenreAnswer::File);
+                assert_eq!(waiting(&app), []);
+            }
+
+            #[test]
+            fn with_write_tags_set_to_never_an_answer_changes_the_collection_and_not_the_file() {
+                let (mut app, id) = as_installed("ask-never", "House");
+                app.config.write_tags = crate::config::WriteTags::Never;
+                app.hear_genre(id, "Techno", 0.4, "House");
+                answer(&mut app, id, GenreAnswer::Heard);
+                assert_eq!(app.library.get(id).unwrap().genre, "Techno");
+                assert_eq!(waiting(&app), [], "never means never, even after a yes");
+            }
+
+            #[test]
+            fn a_guess_that_fills_a_blank_genre_leaves_a_genre_already_in_the_file_alone() {
+                // Fill is decided on what the collection and the last read of
+                // the file say. The file may have been tagged since, so the
+                // write itself is still the kind that keeps what is there.
+                let (mut app, id) = as_installed("guess-fill-keeps", "");
+                app.genre_guessed(id, Some(("Techno".into(), 0.4)), "");
+                assert_eq!(app.library.get(id).unwrap().genre, "Techno");
+                assert_eq!(waiting(&app), [(Some("Techno".into()), OnExisting::Keep)]);
+            }
+
+            #[test]
+            fn a_guess_that_asks_writes_nothing_until_it_is_answered() {
+                let (mut app, id) = as_installed("guess-ask", "House");
+                app.genre_guessed(id, Some(("Techno".into(), 0.4)), "House");
+                assert_eq!(app.genre_questions.len(), 1, "this was meant to be a question");
+                assert_eq!(waiting(&app), [], "a guess was written into the file unanswered");
+            }
+
+            #[test]
+            fn an_accepted_match_fills_blanks_in_the_file_and_overwrites_nothing() {
+                let (mut app, id) = as_installed("match-fills", "");
+                let found = crate::identify::Match {
+                    score: 0.97,
+                    artist: "Peverelist".into(),
+                    title: "Roll With The Punches".into(),
+                    album: "Livity Sound".into(),
+                    year: Some(2019),
+                    recording_mbid: String::new(),
+                    acoustid: String::new(),
+                };
+                app.apply_match(id, &found);
+                let queued: Vec<_> = app.to_retag.iter().chain(&app.unlike).collect();
+                assert_eq!(queued.len(), 1, "the match was meant to reach the file: {queued:?}");
+                assert_eq!(queued[0].on_existing, OnExisting::Keep, "a match overwrote the file");
+            }
+
+            #[test]
+            fn bringing_a_blank_genre_up_to_date_from_the_file_fills_the_record_and_not_the_file() {
+                // The check's footer button takes the file's word for what the
+                // record lacks. It reads the file and must not write it.
+                use booth_cli::audio::encode::{write_file, Codec, EncodeOptions};
+                let dir = std::env::temp_dir()
+                    .join(format!("booth-check-genre-from-file-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("track.flac");
+                let audio =
+                    booth_cli::audio::Audio::new(44_100, vec![vec![0.0; 4_410]; 2]).unwrap();
+                write_file(&path, &audio, Codec::Flac, &EncodeOptions::default()).unwrap();
+                booth_cli::tag::write_tags(
+                    &path,
+                    &booth_cli::tag::Metadata {
+                        genre: Some("Tech House".into()),
+                        ..Default::default()
+                    },
+                    OnExisting::Overwrite,
+                    None,
+                )
+                .unwrap();
+                let before = std::fs::read(&path).unwrap();
+
+                let mut app = app("check-genre-from-file");
+                let id = app.library.add(&path);
+                app.library.get_mut(id).unwrap().bytes = before.len() as u64;
+                let report = crate::verify::check(app.library.get(id).unwrap(), false);
+                app.checked = Some(Checked { troubles: vec![report], ..Default::default() });
+                app.take_the_files_word(&[id]);
+
+                let track = app.library.get(id).unwrap();
+                assert_eq!(track.genre, "Tech House", "the list still shows no genre");
+                assert_eq!(track.genre_confidence, 0.0, "the file's answer, not the model's");
+                assert_eq!(waiting(&app), []);
+                assert!(std::fs::read(&path).unwrap() == before, "the check changed the file");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        /// The browse list, as drawn rather than as stored.
+        mod the_list_shows {
+            use super::*;
+
+            /// Every piece of text the window painted in its last frame, and
+            /// where.
+            fn painted(harness: &Harness<'_, App>) -> Vec<(String, egui::Pos2)> {
+                fn walk(shape: &egui::Shape, into: &mut Vec<(String, egui::Pos2)>) {
+                    match shape {
+                        egui::Shape::Text(text) => {
+                            into.push((text.galley.text().replace('\u{2009}', ""), text.pos))
+                        }
+                        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, into)),
+                        _ => {}
+                    }
+                }
+                let mut texts = Vec::new();
+                for clipped in &harness.output().shapes {
+                    walk(&clipped.shape, &mut texts);
+                }
+                texts
+            }
+
+            #[test]
+            fn the_genre_rekordbox_gave_a_track_with_no_tags_read() {
+                // The report: the column was there and empty for every track
+                // that came in from rekordbox. An import adds a placeholder and
+                // fills it from rekordbox's own row, so that row is the only
+                // place the genre comes from until the file is analysed.
+                let mut app = app("list-genre");
+                let id = app.library.add(Path::new("/music/a.flac"));
+                let from = booth_cli::rekordbox::master::Track {
+                    artist: "Peverelist".into(),
+                    title: "Roll With The Punches".into(),
+                    genre: "Dub Techno".into(),
+                    ..Default::default()
+                };
+                let bring = crate::library::Bring::EVERYTHING;
+                app.library.get_mut(id).unwrap().fill_from(&from, &bring, None);
+                app.library.add(Path::new("/music/b.flac"));
+                app.rebuild();
+
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(1_400.0, 400.0))
+                    .build_ui_state(|ui, app: &mut App| app.browser(ui), app);
+                harness.run();
+                let texts = painted(&harness);
+                assert!(texts.iter().any(|(t, _)| t == "GENRE"), "no genre column: {texts:?}");
+                // On the track's own row, beside its artist: the inspector
+                // shows the genre too, and it is not the list.
+                let (_, artist) = texts.iter().find(|(t, _)| t == "Peverelist").expect("no row");
+                assert!(
+                    texts.iter().any(|(t, at)| t == "Dub Techno"
+                        && (at.y - artist.y).abs() < 4.0
+                        && at.x > artist.x),
+                    "rekordbox's genre is not on the track's row: {texts:?}"
+                );
+            }
+        }
+
         /// Dragging a phrase boundary takes the cues that mark it along.
         mod moving_a_boundary {
             use super::*;
