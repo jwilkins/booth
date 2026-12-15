@@ -2760,9 +2760,23 @@ impl App {
     /// Otherwise what the file's own tag says decides whether the heard genre
     /// goes straight in or is put to the user first: a tag is somebody's
     /// answer, the same as a tagged name is.
+    ///
+    /// Before any of that, a record with no genre takes the file's tag. A
+    /// track that came in from rekordbox was never read the way a folder
+    /// import reads one, so without this its genre stayed blank in the list
+    /// while the inspector showed the file saying "Tech House" — and stayed
+    /// blank for good where there was no model, or where the model heard
+    /// something else and the question sat waiting. It is the file's own
+    /// answer coming into the record, not a new one, and nothing is written.
     fn hear_genre(&mut self, id: u32, heard: &str, confidence: f32, tagged: &str) {
         use crate::identify::GenreDecision;
         let Some(track) = self.library.get_mut(id) else { return };
+        let tagged = tagged.trim();
+        if track.genre.trim().is_empty() && !tagged.is_empty() {
+            crate::debug!("#{id} has no genre, so takes the file's, {tagged}");
+            track.genre = tagged.to_string();
+            track.genre_confidence = 0.0;
+        }
         if heard.is_empty() {
             return;
         }
@@ -2770,6 +2784,15 @@ impl App {
             crate::debug!("#{id} heard as {heard}, but {:?} was chosen, so it stays", track.genre);
             return;
         }
+        // Somebody's answer to weigh the hearing against: the file's tag, or
+        // where the file has none, a genre the record got from somewhere other
+        // than the model — rekordbox's, typically. Without the second, a file
+        // with no tag let the model replace rekordbox's genre without asking.
+        let theirs = match tagged.is_empty() && track.genre_confidence == 0.0 {
+            true => track.genre.trim().to_string(),
+            false => tagged.to_string(),
+        };
+        let tagged = theirs.as_str();
         let decision = crate::identify::decide_genre(track, tagged, heard);
         if decision != GenreDecision::Ask {
             track.genre = heard.to_string();
@@ -13004,6 +13027,10 @@ impl App {
                             Field::Album => track.album.clone_from(file),
                             Field::Title => track.title.clone_from(file),
                             Field::Year => track.year = file.parse().ok(),
+                            Field::Genre => {
+                                track.genre.clone_from(file);
+                                track.genre_confidence = 0.0;
+                            }
                             _ => {}
                         }
                     }
@@ -19003,6 +19030,44 @@ mod tests {
             fn genre(app: &App, id: u32) -> (String, f32, bool) {
                 let track = app.library.get(id).unwrap();
                 (track.genre.clone(), track.genre_confidence, track.genre_chosen)
+            }
+
+            #[test]
+            fn a_track_with_no_genre_takes_the_files_tag_when_analysed_with_no_model() {
+                // The report: the list showed no genre for tracks whose files
+                // had one. A track from rekordbox is never read as a folder
+                // import reads one, so the analysis is its first look at the
+                // tag, and with nothing heard the tag went nowhere.
+                let (mut app, id) = with_genre("genre-from-tag", "", 0.0);
+                app.hear_genre(id, "", 0.0, " Tech House ");
+                assert_eq!(genre(&app, id), ("Tech House".into(), 0.0, false));
+                assert!(app.genre_questions.is_empty());
+            }
+
+            #[test]
+            fn a_track_with_no_genre_shows_the_files_while_the_question_about_it_waits() {
+                let (mut app, id) = with_genre("genre-waiting", "", 0.0);
+                app.hear_genre(id, "Techno", 0.4, "House");
+                assert_eq!(app.genre_questions.len(), 1);
+                assert_eq!(genre(&app, id), ("House".into(), 0.0, false));
+            }
+
+            #[test]
+            fn a_genre_from_rekordbox_is_asked_about_rather_than_replaced_when_the_file_has_none() {
+                let (mut app, id) = with_genre("genre-rekordbox", "Deep House", 0.0);
+                app.hear_genre(id, "Techno", 0.4, "");
+                let asked = app.genre_questions.clone();
+                assert_eq!(asked.len(), 1);
+                assert_eq!(asked[0].file_says, "Deep House");
+                assert_eq!(genre(&app, id).0, "Deep House");
+            }
+
+            #[test]
+            fn the_models_own_earlier_hearing_is_still_replaced_without_asking() {
+                let (mut app, id) = with_genre("genre-ours", "Techno", 0.4);
+                app.hear_genre(id, "Minimal", 0.3, "");
+                assert!(app.genre_questions.is_empty());
+                assert_eq!(genre(&app, id), ("Minimal".into(), 0.3, false));
             }
 
             #[test]

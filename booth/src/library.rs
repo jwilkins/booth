@@ -628,7 +628,7 @@ fn take_phrases(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis)
     !track.phrases.is_empty()
 }
 
-/// Names, year, play count, My Tags and rating, wherever this track has less.
+/// Names, genre, year, play count, My Tags and rating, wherever this track has less.
 fn fill_info(track: &mut Track, from: &booth_cli::rekordbox::master::Track) -> bool {
     let mut touched = false;
     let fill = |into: &mut String, value: &str| {
@@ -640,6 +640,11 @@ fn fill_info(track: &mut Track, from: &booth_cli::rekordbox::master::Track) -> b
     };
     touched |= fill(&mut track.artist, &from.artist);
     touched |= fill(&mut track.album, &from.album);
+    // rekordbox's genre field is the one its browser shows and the one most
+    // people fill in there rather than in the file, so it is often the only
+    // place a genre was ever written down. Confidence stays at zero: it is
+    // somebody's answer, which a heard genre asks before replacing.
+    touched |= fill(&mut track.genre, &from.genre);
     // A title is never empty here — the scan falls back to the file name —
     // so it is only replaced when this one is still that fallback.
     let untitled = track.title.trim().is_empty()
@@ -1008,7 +1013,7 @@ impl Kept {
 /// and the cues and their loops are one, because a loop is a cue with an end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bring {
-    /// Names, year, rating, play count and My Tags.
+    /// Names, genre, year, rating, play count and My Tags.
     pub info: bool,
     /// The beat grid, or the tempo where there is no analysis file to read.
     pub grids: bool,
@@ -1375,6 +1380,7 @@ pub enum Field {
     Title,
     Album,
     Year,
+    Genre,
     Cues,
     Tags,
     Playlists,
@@ -1391,6 +1397,7 @@ impl Field {
             Field::Title => "title",
             Field::Album => "album",
             Field::Year => "year",
+            Field::Genre => "genre",
             Field::Cues => "cues",
             Field::Tags => "tags",
             Field::Playlists => "playlists",
@@ -3103,6 +3110,8 @@ mod tests {
         assert_eq!(track.artist, "Peverelist");
         assert_eq!(track.title, "Roll With The Punches");
         assert_eq!(track.album, "Livity Sound");
+        assert_eq!(track.genre, "Techno", "rekordbox's genre column, for the list's");
+        assert_eq!(track.genre_confidence, 0.0, "somebody's answer, not the model's");
         assert_eq!(track.year, Some(2019));
         assert_eq!(track.key, "8A");
         assert!((track.bpm - 128.02).abs() < 1e-9);
@@ -3124,6 +3133,7 @@ mod tests {
         track.artist = "Someone Else".into();
         track.title = "A Better Title".into();
         track.key = "3A".into();
+        track.genre = "Dub Techno".into();
         track.year = Some(2001);
         // Measured here, which is the case that matters: the grid on screen and
         // the cues placed against it have to stay one thing.
@@ -3143,6 +3153,7 @@ mod tests {
         assert_eq!(track.artist, "Someone Else");
         assert_eq!(track.title, "A Better Title");
         assert_eq!(track.key, "3A");
+        assert_eq!(track.genre, "Dub Techno");
         assert_eq!(track.year, Some(2001));
         assert_eq!(track.bpm, 174.0, "an analysed grid is not replaced");
         assert_eq!(track.cues.len(), 1);
