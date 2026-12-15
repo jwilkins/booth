@@ -193,6 +193,14 @@ pub fn check(track: &Track, deep: bool) -> Report {
     if fresh.from_tags {
         said(Field::Title, &track.title, &fresh.title);
     }
+    // The genre only where the collection has none. One it has that differs
+    // from the file's is usually the model's hearing or an answer somebody
+    // gave to the question about it, and reporting that here would ask the
+    // same thing twice and undo the answer with the footer's one button. A
+    // blank one is the file knowing something the list is not showing.
+    if track.genre.trim().is_empty() {
+        said(Field::Genre, &track.genre, &fresh.genre);
+    }
     said(
         Field::Year,
         &track.year.map(|y| y.to_string()).unwrap_or_default(),
@@ -556,6 +564,59 @@ mod tests {
 
         let report = check(library.get(id).unwrap(), false);
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real FLAC whose genre tag says `genre`, and the track for it.
+    fn a_file_tagged_with_genre(name: &str, genre: &str) -> (PathBuf, Library, u32) {
+        use booth_cli::audio::encode::{write_file, Codec, EncodeOptions};
+        let dir = std::env::temp_dir().join(format!("booth-verify-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("track.flac");
+        let audio = booth_cli::audio::Audio::new(44_100, vec![vec![0.0; 4_410]; 2]).unwrap();
+        write_file(&path, &audio, Codec::Flac, &EncodeOptions::default()).unwrap();
+        booth_cli::tag::write_tags(
+            &path,
+            &booth_cli::tag::Metadata { genre: Some(genre.into()), ..Default::default() },
+            booth_cli::tag::OnExisting::Overwrite,
+            None,
+        )
+        .unwrap();
+        let mut library = Library::new();
+        let id = library.add(&path);
+        let track = library.get_mut(id).unwrap();
+        track.bytes = std::fs::metadata(&path).unwrap().len();
+        (dir, library, id)
+    }
+
+    #[test]
+    fn a_blank_genre_where_the_file_has_one_is_offered_from_the_file() {
+        let (dir, library, id) = a_file_tagged_with_genre("genre-blank", "Tech House");
+        let report = check(library.get(id).unwrap(), false);
+        let genre = report.troubles.iter().find_map(|trouble| match trouble {
+            Trouble::Field { field: Field::Genre, stored, file } => Some((stored, file)),
+            _ => None,
+        });
+        assert_eq!(genre, Some((&String::new(), &"Tech House".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_genre_the_collection_has_is_not_reported_against_the_files() {
+        // Most likely the model's, or an answer to the question about it,
+        // which the footer's one button would otherwise undo.
+        let (dir, mut library, id) = a_file_tagged_with_genre("genre-kept", "Tech House");
+        library.get_mut(id).unwrap().genre = "Minimal".into();
+        let report = check(library.get(id).unwrap(), false);
+        assert!(
+            !report
+                .troubles
+                .iter()
+                .any(|t| matches!(t, Trouble::Field { field: Field::Genre, .. })),
+            "{:?}",
+            report.troubles
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
