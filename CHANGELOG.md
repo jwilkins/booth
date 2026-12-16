@@ -11,6 +11,42 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.4 — not yet tagged
+
+The genre column filled in for tracks that came from rekordbox, names typed in
+the inspector kept as the answer they are, and tests that hold the rules about
+renaming files and writing tags in place.
+
+**Genres**
+
+- The list's **Genre** column was nearly always blank for a track brought in
+  from rekordbox. The import now fills a blank genre from rekordbox's, and an
+  analysis fills a blank genre from the file's own tag before weighing what it
+  heard. A genre that came from rekordbox rather than the file or the model is
+  asked about, in **To review**, instead of being replaced.
+- **Check library** offers the file's genre for a track that has none, for
+  tracks analysed before this, behind the footer's approval like everything
+  else it reports.
+
+**Names**
+
+- An artist or title typed in the inspector now counts as an answer. Before,
+  it still counted as a guess off the file name, so the next **Identify** that
+  found no fingerprint put the file name back over it without asking, and a
+  fingerprint at the threshold replaced it. Only the field that was changed is
+  vouched for: typing a year leaves a guessed artist a guess.
+
+**Files are changed only when asked**
+
+- Booth renames a file only when a **Rename** question is answered yes in the
+  review inbox or a row is ticked in the collection check, as before. A test
+  now fails if a new way to rename a file appears anywhere in the source, and
+  another does the same for writing tags into a file.
+- Eight fixes from the last two releases could be undone without a test
+  noticing, every one of them about what reaches the file or the screen. Each
+  now has a test that fails without it, run on the settings a new Booth starts
+  with.
+
 ## 0.2.3 — 13 December 2026
 
 Background work on three queues of its own instead of one at a time, a window
