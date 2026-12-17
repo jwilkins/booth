@@ -11,11 +11,12 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
-## 0.2.4 — not yet tagged
+## 0.2.4 — 16 December 2026
 
 The genre column filled in for tracks that came from rekordbox, names typed in
-the inspector kept as the answer they are, and tests that hold the rules about
-renaming files and writing tags in place.
+the inspector kept as the answer they are, a missing-file find coloured by how
+sure it is again, and tests that hold the rules about renaming files and
+writing tags in place.
 
 **Genres**
 
@@ -35,6 +36,13 @@ renaming files and writing tags in place.
   found no fingerprint put the file name back over it without asking, and a
   fingerprint at the threshold replaced it. Only the field that was changed is
   vouched for: typing a year leaves a guessed artist a guess.
+
+**Missing files**
+
+- In **Missing tracks**, a find is green again when the name and size both
+  match and amber when only the name does, as it was before the sheet became a
+  choice. The percentage stayed but the colour had been lost, and down a long
+  list the colour is what tells the two apart.
 
 **Files are changed only when asked**
 
