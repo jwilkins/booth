@@ -44,7 +44,7 @@ fn write_library(path: &Path, key: &str) {
             ArtistID TEXT, AlbumID TEXT, GenreID TEXT, KeyID TEXT,
             BPM INTEGER, Length INTEGER, Rating INTEGER, ReleaseYear TEXT,
             Commnt TEXT, DJPlayCount INTEGER, StockDate TEXT,
-            rb_local_deleted INTEGER
+            rb_local_deleted INTEGER, RemixerID TEXT
         );
         CREATE TABLE djmdCue (
             ID TEXT, ContentID TEXT, InMsec INTEGER, OutMsec INTEGER, Kind INTEGER,
@@ -62,6 +62,7 @@ fn write_library(path: &Path, key: &str) {
         );
 
         INSERT INTO djmdArtist VALUES ('a1', 'Peverelist', 0);
+        INSERT INTO djmdArtist VALUES ('a2', 'Batu', 0);
         INSERT INTO djmdAlbum  VALUES ('b1', 'Livity Sound', 0);
         INSERT INTO djmdGenre  VALUES ('g1', 'Techno', 0);
         INSERT INTO djmdKey    VALUES ('k1', '8A', 1);
@@ -69,15 +70,15 @@ fn write_library(path: &Path, key: &str) {
         -- A folder path that is only the folder.
         INSERT INTO djmdContent VALUES
             ('c1', '/music/livity', 'Roll With The Punches.flac', 'Roll With The Punches',
-             'a1', 'b1', 'g1', 'k1', 12802, 372, 4, '2019', 'peak time', 17, '2019-05-01', 0);
+             'a1', 'b1', 'g1', 'k1', 12802, 372, 4, '2019', 'peak time', 17, '2019-05-01', 0, 'a2');
         -- A folder path that is already the whole path, which also happens.
         INSERT INTO djmdContent VALUES
             ('c2', '/music/Sirens.mp3', 'Sirens.mp3', 'Sirens',
-             'a1', NULL, NULL, NULL, 14000, 300, 0, NULL, NULL, 0, NULL, 0);
+             'a1', NULL, NULL, NULL, 14000, 300, 0, NULL, NULL, 0, NULL, 0, NULL);
         -- Deleted in the app, still in the file.
         INSERT INTO djmdContent VALUES
             ('c3', '/music', 'Thrown Away.flac', 'Thrown Away',
-             'a1', NULL, NULL, NULL, 12000, 100, 0, NULL, NULL, 0, NULL, 1);
+             'a1', NULL, NULL, NULL, 12000, 100, 0, NULL, NULL, 0, NULL, 1, NULL);
 
         -- OutMsec is -1 for a cue and the loop's end for a saved loop.
         INSERT INTO djmdCue VALUES ('q1', 'c1', 0,     -1,    0, 'top',  0);
@@ -143,6 +144,7 @@ fn a_library_comes_across_with_its_names_grids_and_cues() {
     assert_eq!(track.artist, "Peverelist");
     assert_eq!(track.album, "Livity Sound");
     assert_eq!(track.genre, "Techno");
+    assert_eq!(track.remixer, "Batu", "the Remixer column, by its artist row");
     assert_eq!(track.key, "8A");
     // Stored as hundredths, so a drifting grid survives the trip.
     assert!((track.bpm - 128.02).abs() < 1e-9, "{}", track.bpm);
