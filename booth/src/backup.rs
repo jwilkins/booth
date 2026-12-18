@@ -108,42 +108,10 @@ pub fn pioneer(root: &Path) -> Option<PathBuf> {
     PIONEER.iter().map(|name| root.join(name)).find(|path| path.is_dir())
 }
 
-/// The mount points worth looking at for a drive.
-///
-/// Removable media only, as far as each platform makes that distinguishable:
-/// every volume on macOS bar the boot disk, and the places a desktop Linux
-/// mounts a stick. Walking `/` looking for `PIONEER` folders is not on the
-/// table.
+/// The mount points worth looking at for a drive. The command line's
+/// `add` finds drives the same way, which is why the rule lives beside it.
 pub fn volumes() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut look = |at: &Path| {
-        let Ok(entries) = std::fs::read_dir(at) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                roots.push(path);
-            }
-        }
-    };
-
-    if cfg!(target_os = "macos") {
-        look(Path::new("/Volumes"));
-    } else {
-        for at in ["/media", "/run/media", "/mnt"] {
-            let at = Path::new(at);
-            look(at);
-            // Those two hold a folder per user before the volumes themselves.
-            let Ok(entries) = std::fs::read_dir(at) else { continue };
-            for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    look(&entry.path());
-                }
-            }
-        }
-    }
-    roots.sort();
-    roots.dedup();
-    roots
+    booth_cli::volume::mounted()
 }
 
 /// Whether `path` is on one of the [`volumes`]: a drive plugged in from
