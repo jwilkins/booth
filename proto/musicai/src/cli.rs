@@ -58,6 +58,9 @@ pub enum Command {
     Anlz(AnlzArgs),
     /// Build a whole USB drive a Pioneer/AlphaTheta player can browse.
     Export(ExportArgs),
+    /// Add files to every rekordbox USB drive plugged in, keeping everything
+    /// already on them.
+    Add(AddArgs),
     /// Say what each generation of player will see on a drive, and where its
     /// two databases disagree. Reads; changes nothing.
     Audit(AuditArgs),
@@ -697,6 +700,55 @@ pub struct ExportArgs {
     /// settings comes from a library that has been keeping one.
     #[arg(skip)]
     pub settings: Vec<crate::export::settings::File>,
+}
+
+/// What to add, and to which drives.
+#[derive(Args, Clone, Debug)]
+pub struct AddArgs {
+    #[command(flatten)]
+    pub input: InputArgs,
+
+    /// The drive to add to, e.g. `/Volumes/USB`. Repeat for more than one.
+    ///
+    /// Without it, every mounted drive carrying a player's database is added
+    /// to: on a Mac, every volume under `/Volumes` with a
+    /// `PIONEER/rekordbox/export.pdb`. A drive named here has to carry one
+    /// too, because adding to a drive that has none is `export`'s job.
+    #[arg(long, short = 'o', value_name = "DIR")]
+    pub drive: Vec<PathBuf>,
+
+    /// The playlist the added tracks go at the end of. A top-level playlist of
+    /// this name is added to when the drive has one, and made when it does
+    /// not.
+    #[arg(long, value_name = "NAME", default_value = "Booth")]
+    pub playlist: String,
+
+    /// The oldest player the drive has to work on. See `export --player`.
+    #[arg(long, value_name = "MODEL", value_enum, default_value_t = crate::compat::Player::default())]
+    pub player: crate::compat::Player,
+
+    /// Override the detected tempo, in BPM, for every file named.
+    #[arg(long, value_name = "BPM")]
+    pub bpm: Option<f64>,
+
+    /// Say which drives would be added to and what would go on, and write
+    /// nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Write to a drive that looks too small for what is going on it.
+    #[arg(long)]
+    pub no_space_check: bool,
+
+    /// The key for the drive's OneLibrary database. See `export
+    /// --onelibrary-key`.
+    #[arg(long, value_name = "KEY")]
+    pub onelibrary_key: Option<String>,
+
+    /// What new tracks say in `analysedBits` in the OneLibrary database. See
+    /// `export --analysed-bits`.
+    #[arg(long, value_name = "N")]
+    pub analysed_bits: Option<i64>,
 }
 
 /// One playlist to write onto a drive, named by the files that belong to it.
