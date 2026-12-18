@@ -287,3 +287,29 @@ fn a_signed_app_is_allowed_an_audio_input_and_says_why_it_wants_one() {
         "the signing step does not hand codesign the entitlements"
     );
 }
+
+#[test]
+fn a_pre_release_suffix_is_left_out_of_the_plist_because_macos_takes_only_digits_and_dots() {
+    let dir = Scratch::new("prerelease");
+    let app = bundle(&dir.0, "0.2.5-nightly");
+    let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+
+    assert!(plist.contains("<string>0.2.5</string>"), "the numeric part is missing");
+    assert!(!plist.contains("nightly"), "the suffix reached the plist");
+}
+
+#[test]
+fn a_version_with_no_number_in_front_fails_before_anything_is_built() {
+    let dir = Scratch::new("badversion");
+    let binary = stub(&dir.0);
+    let output = Command::new("bash")
+        .arg(repo().join("scripts/make-bundle.sh"))
+        .args([&binary, &binary])
+        .arg(&dir.0)
+        .arg("nightly")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success(), "a bundle macOS would refuse was built");
+    assert!(!dir.0.join("Booth.app").exists(), "a half-built app was left behind");
+}

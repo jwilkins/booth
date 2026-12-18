@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "booth"
-version = "0.2.4"
+version = "0.2.5-nightly"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "booth-batch"
-version = "0.2.4"
+version = "0.2.5-nightly"
 dependencies = [
  "anyhow",
  "async-std",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "booth-cli"
-version = "0.2.4"
+version = "0.2.5-nightly"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
