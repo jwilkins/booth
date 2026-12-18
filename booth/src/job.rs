@@ -937,6 +937,7 @@ pub fn read_record(id: u32, path: &Path, hashes: bool) -> Track {
 
     track.artist = tagged_artist.unwrap_or_default();
     track.album = metadata.album.unwrap_or_default();
+    track.remixer = metadata.remixer.unwrap_or_default();
     track.title = tagged_title
         .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_default();

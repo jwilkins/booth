@@ -62,6 +62,7 @@ fn metadata() -> Metadata {
         release_group_mbid: Some("rg-mbid".into()),
         artist_mbid: Some("art-mbid".into()),
         acoustid: Some("acoust-id".into()),
+        remixer: None,
     }
 }
 
@@ -567,4 +568,34 @@ fn a_heard_genre_fills_a_blank_and_never_replaces_a_tagged_one_unasked() {
         write_tags(&path, &other, OnExisting::Overwrite, None).unwrap();
         assert_eq!(read(&path).as_deref(), Some("Techno"));
     }
+}
+
+#[test]
+fn a_remixer_tag_is_read_from_a_flac_and_an_mp3() {
+    let dir = Scratch::new("remixer-read");
+
+    let flac = dir.track(Codec::Flac);
+    let mut tag = metaflac::Tag::read_from_path(&flac).unwrap();
+    tag.set_vorbis("REMIXER", vec!["Batu"]);
+    tag.save().unwrap();
+    assert_eq!(booth_cli::tag::read_metadata(&flac).unwrap().remixer.as_deref(), Some("Batu"));
+
+    let mp3 = dir.track(Codec::Mp3);
+    let mut tag = id3::Tag::new();
+    id3::TagLike::set_text(&mut tag, "TPE4", "Hodge");
+    tag.write_to_path(&mp3, id3::Version::Id3v24).unwrap();
+    assert_eq!(booth_cli::tag::read_metadata(&mp3).unwrap().remixer.as_deref(), Some("Hodge"));
+}
+
+#[test]
+fn a_remixer_is_never_written_to_a_file() {
+    // Read for the query bar and nothing else: tagging a file with a remixer
+    // nobody asked for would be a change made without approval.
+    let dir = Scratch::new("remixer-unwritten");
+    let path = dir.track(Codec::Flac);
+    let metadata = Metadata { remixer: Some("Batu".into()), ..metadata() };
+
+    write_tags(&path, &metadata, OnExisting::Overwrite, None).unwrap();
+    assert_eq!(vorbis(&path, "REMIXER"), None);
+    assert_eq!(vorbis(&path, "MIXARTIST"), None);
 }
