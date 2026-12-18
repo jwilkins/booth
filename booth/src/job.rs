@@ -3520,6 +3520,38 @@ mod tests {
     }
 
     #[test]
+    fn files_picked_one_by_one_are_imported_without_the_rest_of_their_folder() {
+        let dir = scratch("import-files");
+        write_beats(&dir.join("picked.wav"), 128.0, 1);
+        write_beats(&dir.join("also-picked.wav"), 128.0, 1);
+        write_beats(&dir.join("left-alone.wav"), 128.0, 1);
+
+        let mut runner = Runner::start(
+            Job::Import {
+                paths: vec![dir.join("picked.wav"), dir.join("also-picked.wav")],
+                recursive: true,
+            },
+            Arc::new(|| {}),
+        );
+        runner.join();
+
+        let mut names: Vec<String> = runner
+            .drain()
+            .iter()
+            .filter_map(|u| match u {
+                Update::Imported(track) => {
+                    Some(track.path.file_name()?.to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["also-picked.wav", "picked.wav"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_folder_an_import_was_pointed_at_is_nobodys_name() {
         // `scratch` hands back a folder with an ordinary name; a file directly
         // in it would otherwise be filed under it, as every untagged file in
