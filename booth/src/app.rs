@@ -484,6 +484,9 @@ pub struct App {
     reviewing: bool,
     /// The question open in the inbox.
     review_focus: Option<(crate::review::Kind, u32)>,
+    /// What is being typed over a question in the inbox, in place of any of
+    /// the answers it offers. See `inbox.rs`.
+    review_edit: Option<inbox::ReviewEdit>,
     /// Where each kind's bulk-accept slider sits, for this session.
     review_cuts: std::collections::HashMap<crate::review::Kind, f32>,
     /// What the last job to end left behind. See `tasks.rs`.
@@ -905,6 +908,10 @@ enum Pending {
         edit: crate::library::PhraseEdit,
     },
     TogglePlayback(u32),
+    /// Names and a genre typed over a question in the inbox. Pushed after the
+    /// question's own answer, so that keeping what was there cannot put the
+    /// file's genre back over the one just typed.
+    TypedInReview(Box<inbox::ReviewEdit>),
     /// Change how the waveform is coloured.
     PaintAs(wave::Paint),
     /// Turn the transport round: where you are, or what is left.
@@ -1351,6 +1358,7 @@ impl App {
             review_signature: 0,
             reviewing: false,
             review_focus: None,
+            review_edit: None,
             review_cuts: std::collections::HashMap::new(),
             finished: None,
             editing_words: None,
@@ -10564,6 +10572,10 @@ impl App {
                     }
                 }
                 Pending::CancelEdit => self.editing = None,
+                Pending::TypedInReview(edit) => {
+                    self.apply_review_edit(*edit);
+                    touched = true;
+                }
                 Pending::Resort => relist = true,
                 Pending::WriteTags(id) => {
                     self.write_tags(id, booth_cli::tag::OnExisting::Overwrite)
