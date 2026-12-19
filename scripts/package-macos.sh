@@ -37,13 +37,14 @@ VERSION=$(awk -F'"' '/^version = /{print $2; exit}' "$REPO/booth/Cargo.toml")
 # both shipping `booth-0.1.0.dmg` are two files nobody can tell apart. The tag
 # wins when there is one, with any leading `v` dropped.
 #
-# Only when it is digits and dots, because this becomes CFBundleVersion, and
-# macOS takes nothing else there — a bundle with `v0.2-rc1` in that field is
-# one Finder and Gatekeeper both object to. Anything else falls back to the
-# manifest rather than shipping something that will not launch.
+# Only when it is digits and dots, optionally followed by a pre-release
+# suffix such as `-nightly` or `-rc1`. The suffix names the disk image and
+# make-bundle.sh leaves it out of CFBundleVersion, where macOS takes nothing
+# but digits and dots. Anything else falls back to the manifest rather than
+# shipping something that will not launch.
 if [ -n "${BOOTH_VERSION:-}" ]; then
 	tagged=${BOOTH_VERSION#v}
-	if printf '%s' "$tagged" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+	if printf '%s' "$tagged" | grep -Eq '^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$'; then
 		VERSION=$tagged
 	else
 		echo "==> BOOTH_VERSION=$BOOTH_VERSION is not a version macOS accepts;" \

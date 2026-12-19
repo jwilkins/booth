@@ -34,6 +34,16 @@ OUT_DIR=$3
 # is right for one release and wrong for every one after it.
 VERSION=${4:-$(awk -F'"' '/^version = /{print $2; exit}' "$REPO/booth/Cargo.toml")}
 
+# CFBundleShortVersionString and CFBundleVersion take digits and dots and
+# nothing else, so a pre-release such as 0.2.5-nightly goes in as 0.2.5. The
+# suffix still names the disk image; it is only the bundle that cannot hold it.
+# Checked before anything is copied, so a bad version leaves no half-built app.
+BUNDLE_VERSION=${VERSION%%-*}
+if ! printf '%s' "$BUNDLE_VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+	echo "$VERSION has no version macOS accepts in front of its suffix" >&2
+	exit 1
+fi
+
 RESOURCES=$REPO/packaging/macos
 APP=$OUT_DIR/Booth.app
 
@@ -80,7 +90,7 @@ fi
 
 install -m 644 "$RESOURCES/icon.icns" "$APP/Contents/Resources/icon.icns"
 
-sed "s/__VERSION__/$VERSION/g" "$RESOURCES/Info.plist" >"$APP/Contents/Info.plist"
+sed "s/__VERSION__/$BUNDLE_VERSION/g" "$RESOURCES/Info.plist" >"$APP/Contents/Info.plist"
 
 # Ancient, and still what Finder looks at to decide a directory is an app.
 printf 'APPL????' >"$APP/Contents/PkgInfo"
