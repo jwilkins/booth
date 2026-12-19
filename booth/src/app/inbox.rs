@@ -32,6 +32,49 @@ pub(super) enum Reply {
     Edit,
 }
 
+/// Names and a genre being typed over one question, in place of any of the
+/// answers it offers.
+///
+/// Every answer a question gives is somebody else's guess: the fingerprint's,
+/// the model's, the path's. When none of them is right the person knows what
+/// is, and sending them to the inspector to type it leaves the question behind
+/// to be answered again, over what they typed.
+pub(super) struct ReviewEdit {
+    pub kind: Kind,
+    /// The four names, as the inspector edits them, so saving is the
+    /// inspector's own save.
+    pub names: Edit,
+    pub genre: String,
+    /// The genre when the fields were filled in, to tell typing from the
+    /// record changing underneath.
+    pub genre_taken: String,
+}
+
+impl ReviewEdit {
+    fn of(kind: Kind, track: &Track) -> Self {
+        Self {
+            kind,
+            names: Edit::of(track),
+            genre: track.genre.clone(),
+            genre_taken: track.genre.clone(),
+        }
+    }
+
+    fn differs_from(&self, track: &Track) -> bool {
+        self.names.differs_from(track) || self.genre.trim() != track.genre
+    }
+}
+
+/// Whether what is typed over a question answers it.
+///
+/// A match and a naming question are about the names, and a genre question
+/// about the genre, so typing them is the answer: the question is closed as
+/// kept, and what is kept is what was typed. Words and a rename are about
+/// something else, the lyrics and the file's name, and stay to be answered.
+fn typing_answers(kind: Kind) -> bool {
+    matches!(kind, Kind::Match | Kind::Naming | Kind::Genre)
+}
+
 impl App {
     /// Read the inbox from beside the collection, dropping anything about a
     /// track the collection no longer has.
@@ -300,7 +343,7 @@ impl App {
 
     /// The keys the inbox answers to, while it is showing and nothing is
     /// being typed: up and down to move, return for yes, K to keep what is
-    /// there, L for later.
+    /// there, L for later, space to play the track.
     pub(super) fn review_keys(&mut self, i: &mut egui::InputState) {
         let entries = self.review_entries();
         if entries.is_empty() {
@@ -329,6 +372,11 @@ impl App {
         if i.consume_key(egui::Modifiers::NONE, egui::Key::L) {
             self.put_off(entry.kind, entry.id);
             answered = true;
+        }
+        // Space is play everywhere else in Booth, and a question about what a
+        // track is called is often answered by hearing it.
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+            self.pending.push(Pending::TogglePlayback(entry.id));
         }
         // Onto the next one, which is where the one just answered was: a long
         // review is a run of single key presses, not a key and a click each.
@@ -533,10 +581,13 @@ impl App {
             .fill(if open { theme::booth_2() } else { Color32::TRANSPARENT });
         let mut answer: Option<Reply> = None;
         let mut put_off = false;
+        let mut play = false;
+        let mut edit = false;
         let response = frame
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    play = self.review_play_button(ui, entry.id);
                     let (score, colour) = match entry.confidence {
                         Some(c) => (
                             confidence_text(entry.kind, c),
@@ -563,6 +614,14 @@ impl App {
                     return;
                 }
                 ui.add_space(4.0);
+                if self
+                    .review_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.kind == entry.kind && edit.names.id == entry.id)
+                {
+                    self.review_editor(ui, entry);
+                    return;
+                }
                 let (lines, replies) = self.review_lines(entry);
                 if let Some(n) = choice::lines(ui, &lines) {
                     answer = Some(replies[n]);
@@ -577,6 +636,16 @@ impl App {
                     {
                         put_off = true;
                     }
+                    if ui
+                        .button("Edit\u{2026}")
+                        .on_hover_text(
+                            "None of these? Type the names and genre yourself. Nothing changes \
+                             until you save.",
+                        )
+                        .clicked()
+                    {
+                        edit = true;
+                    }
                 });
             })
             .response;
@@ -586,8 +655,160 @@ impl App {
         if put_off {
             self.put_off(entry.kind, entry.id);
         }
-        if !open && response.interact(egui::Sense::click()).clicked() {
+        if edit {
+            if let Some(track) = self.library.get(entry.id) {
+                self.review_edit = Some(ReviewEdit::of(entry.kind, track));
+            }
+        }
+        if play {
             self.focus_review(entry);
+            self.pending.push(Pending::TogglePlayback(entry.id));
+        } else if !open && response.interact(egui::Sense::click()).clicked() {
+            self.focus_review(entry);
+        }
+    }
+
+    /// Play or pause a question's track, from its row. Says whether it was
+    /// pressed.
+    ///
+    /// On every row rather than only the open one: hearing a track is how a
+    /// DJ knows what it is, and that is the question most of these ask.
+    fn review_play_button(&self, ui: &mut Ui, id: u32) -> bool {
+        let playing = self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.loaded() == Some(id) && player.is_playing());
+        let waiting = self.loading.is_some_and(|(loading, _)| loading == id);
+        let label = match (playing, waiting) {
+            (_, true) => theme::SPINNER,
+            (true, _) => "\u{23F8}",
+            (false, _) => "\u{25B6}",
+        };
+        let button =
+            egui::Button::new(RichText::new(label).font(theme::mono(10.0)).color(match playing {
+                true => theme::booth(),
+                false => theme::text(),
+            }))
+            .fill(if playing { theme::go() } else { theme::booth_2() })
+            .min_size(egui::vec2(22.0, 16.0));
+        let response = ui.add_enabled(self.player.is_some(), button);
+        let response = match &self.player_problem {
+            Some(problem) => response.on_disabled_hover_text(format!("No audio out: {problem}")),
+            None => response.on_disabled_hover_text("No audio out."),
+        };
+        response
+            .on_hover_text(match playing {
+                true => "Pause. Space.",
+                false => "Hear this track. Space.",
+            })
+            .clicked()
+    }
+
+    /// The fields typed over a question, in place of its answers.
+    fn review_editor(&mut self, ui: &mut Ui, entry: Entry) {
+        let Some(track) = self.library.get(entry.id).cloned() else {
+            self.review_edit = None;
+            return;
+        };
+        let Some(edit) = self.review_edit.as_mut() else { return };
+        // Taken again while nothing has been typed, as the inspector does, so
+        // a lookup landing meanwhile is shown rather than hidden behind a copy.
+        if edit.names.untouched() && edit.genre == edit.genre_taken {
+            *edit = ReviewEdit::of(entry.kind, &track);
+        }
+
+        let mut save = false;
+        let mut cancel = false;
+        egui::Grid::new(("review-edit", entry.id)).num_columns(2).spacing([8.0, 4.0]).show(
+            ui,
+            |ui| {
+                let width = (ui.available_width() - 80.0).clamp(160.0, 420.0);
+                let field = |ui: &mut Ui, label: &str, value: &mut String| {
+                    let caption =
+                        ui.label(RichText::new(label).color(theme::dim()).size(theme::SMALL));
+                    ui.add(
+                        egui::TextEdit::singleline(value)
+                            .desired_width(width)
+                            .font(theme::sans(theme::BODY)),
+                    )
+                    .labelled_by(caption.id);
+                    ui.end_row();
+                };
+                field(ui, "Title", &mut edit.names.names.title);
+                field(ui, "Artist", &mut edit.names.names.artist);
+                field(ui, "Album", &mut edit.names.names.album);
+                field(ui, "Year", &mut edit.names.names.year);
+                field(ui, "Genre", &mut edit.genre);
+            },
+        );
+        let changed = edit.differs_from(&track);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            if ui
+                .add_enabled(changed, egui::Button::new("Save"))
+                .on_hover_text(match typing_answers(entry.kind) {
+                    true => "Use these instead of any of the answers, and close the question.",
+                    false => "Use these names. The question stays, to be answered on its own.",
+                })
+                .on_disabled_hover_text("Nothing has been changed yet.")
+                .clicked()
+            {
+                save = true;
+            }
+            if ui.button("Cancel").on_hover_text("Back to the answers. Nothing is kept.").clicked()
+            {
+                cancel = true;
+            }
+        });
+        let lands = match self.config.write_tags {
+            crate::config::WriteTags::Never => "Saving changes the collection, not the file.",
+            crate::config::WriteTags::Fill => {
+                "Saving changes the collection, and writes into the file where it has nothing."
+            }
+            crate::config::WriteTags::Always => {
+                "Saving changes the collection and the file's tags."
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            ui.label(RichText::new(lands).color(theme::dim()).size(theme::SMALL));
+        });
+
+        if cancel {
+            self.review_edit = None;
+        }
+        if save {
+            let Some(edit) = self.review_edit.take() else { return };
+            if typing_answers(entry.kind) {
+                self.reply(entry.kind, entry.id, Reply::No);
+            }
+            self.pending.push(Pending::TypedInReview(Box::new(edit)));
+        }
+    }
+
+    /// Put what was typed over a question into the collection.
+    pub(super) fn apply_review_edit(&mut self, edit: ReviewEdit) {
+        let id = edit.names.id;
+        let genre = edit.genre.trim().to_string();
+        // Against what the field started as, not what the track has now:
+        // keeping the file's genre has just been answered, and a genre field
+        // nobody touched would otherwise put the old one back over it.
+        let typed_genre = genre != edit.genre_taken.trim();
+        crate::info!("#{id}: names typed over a {} question", edit.kind.singular());
+        // The names go through the inspector's own save, so they are marked
+        // as somebody's answer and written to the file exactly as there.
+        self.apply_edit(edit.names);
+        let Some(track) = self.library.get_mut(id) else { return };
+        if !typed_genre || genre == track.genre {
+            return;
+        }
+        // Typed, so chosen, with no confidence: it is nobody's guess.
+        track.genre = genre;
+        track.genre_confidence = 0.0;
+        track.genre_chosen = true;
+        if let Some(on_existing) = self.config.write_tags.on_existing() {
+            self.write_genre(id, on_existing);
         }
     }
 
@@ -1411,5 +1632,130 @@ mod tests {
         harness.get_by_label("To review").click();
         harness.run();
         assert!(harness.state().reviewing);
+    }
+
+    fn inbox(app: App) -> Harness<'static, App> {
+        let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_state(
+            |ctx, app: &mut App| {
+                ctx.input_mut(|i| app.review_keys(i));
+                egui::CentralPanel::default().show(ctx, |ui| app.review_pane(ui));
+            },
+            app,
+        );
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn space_in_the_inbox_plays_the_track_the_open_question_is_about() {
+        let mut app = window("space");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.95);
+        ask_match(&mut app, b, 0.7);
+        app.reviewing = true;
+        app.review_focus = Some((Kind::Match, b));
+        let mut harness = inbox(app);
+        harness.key_press(egui::Key::Space);
+        harness.run();
+        let app = harness.state();
+        assert!(matches!(app.pending.as_slice(), [Pending::TogglePlayback(id)] if *id == b));
+        assert_eq!(app.questions.len(), 2, "playing a track should answer nothing");
+    }
+
+    #[test]
+    fn every_question_has_a_play_button_and_without_audio_out_it_cannot_be_pressed() {
+        let mut app = window("play-buttons");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.95);
+        app.hear_genre(b, "Dub Techno", 0.4, "Techno");
+        app.reviewing = true;
+        let harness = inbox(app);
+        use egui_kittest::kittest::NodeT;
+        let buttons: Vec<_> = harness.query_all_by_label("\u{25B6}").collect();
+        assert_eq!(buttons.len(), 2, "one per question, closed or open");
+        assert!(harness.state().player.is_none(), "the tests run with no audio device");
+        assert!(buttons.iter().all(|b| b.accesskit_node().is_disabled()));
+    }
+
+    /// Opens the editor over the open question, has the fields say what
+    /// `typing` makes them, and saves.
+    fn type_over(harness: &mut Harness<'static, App>, typing: impl FnOnce(&mut ReviewEdit)) {
+        harness.get_by_label("Edit\u{2026}").click();
+        harness.run();
+        typing(harness.state_mut().review_edit.as_mut().expect("the editor did not open"));
+        harness.run();
+        harness.get_by_label("Save").click();
+        harness.run();
+        harness.state_mut().apply_pending(&egui::Context::default());
+        harness.run();
+    }
+
+    #[test]
+    fn names_typed_over_a_match_are_kept_and_the_match_is_not_asked_again() {
+        let mut app = window("typed-match");
+        let a = track(&mut app, "a");
+        ask_match(&mut app, a, 0.8);
+        app.reviewing = true;
+        let mut harness = inbox(app);
+        type_over(&mut harness, |edit| {
+            edit.names.names.artist = "Objekt".into();
+            edit.names.names.title = "Ganzfeld".into();
+        });
+        let app = harness.state();
+        assert!(app.questions.is_empty(), "typing the names should have answered the match");
+        let track = app.library.get(a).unwrap();
+        assert_eq!((track.artist.as_str(), track.title.as_str()), ("Objekt", "Ganzfeld"));
+        assert!(track.from_tags, "typed names are somebody's answer, not a guess");
+    }
+
+    #[test]
+    fn a_genre_typed_over_a_genre_question_is_the_chosen_genre() {
+        let mut app = window("typed-genre");
+        let a = track(&mut app, "a");
+        app.hear_genre(a, "Dub Techno", 0.4, "Techno");
+        app.reviewing = true;
+        let mut harness = inbox(app);
+        type_over(&mut harness, |edit| edit.genre = "Electro".into());
+        let app = harness.state();
+        assert!(app.genre_questions.is_empty());
+        let track = app.library.get(a).unwrap();
+        assert_eq!((track.genre.as_str(), track.genre_chosen), ("Electro", true));
+        assert_eq!(track.genre_confidence, 0.0, "a typed genre is nobody's guess");
+    }
+
+    #[test]
+    fn a_genre_question_answered_by_typing_only_names_keeps_the_files_genre() {
+        let mut app = window("typed-names-over-genre");
+        let a = track(&mut app, "a");
+        app.hear_genre(a, "Dub Techno", 0.4, "Techno");
+        app.reviewing = true;
+        let mut harness = inbox(app);
+        type_over(&mut harness, |edit| edit.names.names.title = "Ganzfeld".into());
+        let app = harness.state();
+        assert!(app.genre_questions.is_empty());
+        let track = app.library.get(a).unwrap();
+        assert_eq!(track.title, "Ganzfeld");
+        assert_eq!(track.genre, "Techno", "keeping should take the file's, as K does");
+    }
+
+    #[test]
+    fn cancelling_the_editor_changes_nothing_and_leaves_the_question() {
+        let mut app = window("typed-cancel");
+        let a = track(&mut app, "a");
+        ask_match(&mut app, a, 0.8);
+        app.reviewing = true;
+        let title = app.library.get(a).unwrap().title.clone();
+        let mut harness = inbox(app);
+        harness.get_by_label("Edit\u{2026}").click();
+        harness.run();
+        harness.state_mut().review_edit.as_mut().unwrap().names.names.title = "Nope".into();
+        harness.run();
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        let app = harness.state();
+        assert!(app.review_edit.is_none());
+        assert!(app.pending.is_empty());
+        assert_eq!(app.questions.len(), 1);
+        assert_eq!(app.library.get(a).unwrap().title, title);
     }
 }

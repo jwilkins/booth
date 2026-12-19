@@ -88,6 +88,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
          and a genre question answered \"take the heard one\", which overwrites because it was \
          answered, unless Write tags is never",
     ),
+    (
+        "booth/src/app/inbox.rs",
+        "self.write_genre(",
+        1,
+        "a genre somebody typed over a question in the review inbox and saved, only as \
+         Settings > Write tags says, the same as the inspector's Save does for the names",
+    ),
 ];
 
 /// What counts as a road in. A writer named in no file here is one Booth does
