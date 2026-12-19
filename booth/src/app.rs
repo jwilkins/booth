@@ -1137,7 +1137,11 @@ const MISSING_ROWS: usize = 300;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Picking {
+    /// Folders of music, walked for every file the library takes.
     Music,
+    /// Single files, for the track that is not worth a folder: one download,
+    /// one promo out of a folder of other things.
+    MusicFiles,
     /// A rekordbox `master.db`, or the folder holding one.
     Rekordbox,
     /// A file for one missing track: see [`App::choosing_for`].
@@ -3219,7 +3223,7 @@ impl App {
         brought
     }
 
-    /// **Add music**: folders, the rekordbox library on this computer where
+    /// **Add music**: folders or single files, the rekordbox library on this computer where
     /// there is one, and the tracks the collection has no file for.
     ///
     /// The rekordbox item is left out rather than greyed where no library was
@@ -3233,6 +3237,14 @@ impl App {
                 if ui.button("Folders…").on_hover_text("Pick folders of music to add.").clicked()
                 {
                     self.want_pick = Some(Picking::Music);
+                    ui.close();
+                }
+                if ui
+                    .button("Files…")
+                    .on_hover_text("Pick one or more music files to add, without their folder.")
+                    .clicked()
+                {
+                    self.want_pick = Some(Picking::MusicFiles);
                     ui.close();
                 }
                 if let Some(found) = &found {
@@ -3264,7 +3276,9 @@ impl App {
                 }
             })
             .response
-            .on_hover_text("Add folders of music, import from rekordbox, or find missing tracks.");
+            .on_hover_text(
+                "Add folders or files of music, import from rekordbox, or find missing tracks.",
+            );
         });
     }
 
@@ -16349,6 +16363,19 @@ impl App {
                     .iter()
                     .map(|f| f.path().to_path_buf())
                     .collect(),
+                // Filtered to what the library takes, because a file picked
+                // by hand is taken whatever its extension: the import only
+                // filters what it finds by walking a folder.
+                Picking::MusicFiles => block_on(
+                    dialog
+                        .set_title("Add music files")
+                        .add_filter("audio", &booth_cli::discover::LIBRARY)
+                        .pick_files(),
+                )
+                .unwrap_or_default()
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect(),
                 Picking::Settings => {
                     block_on(dialog.set_title("The drive to take My Settings from").pick_folder())
                         .into_iter()
@@ -16418,7 +16445,7 @@ impl App {
         self.pick = None;
 
         match what {
-            Picking::Music if !paths.is_empty() => self.import(paths),
+            Picking::Music | Picking::MusicFiles if !paths.is_empty() => self.import(paths),
             Picking::MissingFile => {
                 let was = self.choosing_for.take();
                 if let (Some(was), Some(path)) = (was, paths.into_iter().next()) {
@@ -16469,7 +16496,7 @@ impl App {
                     sheet.folder = Some(path);
                 }
             }
-            Picking::Music => {}
+            Picking::Music | Picking::MusicFiles => {}
         }
     }
 }
@@ -18244,6 +18271,12 @@ mod tests {
             harness.get_by_label("Folders…").click();
             harness.run();
             assert!(harness.state().want_pick == Some(Picking::Music));
+            harness.state_mut().want_pick = None;
+            harness.get_by_label("Add music…").click();
+            harness.run();
+            harness.get_by_label("Files…").click();
+            harness.run();
+            assert!(harness.state().want_pick == Some(Picking::MusicFiles));
 
             let mut found = app("add-music-rekordbox");
             found.rekordbox = Some(booth_cli::rekordbox::master::Installation {
