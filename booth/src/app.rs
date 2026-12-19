@@ -7641,8 +7641,9 @@ impl App {
                         .color(theme::dim()),
                 );
             let response = ui.add(field).on_hover_text(
-                "Narrow the browser to what matches. Words match the artist, title and album; \
-                 bpm:, key:, tag:, played:, added: and missing: ask about one thing each. \
+                "Narrow the browser to what matches. Words match the artist, track name, album, \
+                 genre and remixer; artist:, title:, album:, genre:, remixer:, bpm:, key:, \
+                 tag:, played:, added: and missing: ask about one thing each. \
                  \u{2318}K from anywhere puts the cursor here.",
             );
             if self.focus_bar {

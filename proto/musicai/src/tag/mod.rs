@@ -154,6 +154,10 @@ pub struct Metadata {
     pub release_group_mbid: Option<String>,
     pub artist_mbid: Option<String>,
     pub acoustid: Option<String>,
+    /// Who remixed it: ID3's `TPE4`, Vorbis's `REMIXER`, or iTunes's freeform
+    /// `REMIXER`. Read and never written — it is not a [`Field`], so nothing
+    /// this crate writes to a file can come to carry a remixer it guessed.
+    pub remixer: Option<String>,
 }
 
 impl Metadata {
@@ -169,6 +173,8 @@ impl Metadata {
             // a lookup that guessed one would be the kind of answer the tag
             // policy exists to protect people from.
             genre: None,
+            // Read off files only; a lookup has no business supplying one.
+            remixer: None,
             // Fall back to the recording's own artist when the release does not
             // name one, which is the common case for a single-artist album.
             album_artist: release
@@ -317,6 +323,9 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
             for field in Field::ALL {
                 set_field(&mut metadata, field, target.get(field));
             }
+            metadata.remixer = REMIXER_KEYS.iter().find_map(|key| {
+                tag.get_vorbis(key).and_then(|mut values| values.next().map(str::to_string))
+            });
         }
         Some(TagKind::Id3) => {
             let mut tag = id3::Tag::read_from_path(path).unwrap_or_default();
@@ -324,6 +333,9 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
             for field in Field::ALL {
                 set_field(&mut metadata, field, target.get(field));
             }
+            metadata.remixer = id3::TagLike::get(&tag, "TPE4")
+                .and_then(|frame| frame.content().text())
+                .map(|text| text.replace('\0', "/"));
         }
         Some(TagKind::Mp4) => {
             // A file that will not parse is left with nothing rather than
@@ -334,6 +346,11 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
                 for field in Field::ALL {
                     set_field(&mut metadata, field, target.get(field));
                 }
+                metadata.remixer = REMIXER_KEYS.iter().find_map(|key| {
+                    let ident = mp4ameta::FreeformIdent::new_static("com.apple.iTunes", key);
+                    let found = tag.strings_of(&ident).next().map(str::to_string);
+                    found
+                });
             }
         }
         Some(TagKind::Ogg) => {
@@ -349,6 +366,10 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
                         .map(|(_, value)| value.clone());
                     set_counted(&mut metadata, field, value);
                 }
+                metadata.remixer = pairs
+                    .iter()
+                    .find(|(key, _)| REMIXER_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)))
+                    .map(|(_, value)| value.clone());
             }
         }
         Some(TagKind::Wma) => {
@@ -363,9 +384,15 @@ pub fn read_metadata(path: &Path) -> Result<Metadata> {
         Some(TagKind::None) => {}
         None => bail!("cannot tell what kind of file {} is", path.display()),
     }
+    metadata.remixer = metadata.remixer.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
 
     Ok(metadata)
 }
+
+/// The names a remixer goes by outside ID3, which has `TPE4`. `REMIXER` is
+/// what Picard and Mp3tag write; `MIXARTIST` is the older spelling some
+/// taggers still use, and is what `TPE4` maps to in theirs.
+const REMIXER_KEYS: [&str; 2] = ["REMIXER", "MIXARTIST"];
 
 fn set_field(metadata: &mut Metadata, field: Field, value: Option<String>) {
     let Some(value) = value else { return };
@@ -885,6 +912,7 @@ mod tests {
             release_group_mbid: Some("rg-mbid".into()),
             artist_mbid: Some("art-mbid".into()),
             acoustid: Some("acoust-id".into()),
+            remixer: None,
         }
     }
 

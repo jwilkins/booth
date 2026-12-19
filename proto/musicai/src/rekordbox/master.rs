@@ -28,6 +28,9 @@ pub struct Track {
     pub title: String,
     pub album: String,
     pub genre: String,
+    /// The Remixer field rekordbox's browser shows (`djmdContent.RemixerID`,
+    /// a row of `djmdArtist`), or empty.
+    pub remixer: String,
     pub year: Option<u32>,
     pub bpm: f64,
     /// Camelot or whatever rekordbox stored as the key's name.
@@ -301,7 +304,7 @@ impl Present {
     }
 }
 
-const TRACK_COLUMNS: [&str; 19] = [
+const TRACK_COLUMNS: [&str; 20] = [
     "ID",
     "FolderPath",
     "FileNameL",
@@ -321,6 +324,7 @@ const TRACK_COLUMNS: [&str; 19] = [
     "ServiceID",
     "OrgFolderPath",
     "FileSize",
+    "RemixerID",
 ];
 
 fn read_tracks(
@@ -359,6 +363,7 @@ fn read_tracks(
             number(16),
             text(17),
             number(18),
+            text(19),
         ))
     })?;
 
@@ -384,6 +389,7 @@ fn read_tracks(
             service,
             original,
             size,
+            remixer,
         ) = row;
         let Some(id) = id else { continue };
         let path = join_path(folder.as_deref(), filename.as_deref());
@@ -399,6 +405,7 @@ fn read_tracks(
             title: title.unwrap_or_default(),
             album: lookup(albums, album),
             genre: lookup(genres, genre),
+            remixer: lookup(artists, remixer),
             key: lookup(keys, key),
             // Stored as hundredths, so that a 128.02 grid stays 128.02.
             bpm: bpm.unwrap_or_default() / 100.0,

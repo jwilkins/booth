@@ -34,8 +34,10 @@ pub struct Term {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Test {
-    /// A bare word: matches artist, title or album.
+    /// A bare word: matches artist, title, album, genre or remixer.
     Text(String),
+    /// `artist:batu` — the same match as a bare word, held to one field.
+    Name(Name, String),
     Bpm(Compare),
     /// `key:8A`, or `key:~8A` for anything that would mix with it.
     Key {
@@ -136,6 +138,100 @@ impl Missing {
         })
     }
 }
+
+/// The text fields a bare word looks in, which can also be asked one at a time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Name {
+    Artist,
+    Title,
+    Album,
+    Genre,
+    /// The remixer tag, or the credit in the title: `Opal (Batu Remix)`.
+    Remixer,
+}
+
+impl Name {
+    fn parse(field: &str) -> Option<Self> {
+        Some(match field {
+            "artist" => Name::Artist,
+            // "Track name" is what people call it, and rekordbox's column says
+            // Track Title; either word should get there.
+            "title" | "name" | "track" => Name::Title,
+            "album" => Name::Album,
+            "genre" | "style" => Name::Genre,
+            "remixer" | "remix" | "remixed" | "remixedby" => Name::Remixer,
+            _ => return None,
+        })
+    }
+
+    fn holds(self, track: &Track, needle: &str) -> bool {
+        let hit = |field: &str| field.to_lowercase().contains(needle);
+        match self {
+            Name::Artist => hit(&track.artist),
+            Name::Title => hit(&track.title),
+            Name::Album => hit(&track.album),
+            Name::Genre => hit(&track.genre),
+            Name::Remixer => hit(&track.remixer) || remix_credits(&track.title).any(hit),
+        }
+    }
+}
+
+/// Who a title credits with a remix: `Batu` in `Opal (Batu Remix)`, `Batu` in
+/// `Opal - Batu Remix`.
+///
+/// Read from the title because that is where nearly every remix says so. A
+/// shop writes the mix into the title and almost never into a remixer tag, and
+/// rekordbox shows its Remixer column empty for most of a collection for the
+/// same reason — so a `remixer:` that only read the tag would find almost
+/// nothing, and the tracks it missed would look like tracks nobody remixed.
+///
+/// `(Extended Mix)` and `(Original Mix)` say which cut it is, not who made
+/// it, so a credit made only of those words is not one.
+pub fn remix_credits(title: &str) -> impl Iterator<Item = &str> {
+    let bracketed =
+        title.split(['(', '[']).skip(1).filter_map(|rest| rest.split([')', ']']).next());
+    let dashed = title.rsplit_once(" - ").map(|(_, tail)| tail);
+    bracketed.chain(dashed).filter_map(|part| {
+        let part = part.trim();
+        let (credit, last) = part.rsplit_once(' ')?;
+        if !REMIX_WORDS.contains(&last.to_lowercase().as_str()) {
+            return None;
+        }
+        let credit = credit.trim();
+        let named = credit
+            .split_whitespace()
+            .any(|word| !CUT_WORDS.contains(&word.to_lowercase().as_str()));
+        named.then_some(credit)
+    })
+}
+
+/// The last word of a credit that says somebody else had a go at it.
+const REMIX_WORDS: &[&str] =
+    &["remix", "rmx", "mix", "rework", "edit", "re-edit", "refix", "bootleg", "flip", "dub", "vip"];
+
+/// Words that name a cut rather than a person: `Extended Mix`, `Radio Edit`.
+const CUT_WORDS: &[&str] = &[
+    "original",
+    "extended",
+    "radio",
+    "club",
+    "vocal",
+    "instrumental",
+    "dub",
+    "short",
+    "long",
+    "album",
+    "single",
+    "main",
+    "clean",
+    "explicit",
+    "remastered",
+    "edit",
+    "mix",
+    "version",
+    "12\"",
+    "7\"",
+];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DupeKey {
@@ -249,10 +345,15 @@ impl Term {
     fn holds(&self, track: &Track, context: &Context<'_>) -> bool {
         match &self.test {
             Test::Invalid => false,
+            // The title covers a remixer credited there, so the remixer is
+            // asked only for the tag.
             Test::Text(needle) => {
-                let hit = |field: &str| field.to_lowercase().contains(needle);
-                hit(&track.artist) || hit(&track.title) || hit(&track.album)
+                [Name::Artist, Name::Title, Name::Album, Name::Genre]
+                    .into_iter()
+                    .any(|name| name.holds(track, needle))
+                    || track.remixer.to_lowercase().contains(needle)
             }
+            Test::Name(name, needle) => name.holds(track, needle),
             Test::Bpm(compare) => track.bpm > 0.0 && compare.holds(track.bpm),
             Test::Key { camelot, harmonic } => match (track.key.as_str(), harmonic) {
                 ("", _) => false,
@@ -354,8 +455,19 @@ pub const HELP: &[(&str, &[Help])] = &[
     (
         "Finding a record",
         &[
-            Help { example: "peverelist", means: "artist, title or album contains it" },
+            Help {
+                example: "peverelist",
+                means: "artist, track name, album, genre or remixer contains it",
+            },
             Help { example: "\"roll with\"", means: "several words as one" },
+            Help { example: "artist:peverelist", means: "only the artist" },
+            Help { example: "title:punches", means: "only the track name — also name:" },
+            Help { example: "album:\"livity sound\"", means: "only the album" },
+            Help { example: "genre:techno", means: "only the genre" },
+            Help {
+                example: "remixer:batu",
+                means: "remixed by — the remixer tag, or (Batu Remix) in the title",
+            },
             Help { example: "format:flac", means: "by file type — also mp3, wav, m4a" },
             Help { example: "bitrate:<256", means: "under 256 kbps" },
         ],
@@ -446,11 +558,19 @@ fn camelot_parts(key: &str) -> Option<(u8, char)> {
 }
 
 /// Split on whitespace, keeping where each word was.
+///
+/// A space inside double quotes does not split, so `"roll with"` and
+/// `in:"Sat 14/9"` are one word each. An unclosed quote runs to the end, which
+/// is what it reads as while it is still being typed.
 fn words(text: &str) -> Vec<(Range<usize>, &str)> {
     let mut out = Vec::new();
     let mut start = None;
+    let mut quoted = false;
     for (at, ch) in text.char_indices() {
-        match (ch.is_whitespace(), start) {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        match (ch.is_whitespace() && !quoted, start) {
             (false, None) => start = Some(at),
             (true, Some(from)) => {
                 out.push((from..at, &text[from..at]));
@@ -467,14 +587,16 @@ fn words(text: &str) -> Vec<(Range<usize>, &str)> {
 
 /// One term, and the spans that say how to paint it.
 fn parse_term(body: &str, offset: usize) -> (Test, Vec<Token>) {
-    let Some(colon) = body.find(':') else {
-        let test = Test::Text(body.to_lowercase());
+    // A colon inside quotes is part of the words, not a field.
+    let colon = body.find(':').filter(|at| !body[..*at].contains('"'));
+    let Some(colon) = colon else {
+        let test = Test::Text(unquote(body).to_lowercase());
         return (test, vec![Token { at: offset..offset + body.len(), role: Paint::Text }]);
     };
 
     let field = &body[..colon];
-    let value = &body[colon + 1..];
-    let test = parse_field(&field.to_lowercase(), value);
+    let value = unquote(&body[colon + 1..]);
+    let test = parse_field(&field.to_lowercase(), &value);
     if test == Test::Invalid {
         return (test, Vec::new());
     }
@@ -487,9 +609,18 @@ fn parse_term(body: &str, offset: usize) -> (Test, Vec<Token>) {
     (test, spans)
 }
 
+/// The text with its quotes taken out: they group words, and are not part of
+/// what is searched for.
+fn unquote(text: &str) -> String {
+    text.replace('"', "")
+}
+
 fn parse_field(field: &str, value: &str) -> Test {
     if value.is_empty() {
         return Test::Invalid;
+    }
+    if let Some(name) = Name::parse(field) {
+        return Test::Name(name, value.to_lowercase());
     }
     match field {
         "bpm" | "tempo" => compare(value).map(Test::Bpm).unwrap_or(Test::Invalid),
@@ -754,6 +885,78 @@ mod tests {
         assert!(matches("peverelist", &track), "the artist");
         assert!(matches("livity", &track), "the album");
         assert!(!matches("batu", &track));
+    }
+
+    #[test]
+    fn a_bare_word_also_searches_the_genre_and_the_remixer() {
+        let mut track = track(1);
+        track.genre = "Bass Music".into();
+        track.remixer = "Batu".into();
+        assert!(matches("bass", &track), "the genre");
+        assert!(matches("batu", &track), "the remixer tag");
+    }
+
+    #[test]
+    fn a_named_field_looks_only_in_that_field() {
+        let mut track = track(1);
+        track.genre = "Techno".into();
+        track.remixer = "Batu".into();
+
+        assert!(matches("artist:peverelist", &track));
+        assert!(!matches("title:peverelist", &track), "the artist is not the title");
+        assert!(matches("title:punches", &track));
+        assert!(matches("name:punches", &track), "track name, as people say it");
+        assert!(matches("album:livity", &track));
+        assert!(!matches("album:punches", &track));
+        assert!(matches("genre:techno", &track));
+        assert!(!matches("genre:house", &track));
+        assert!(matches("remixer:batu", &track));
+        assert!(!matches("remixer:peverelist", &track), "the artist did not remix it");
+        assert!(matches("-genre:house", &track), "a named field negates like any other");
+    }
+
+    #[test]
+    fn quotes_hold_several_words_together_as_one_term() {
+        let mut track = track(1);
+        track.genre = "Tech House".into();
+
+        let query = Query::parse("\"roll with\"");
+        assert_eq!(query.terms.len(), 1);
+        assert_eq!(query.terms[0].test, Test::Text("roll with".into()));
+        assert!(matches("\"roll with\"", &track));
+        assert!(!matches("\"with roll\"", &track), "the words are searched in order");
+
+        assert!(matches("genre:\"tech house\"", &track));
+        assert!(!matches("genre:\"deep house\"", &track));
+        assert_eq!(
+            Query::parse("in:\"Sat 14/9\"").terms[0].test,
+            Test::InPlaylist("Sat 14/9".into())
+        );
+    }
+
+    #[test]
+    fn a_remix_credited_only_in_the_title_is_found_by_its_remixer() {
+        let mut bracketed = track(1);
+        bracketed.title = "Opal (Batu Remix)".into();
+        let mut dashed = track(2);
+        dashed.title = "Opal - Hodge Rework".into();
+        let mut squared = track(3);
+        squared.title = "Opal [Call Super Dub]".into();
+
+        assert!(matches("remixer:batu", &bracketed));
+        assert!(matches("remixer:hodge", &dashed));
+        assert!(matches("remixer:\"call super\"", &squared));
+        assert!(!matches("remixer:opal", &bracketed), "the title is not the remixer");
+    }
+
+    #[test]
+    fn a_cut_named_in_the_title_is_not_a_remixer() {
+        for title in
+            ["Opal (Extended Mix)", "Opal (Original Mix)", "Opal - Radio Edit", "Opal (Dub)"]
+        {
+            assert_eq!(remix_credits(title).count(), 0, "{title} credits nobody");
+        }
+        assert_eq!(remix_credits("Opal (Batu Remix) [Extended Mix]").collect::<Vec<_>>(), ["Batu"]);
     }
 
     #[test]

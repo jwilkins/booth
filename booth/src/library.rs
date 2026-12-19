@@ -645,6 +645,7 @@ fn fill_info(track: &mut Track, from: &booth_cli::rekordbox::master::Track) -> b
     // place a genre was ever written down. Confidence stays at zero: it is
     // somebody's answer, which a heard genre asks before replacing.
     touched |= fill(&mut track.genre, &from.genre);
+    touched |= fill(&mut track.remixer, &from.remixer);
     // A title is never empty here — the scan falls back to the file name —
     // so it is only replaced when this one is still that fallback.
     let untitled = track.title.trim().is_empty()
@@ -727,6 +728,12 @@ pub struct Track {
     pub artist: String,
     pub title: String,
     pub album: String,
+    /// Who remixed it, as the file's remixer tag or rekordbox's Remixer field
+    /// said, or empty. Most remixes only say so in the title — `Opal (Batu
+    /// Remix)` — which the query bar reads for itself; this is for the ones
+    /// that were tagged properly.
+    #[serde(default)]
+    pub remixer: String,
     pub year: Option<u32>,
     pub duration_secs: f64,
     /// The file extension, lower-cased.
@@ -1084,6 +1091,7 @@ impl Track {
             artist: String::new(),
             title: String::new(),
             album: String::new(),
+            remixer: String::new(),
             year: None,
             duration_secs: 0.0,
             format: String::new(),
