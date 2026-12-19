@@ -16739,36 +16739,10 @@ struct Hook<'a> {
     /// Where the main break starts: button B.
     main_break: Option<u32>,
     /// Where the track starts, the memory cue a player parks on: A keeps off
-    /// it unless its line is plainly the hook — see [`hook_rules_met`].
+    /// it unless its line sings the title and is sung nowhere else (rule
+    /// 10.4.5).
     start: u32,
 }
-
-/// How many of the hook's own rules a line meets, besides being the line A
-/// was given to: it sings the title (rule 4.5.1), no line is sung more often
-/// (4.5.2), and it comes back after an absence of
-/// [`booth_cli::transcribe::COMEBACK_MS`] or more (3.5), the way a chorus
-/// comes back after a break.
-///
-/// Counted for the one question of whether A may sit on the track's start
-/// (rule 10.4.5). A line that opens a record is often just its first line,
-/// repeated because a lyric file repeats it; a button there does what loading
-/// the track does. Two of the three is the owner's threshold for a line
-/// being the hook plainly enough to be worth that.
-fn hook_rules_met(
-    line: &booth_cli::transcribe::Refrain,
-    repeated: &[booth_cli::transcribe::Refrain],
-    title: &str,
-) -> usize {
-    use booth_cli::transcribe::{sings_the_title, COMEBACK_MS};
-    let titled = sings_the_title(title, &line.text);
-    let most = repeated.iter().all(|other| other.times() <= line.times());
-    let comes_back = line.at.windows(2).any(|pair| pair[1].saturating_sub(pair[0]) >= COMEBACK_MS);
-    [titled, most, comes_back].into_iter().filter(|&met| met).count()
-}
-
-/// How many of [`hook_rules_met`] a line needs before A may sit on the
-/// track's start. Asked for: two or more.
-const HOOK_RULES_FOR_THE_START: usize = 2;
 
 /// Give each line's button to the airing that places best: rule 10.4 of
 /// `docs/cue-rules.md`.
@@ -16859,10 +16833,11 @@ fn cued_airings(
         let is_a = rank.is_some() && rank == a_line;
         let text = moments[button].text.clone();
         // A keeps off the track's start, where pressing it would do what
-        // loading the track does, unless the line is plainly the hook: rule
-        // 10.4.5. Where every airing is at the start, it stays there rather
-        // than lose its button, a repeated line being two places at least
-        // and so this only on a record the start crowds.
+        // loading the track does: rule 10.4.5, as the owner put it, "only
+        // set to the beginning of the track if it is the title and doesn't
+        // appear anywhere else". A line sung later as well goes to a later
+        // airing. One sung only at the start that isn't the title gives A
+        // up, and is a marker; A goes to the next line down.
         let at_the_start = |at: &u32| {
             let placed = place::place(begun(at), grid, sung).time_ms;
             beats_between(grid, hook.start.min(placed), hook.start.max(placed))
@@ -16870,9 +16845,15 @@ fn cued_airings(
                     beats < (cues::APART_BARS * BEATS_PER_BAR) as f32
                 })
         };
-        let keep_off_the_start = is_a
-            && hook_rules_met(refrain, &repeated, &words.title) < HOOK_RULES_FOR_THE_START
-            && refrain.at.iter().any(|at| !at_the_start(at));
+        let elsewhere = refrain.at.iter().any(|at| !at_the_start(at));
+        if is_a
+            && !elsewhere
+            && !booth_cli::transcribe::sings_the_title(&words.title, &refrain.text)
+        {
+            moments[button].kind = MomentKind::Return;
+            continue;
+        }
+        let keep_off_the_start = is_a && elsewhere;
         let airings: Vec<u32> = refrain
             .at
             .iter()
@@ -20266,18 +20247,12 @@ mod tests {
                     .collect()
             }
 
-            /// Where A went, for a track whose only repeated line opens it
-            /// and comes round once more twelve seconds later: too soon to
-            /// come back after an absence (rule 3.5).
-            fn a_on_a_line_that_opens_the_track(title: &str) -> Option<u32> {
-                let (mut app, id) = sung(
-                    "opens-on-it",
-                    &[
-                        (0, "hold me closer now"),
-                        (12_000, "hold me closer now"),
-                        (80_000, "copper kettles whistle at dawn"),
-                    ],
-                );
+            /// Where A went, for a track called `title` whose only line
+            /// that comes round is `hook`, sung at `airings`.
+            fn a_on(title: &str, hook: &str, airings: &[u32]) -> Option<u32> {
+                let mut lyrics: Vec<(u32, &str)> = airings.iter().map(|&at| (at, hook)).collect();
+                lyrics.push((80_000, "copper kettles whistle at dawn"));
+                let (mut app, id) = sung("opens-on-it", &lyrics);
                 app.library.get_mut(id).unwrap().title = title.into();
                 app.auto_cue(id);
                 let cues = &app.library.get(id).unwrap().cues;
@@ -20285,34 +20260,25 @@ mod tests {
             }
 
             #[test]
-            fn a_line_that_opens_the_track_has_a_on_a_later_airing_unless_it_is_plainly_the_hook() {
-                // Sung more than any other line is one of the hook's three
-                // other rules, and that alone doesn't put A on Start, where
-                // pressing it would do what loading the track does: it goes
-                // to the airing twelve seconds in (rule 10.4.5).
-                assert_eq!(a_on_a_line_that_opens_the_track("Something Else"), Some(12_000));
-                // Singing the title as well is two, and the start is the
-                // airing that places best, on the first bar of the intro.
-                assert_eq!(a_on_a_line_that_opens_the_track("Hold Me Closer"), Some(0));
+            fn a_line_sung_at_the_start_and_again_later_has_a_on_the_later_airing() {
+                // Rule 10.4.5: A is on the track's start only for a line that
+                // sings the title and appears nowhere else. Sung again twelve
+                // seconds in, it goes there, title or not.
+                let hook = "hold me closer now";
+                assert_eq!(a_on("Something Else", hook, &[0, 12_000]), Some(12_000));
+                assert_eq!(a_on("Hold Me Closer", hook, &[0, 12_000]), Some(12_000));
             }
 
             #[test]
-            fn a_line_comes_back_when_twenty_seconds_or_more_pass_between_two_airings() {
-                use booth_cli::transcribe::Refrain;
-                let refrain = |at: &[u32]| Refrain {
-                    text: "hold me closer now".into(),
-                    at: at.to_vec(),
-                    heard: at.len(),
-                };
-                let soon = refrain(&[0, 12_000, 24_000]);
-                let back = refrain(&[0, 12_000, 40_000]);
-                let more = refrain(&[0, 5_000, 10_000, 15_000]);
-                // Sung most, and back after 28 s: two.
-                assert_eq!(hook_rules_met(&back, std::slice::from_ref(&back), ""), 2);
-                // Never away long enough, and another line sung more: none.
-                assert_eq!(hook_rules_met(&soon, &[soon.clone(), more.clone()], ""), 0);
-                // Singing the title counts whatever else is sung more.
-                assert_eq!(hook_rules_met(&soon, &[soon.clone(), more], "Hold Me Closer"), 1);
+            fn a_line_sung_only_at_the_start_has_a_there_only_if_it_sings_the_title() {
+                // Repeated inside the one line, which counts as coming round
+                // and is one place: the start.
+                let hook = "hold me closer, hold me closer, hold me closer";
+                assert_eq!(a_on("Hold Me Closer", hook, &[0]), Some(0));
+                // Not the title: no button on Start, and with no other line
+                // to take A, the stretch with nothing sung from 8 s stands in
+                // on it (rule 6.6).
+                assert_eq!(a_on("Something Else", hook, &[0]), Some(8_000));
             }
 
             #[test]

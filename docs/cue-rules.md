@@ -326,11 +326,11 @@ that's been measured, rather than at the time its words were given.
    equal, and an airing whose start was measured beats one whose start was
    estimated. Then one that falls on a phrase boundary, 8 bars from the start
    of its section, or 4. Then the earliest.
-5. A doesn't go on the track's start (2.1), or within 2 bars of it, unless its
-   line meets two or more of the hook's other rules: it sings the title
-   (4.5.1), no line is sung more often (4.5.2), and it comes back after an
-   absence of 20 s or more (3.5). Where every airing is at the start, it stays
-   there. *(asked: 11.21)*
+5. A goes on the track's start (2.1), or within 2 bars of it, only where its
+   line sings the title (4.5.1) and is sung nowhere else. A line sung later
+   too has A on a later airing. A line sung only at the start that doesn't
+   sing the title gives up A and is a marker, and A goes to the next line down
+   (7.4). *(asked: 11.21)*
 
 10.5 Section moments land on a downbeat if one is within 2 beats, and otherwise
 on the nearest beat. The instrumental stretch lands on its first bar line, or
@@ -441,14 +441,13 @@ lost because a button that is a loop on one record and a jump on the next is
 one that has to be read before it is pressed. A loop and one of A to D on the
 same phrase are both kept, because one jumps and the other holds.
 
-11.21 *(asked: "A shouldn't be the start of the track unless 2 or more of the
-other hook rules are triggered")* **Which are the hook's other rules?** The
-three that say a line is the hook rather than a line that happens to repeat:
-it sings the title, it is sung more than any other line, and it comes back
-after a long absence (10.4.5). "The start" is Start, or anywhere within the 2
-bars that make two buttons one place (9.2). Read as moving A to another airing
-of the same line, not as giving A to a different line, since the line is still
-the record's highest-ranked; only where its button goes changes.
+11.21 *(asked: "hot cue A ... should only be set to the beginning of the track
+if it is the title and doesn't appear anywhere else")* **Where does A go when
+its line opens the record?** On a later airing of the same line where there is
+one, since the line is still the record's highest-ranked and only its button
+moves. "The start" is Start, or anywhere within the 2 bars that make two
+buttons one place (9.2). A first reading, that two of three hook signals
+(title, sung most, comes back) let A stay on Start, was replaced by this one.
 
 ## 12. Open questions
 
@@ -474,6 +473,5 @@ None at the moment. 12.1 was settled as 11.19.
 | 9.1 | half a second | `cues::TOGETHER_MS` |
 | 9.2 | 2 bars | `cues::APART_BARS` |
 | 8.5 | loops of 2 bars | `cues::LOOP_BARS` |
-| 10.4.5 | two of the hook's three other rules | `app::HOOK_RULES_FOR_THE_START` |
 | 8.2 | the worths | `cues::Reason::priority` |
 | 10.5 | 2 beats | `cues::SNAP_BEATS` |
