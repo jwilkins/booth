@@ -860,8 +860,8 @@ struct PhraseLoop {
 }
 
 /// The loops on the record's last two phrases: H on the first [`LOOP_BARS`]
-/// of the last, G on the first of the one before it. Rule 8.5 of
-/// `docs/cue-rules.md`.
+/// of the last, G on the first of the one before it — not counting an outro
+/// that ends the record. Rule 8.5 of `docs/cue-rules.md`.
 ///
 /// A phrase is a section the phrase analysis found, not a drop or a break the
 /// energy added inside one (see [`Candidate::found_by_energy`]). One known to
@@ -877,8 +877,13 @@ fn phrase_loops(kept: &[(Candidate, u32)], grid: &[u32]) -> Vec<PhraseLoop> {
             && !candidate.found_by_energy
             && candidate.bars.is_none_or(|bars| usize::from(bars) >= LOOP_BARS)
     });
+    // An outro at the very end is passed over too, and the loops move one
+    // phrase back: asked for ("if the last phrase is named outro, set H hot
+    // loop to the previous phrase"), because what a DJ holds a record on is
+    // its last full phrase, and an outro is the record already leaving.
+    let mut phrases = phrases.rev().peekable();
+    phrases.next_if(|phrase| phrase.reason == Reason::Section(Kind::Outro));
     let mut loops: Vec<PhraseLoop> = phrases
-        .rev()
         .filter_map(|phrase| {
             let Reason::Section(kind) = phrase.reason else { return None };
             // The beat the phrase starts on, which it was put on.
@@ -1586,13 +1591,13 @@ mod tests {
         assert_eq!(letter(2).as_deref(), Some("break"), "{hot:?}");
         assert_eq!(letter(4).as_deref(), Some("drop"), "{hot:?}");
         // E the next build before a drop, which is a role, and F by worth the
-        // next drop, the last drop being the phrase before the outro and so
-        // G's loop rather than a second button (rule 8.5). H loops the
-        // outro. The intro is under Start.
+        // next drop. The outro ends the record, so G and H loop the two
+        // phrases before it, the last build and the last drop, rather than
+        // either taking a second button (rule 8.5). The intro is under Start.
         let said = |n: u8| letter(n).unwrap_or_default();
         assert_eq!(
             (5..=8).map(said).collect::<Vec<_>>(),
-            ["build", "drop", "Drop loop", "Outro loop"],
+            ["build", "drop", "Build loop", "Drop loop"],
             "{hot:?}"
         );
         // And E to H are in time order.
@@ -2014,9 +2019,11 @@ mod tests {
                 (4, 60_000),
                 (2, 100_000),
                 (5, 140_000),
-                (6, 200_000),
-                (7, 220_000),
-                (8, 240_000)
+                (7, 200_000),
+                (8, 220_000),
+                // The outro ends the record, so G and H loop the two phrases
+                // before it, and the outro takes F by worth.
+                (6, 240_000)
             ],
             "{cues:?}"
         );
@@ -2031,7 +2038,8 @@ mod tests {
         // the one button pressed without looking doing nothing on exactly the
         // record where it was the drop and the hook at once. With no other
         // line on the record, A takes the build instead: rules 7.2, 7.3 and
-        // 6.6. G and H loop the last drop and the outro (8.5).
+        // 6.6. The outro ends the record, so G and H loop the last break and
+        // the last drop (8.5).
         let cues = assemble(0, None, &beats(600), the_hook_a_bar_after_the_drop());
         let hot: Vec<(u8, u32)> =
             cues.iter().filter(|cue| cue.is_hot()).map(|cue| (cue.hot_cue, cue.time_ms)).collect();
@@ -2043,8 +2051,8 @@ mod tests {
                 (2, 100_000),
                 (5, 150_000),
                 (6, 160_000),
-                (7, 220_000),
-                (8, 240_000)
+                (7, 200_000),
+                (8, 220_000)
             ],
             "{cues:?}"
         );
@@ -2312,9 +2320,10 @@ mod tests {
             .map(|cue| (cue.hot_cue, cue.time_ms))
             .collect();
         assert!(hot.contains(&(4, 96_000)), "{hot:?}");
-        // And it is a place inside a phrase, not one: G and H loop the intro
-        // and the outro, the two the arrangement found (rule 8.5.3).
-        assert!(hot.contains(&(7, 0)) && hot.contains(&(8, 200_000)), "{hot:?}");
+        // And it is a place inside a phrase, not one: of the two phrases the
+        // arrangement found, the outro ends the record and isn't counted, so
+        // H loops the intro and G has nothing (rules 8.5.3 and 8.5.4).
+        assert!(hot.contains(&(8, 0)) && !hot.iter().any(|&(n, _)| n == 7), "{hot:?}");
     }
 
     #[test]
@@ -2902,30 +2911,53 @@ mod tests {
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(120_000, Reason::Section(Kind::Down)),
             Candidate::new(180_000, Reason::Section(Kind::Chorus)),
-            Candidate::new(240_000, Reason::Section(Kind::Outro)),
+            Candidate::new(240_000, Reason::Section(Kind::Down)),
         ];
         let cues = assemble(0, None, &beats(600), candidates);
         assert_eq!(loops(&cues), [(7, 180_000, 184_000), (8, 240_000, 244_000)], "{cues:?}");
         let h = cues.iter().find(|cue| cue.hot_cue == 8).unwrap();
-        assert_eq!(h.comment.as_deref(), Some("Outro loop"));
+        assert_eq!(h.comment.as_deref(), Some("Break loop"));
         assert_eq!(h.loop_beats, Some((8, 1)), "a quantised loop of eight beats");
-        assert_eq!(h.color, Some(Reason::Section(Kind::Outro).color()));
+        assert_eq!(h.color, Some(Reason::Section(Kind::Down).color()));
         // The phrase a loop is on takes no second button: the last drop is
-        // G's, and the outro H's, and neither is also a point.
+        // G's, and the last break H's, and neither is also a point.
         assert!(points(&cues).iter().all(|cue| cue.time_ms != 180_000), "{cues:?}");
         assert!(points(&cues).iter().all(|cue| cue.time_ms != 240_000), "{cues:?}");
     }
 
     #[test]
-    fn a_drop_the_energy_found_inside_the_outro_is_not_the_last_phrase() {
-        // Rule 8.5.3. The arrangement's last phrase is the outro at 240 s; a
+    fn an_outro_that_ends_the_record_moves_h_and_g_back_a_phrase() {
+        // Rule 8.5.4, as asked: H loops the phrase before the outro and G the
+        // one before that. The outro itself is free for E or F.
+        let candidates = vec![
+            Candidate::new(30_000, Reason::Section(Kind::Up)),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(120_000, Reason::Section(Kind::Down)),
+            Candidate::new(180_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(240_000, Reason::Section(Kind::Outro)),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(7, 120_000, 124_000), (8, 180_000, 184_000)], "{cues:?}");
+        // Only the last phrase: an outro before another phrase is counted.
+        let candidates = vec![
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(120_000, Reason::Section(Kind::Outro)),
+            Candidate::new(180_000, Reason::Section(Kind::Chorus)),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(7, 120_000, 124_000), (8, 180_000, 184_000)], "{cues:?}");
+    }
+
+    #[test]
+    fn a_drop_the_energy_found_inside_the_last_phrase_is_not_a_phrase() {
+        // Rule 8.5.3. The arrangement's last phrase is the break at 240 s; a
         // drop the energy found at 260 s is a place inside it, so H stays on
-        // the outro and G on the drop before it.
+        // the break and G on the drop before it.
         // As `mark_the_main_ones` adds it where no section starts near it.
         let candidates = vec![
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(180_000, Reason::Section(Kind::Chorus)),
-            Candidate::new(240_000, Reason::Section(Kind::Outro)),
+            Candidate::new(240_000, Reason::Section(Kind::Down)),
             Candidate {
                 main: true,
                 found_by_energy: true,
@@ -2942,7 +2974,7 @@ mod tests {
         let candidates = vec![
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(120_000, Reason::Section(Kind::Down)),
-            Candidate::new(180_000, Reason::Section(Kind::Outro)),
+            Candidate::new(180_000, Reason::Section(Kind::Up)),
             Candidate { bars: Some(1), ..Candidate::new(250_000, Reason::Section(Kind::Outro)) },
         ];
         let cues = assemble(0, None, &beats(600), candidates);
@@ -2968,7 +3000,7 @@ mod tests {
 
     #[test]
     fn one_of_e_and_f_within_two_bars_of_a_loop_gives_way_to_it() {
-        // The stretch a bar before the outro would be E, A and C having lines.
+        // The stretch a bar before the last build would be E, A and C having lines.
         // It is one place with H's loop, and the loop is fixed by where the
         // record ends.
         let candidates = vec![
@@ -2978,7 +3010,7 @@ mod tests {
             Candidate::new(120_000, Reason::Section(Kind::Down)),
             Candidate::new(150_000, Reason::Section(Kind::Chorus)),
             Candidate::new(208_000, Reason::Instrumental),
-            Candidate::new(210_000, Reason::Section(Kind::Outro)),
+            Candidate::new(210_000, Reason::Section(Kind::Up)),
         ];
         let cues = assemble(0, None, &beats(600), candidates);
         assert_eq!(loops(&cues), [(7, 150_000, 154_000), (8, 210_000, 214_000)], "{cues:?}");
@@ -2989,13 +3021,13 @@ mod tests {
     #[test]
     fn a_stand_in_on_a_gives_way_to_a_loop_a_bar_after_it() {
         // No lines, so the stretch stands in on A (6.6); a bar before the
-        // outro, it is one place with H's loop, and gives way as it would to
+        // last build, it is one place with H's loop, and gives way as it would to
         // one of the four proper (9.2.2). A is left empty.
         let candidates = vec![
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(150_000, Reason::Section(Kind::Chorus)),
             Candidate::new(208_000, Reason::Instrumental),
-            Candidate::new(210_000, Reason::Section(Kind::Outro)),
+            Candidate::new(210_000, Reason::Section(Kind::Up)),
         ];
         let cues = assemble(0, None, &beats(600), candidates);
         assert!(on(1, &cues).is_empty(), "{cues:?}");
