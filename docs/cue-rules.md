@@ -266,8 +266,10 @@ rather than taken from its start.
 3. A phrase is a section the phrase analysis found (3.1). A drop or a break
    the energy found inside one (5.6) isn't a phrase. A phrase known to run
    less than two bars is passed over, and the one before it counted instead.
-4. G or H with no phrase for it stays empty, as B and D do (6.7).
-5. A phrase with a loop on it gets no other button, unless it is one of A to D
+4. Where the last phrase is an outro, it isn't counted: H loops the phrase
+   before it, and G the one before that. *(asked: 11.22)*
+5. G or H with no phrase for it stays empty, as B and D do (6.7).
+6. A phrase with a loop on it gets no other button, unless it is one of A to D
    proper, which keep theirs as well.
 
 *(asked: 11.20)*
@@ -448,6 +450,13 @@ one, since the line is still the record's highest-ranked and only its button
 moves. "The start" is Start, or anywhere within the 2 bars that make two
 buttons one place (9.2). A first reading, that two of three hook signals
 (title, sung most, comes back) let A stay on Start, was replaced by this one.
+
+11.22 *(asked: "if the last phrase is named outro, set H hot loop to the
+previous phrase and G hot loop to the one before that")* **Which outro?** Only
+the last phrase, after a phrase under two bars is passed over (8.5.3): an
+outro earlier in the record, or a second outro before the last, is a phrase
+like any other. A one-bar tail after an outro leaves the outro last, and so
+passed over too.
 
 ## 12. Open questions
 
