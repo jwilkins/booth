@@ -4641,7 +4641,14 @@ impl App {
 
         let words = crate::library::words_of(track);
         let sounds = track.sounds.clone();
-        let hook = Hook { drops: &drops, main_drop, main_break };
+        let start = track
+            .cues
+            .iter()
+            .find(|cue| cue.letter == 0)
+            .map(|cue| cue.time_ms)
+            .or_else(|| beats.first().copied())
+            .unwrap_or(0);
+        let hook = Hook { drops: &drops, main_drop, main_break, start };
         let (moments, chosen) =
             cued_airings(words.moments(), &words, &beats, &sounds, &sections, &hook);
         for moment in &moments {
@@ -4665,13 +4672,6 @@ impl App {
             candidates.push(stretch);
         }
 
-        let start = track
-            .cues
-            .iter()
-            .find(|cue| cue.letter == 0)
-            .map(|cue| cue.time_ms)
-            .or_else(|| beats.first().copied())
-            .unwrap_or(0);
         let before = track.cues.clone();
         let name = format!("{} \u{2014} {}", track.artist, track.display_title());
         let lines = track.lyrics.len();
@@ -16710,7 +16710,37 @@ struct Hook<'a> {
     main_drop: Option<u32>,
     /// Where the main break starts: button B.
     main_break: Option<u32>,
+    /// Where the track starts, the memory cue a player parks on: A keeps off
+    /// it unless its line is plainly the hook — see [`hook_rules_met`].
+    start: u32,
 }
+
+/// How many of the hook's own rules a line meets, besides being the line A
+/// was given to: it sings the title (rule 4.5.1), no line is sung more often
+/// (4.5.2), and it comes back after an absence of
+/// [`booth_cli::transcribe::COMEBACK_MS`] or more (3.5), the way a chorus
+/// comes back after a break.
+///
+/// Counted for the one question of whether A may sit on the track's start
+/// (rule 10.4.5). A line that opens a record is often just its first line,
+/// repeated because a lyric file repeats it; a button there does what loading
+/// the track does. Two of the three is the owner's threshold for a line
+/// being the hook plainly enough to be worth that.
+fn hook_rules_met(
+    line: &booth_cli::transcribe::Refrain,
+    repeated: &[booth_cli::transcribe::Refrain],
+    title: &str,
+) -> usize {
+    use booth_cli::transcribe::{sings_the_title, COMEBACK_MS};
+    let titled = sings_the_title(title, &line.text);
+    let most = repeated.iter().all(|other| other.times() <= line.times());
+    let comes_back = line.at.windows(2).any(|pair| pair[1].saturating_sub(pair[0]) >= COMEBACK_MS);
+    [titled, most, comes_back].into_iter().filter(|&met| met).count()
+}
+
+/// How many of [`hook_rules_met`] a line needs before A may sit on the
+/// track's start. Asked for: two or more.
+const HOOK_RULES_FOR_THE_START: usize = 2;
 
 /// Give each line's button to the airing that places best: rule 10.4 of
 /// `docs/cue-rules.md`.
@@ -16800,14 +16830,36 @@ fn cued_airings(
         }
         let is_a = rank.is_some() && rank == a_line;
         let text = moments[button].text.clone();
+        // A keeps off the track's start, where pressing it would do what
+        // loading the track does, unless the line is plainly the hook: rule
+        // 10.4.5. Where every airing is at the start, it stays there rather
+        // than lose its button, a repeated line being two places at least
+        // and so this only on a record the start crowds.
+        let at_the_start = |at: &u32| {
+            let placed = place::place(begun(at), grid, sung).time_ms;
+            beats_between(grid, hook.start.min(placed), hook.start.max(placed))
+                .map_or(placed.abs_diff(hook.start) < cues::TOGETHER_MS, |beats| {
+                    beats < (cues::APART_BARS * BEATS_PER_BAR) as f32
+                })
+        };
+        let keep_off_the_start = is_a
+            && hook_rules_met(refrain, &repeated, &words.title) < HOOK_RULES_FOR_THE_START
+            && refrain.at.iter().any(|at| !at_the_start(at));
+        let airings: Vec<u32> = refrain
+            .at
+            .iter()
+            .copied()
+            .filter(|at| !keep_off_the_start || !at_the_start(at))
+            .collect();
+        let first_kept = airings.first().copied().unwrap_or(first);
         let clear: Vec<u32> =
-            refrain.at.iter().copied().filter(|at| clear_of_the_mains(begun(at))).collect();
+            airings.iter().copied().filter(|at| clear_of_the_mains(begun(at))).collect();
         let outside: Vec<u32> = clear.iter().copied().filter(|at| !in_a_drop(begun(at))).collect();
         let running: Vec<u32> = match (is_a, outside.is_empty(), clear.is_empty()) {
             (true, false, _) => outside,
             // Only ever sung in a drop: the first airing clear of B and D.
             (true, true, false) => vec![clear[0]],
-            (true, true, true) => vec![first],
+            (true, true, true) => vec![first_kept],
             (false, _, false) => clear,
             (false, _, true) => refrain.at.clone(),
         };
@@ -16873,10 +16925,16 @@ fn the_cue_points(
     use crate::library::BEATS_PER_BAR;
     use booth_cli::analysis::cues::Slot;
 
-    let hot: Vec<(&crate::library::CueMark, &str)> = placed
+    // A loop says so, "outro loop": G and H are on sections a DJ would
+    // otherwise expect to jump to, not hold.
+    let hot: Vec<(&crate::library::CueMark, String)> = placed
         .iter()
         .filter(|cue| cue.letter != 0)
         .zip(reasons.iter().map(|reason| reason.label()))
+        .map(|(cue, kind)| match cue.loop_end_ms {
+            Some(_) => (cue, format!("{kind} loop")),
+            None => (cue, kind.to_string()),
+        })
         .collect();
     // Padded to the longest present, so the times line up under each other in
     // the panel's fixed-width type without "instrumental" setting the width of
@@ -16885,7 +16943,8 @@ fn the_cue_points(
 
     let mut said: Vec<(u8, String)> = hot
         .iter()
-        .map(|&(cue, kind)| {
+        .map(|(cue, kind)| {
+            let kind = kind.as_str();
             let total = cue.time_ms / 1000;
             let mut said = format!(
                 "{}:  {kind:<wide$} - {:02}:{:02}.{:02}",
@@ -16898,7 +16957,9 @@ fn the_cue_points(
                 let bar = format!("{}/{}", beat / BEATS_PER_BAR + 1, beat % BEATS_PER_BAR + 1);
                 said.push_str(&format!(" - {bar:>5}"));
             }
-            if let Some(line) = plays_into(cue, kind, words) {
+            // A loop's label is the loop's, not a line it plays into.
+            let line = cue.loop_end_ms.is_none().then(|| plays_into(cue, kind, words)).flatten();
+            if let Some(line) = line {
                 said.push_str(&format!(" - \u{201c}{line}\u{201d}"));
             }
             (cue.letter, said)
@@ -16915,6 +16976,15 @@ fn the_cue_points(
             Slot::MainDrop => ('D', "no drop"),
         };
         said.push((slot.letter(), format!("{name}:  {:<wide$} - {why}", "\u{2014}")));
+    }
+    // G and H are the loops on every record, so an empty one says why, as an
+    // empty one of A to D does.
+    for (letter, name, why) in
+        [(7, 'G', "no phrase before the last to loop"), (8, 'H', "no last phrase to loop")]
+    {
+        if !hot.iter().any(|(cue, _)| cue.letter == letter) {
+            said.push((letter, format!("{name}:  {:<wide$} - {why}", "\u{2014}")));
+        }
     }
     // By letter, not by time: the hook is A wherever it is in the record.
     said.sort_by_key(|(letter, _)| *letter);
@@ -20040,6 +20110,8 @@ mod tests {
                         "B:  break - 00:42.00 -  22/1 - \u{201c}the line it is for\u{201d}",
                         "C:  \u{2014}     - no second line comes round",
                         "D:  drop  - 00:38.00 -  20/1 - \u{201c}the line it is for\u{201d}",
+                        "G:  \u{2014}     - no phrase before the last to loop",
+                        "H:  \u{2014}     - no last phrase to loop",
                     ]
                 );
             }
@@ -20065,6 +20137,8 @@ mod tests {
                         "B:  \u{2014}    - no break",
                         "C:  \u{2014}    - no second line comes round",
                         "D:  \u{2014}    - no drop",
+                        "G:  \u{2014}    - no phrase before the last to loop",
+                        "H:  \u{2014}    - no last phrase to loop",
                     ]
                 );
             }
@@ -20156,6 +20230,55 @@ mod tests {
                     .filter(|cue| cue.letter != 0)
                     .map(|cue| cue.label.clone())
                     .collect()
+            }
+
+            /// Where A went, for a track whose only repeated line opens it
+            /// and comes round once more twelve seconds later: too soon to
+            /// come back after an absence (rule 3.5).
+            fn a_on_a_line_that_opens_the_track(title: &str) -> Option<u32> {
+                let (mut app, id) = sung(
+                    "opens-on-it",
+                    &[
+                        (0, "hold me closer now"),
+                        (12_000, "hold me closer now"),
+                        (80_000, "copper kettles whistle at dawn"),
+                    ],
+                );
+                app.library.get_mut(id).unwrap().title = title.into();
+                app.auto_cue(id);
+                let cues = &app.library.get(id).unwrap().cues;
+                cues.iter().find(|cue| cue.letter == 1).map(|cue| cue.time_ms)
+            }
+
+            #[test]
+            fn a_line_that_opens_the_track_has_a_on_a_later_airing_unless_it_is_plainly_the_hook() {
+                // Sung more than any other line is one of the hook's three
+                // other rules, and that alone doesn't put A on Start, where
+                // pressing it would do what loading the track does: it goes
+                // to the airing twelve seconds in (rule 10.4.5).
+                assert_eq!(a_on_a_line_that_opens_the_track("Something Else"), Some(12_000));
+                // Singing the title as well is two, and the start is the
+                // airing that places best, on the first bar of the intro.
+                assert_eq!(a_on_a_line_that_opens_the_track("Hold Me Closer"), Some(0));
+            }
+
+            #[test]
+            fn a_line_comes_back_when_twenty_seconds_or_more_pass_between_two_airings() {
+                use booth_cli::transcribe::Refrain;
+                let refrain = |at: &[u32]| Refrain {
+                    text: "hold me closer now".into(),
+                    at: at.to_vec(),
+                    heard: at.len(),
+                };
+                let soon = refrain(&[0, 12_000, 24_000]);
+                let back = refrain(&[0, 12_000, 40_000]);
+                let more = refrain(&[0, 5_000, 10_000, 15_000]);
+                // Sung most, and back after 28 s: two.
+                assert_eq!(hook_rules_met(&back, std::slice::from_ref(&back), ""), 2);
+                // Never away long enough, and another line sung more: none.
+                assert_eq!(hook_rules_met(&soon, &[soon.clone(), more.clone()], ""), 0);
+                // Singing the title counts whatever else is sung more.
+                assert_eq!(hook_rules_met(&soon, &[soon.clone(), more], "Hold Me Closer"), 1);
             }
 
             #[test]
@@ -20749,11 +20872,13 @@ mod tests {
                 let (mut app, id) = sung("phrases", &[]);
                 app.auto_cue(id);
                 // The first section is on the memory cue, which is where the
-                // player parks when the track loads, so it costs no hot cue.
+                // player parks when the track loads, so it costs no point cue:
+                // only G's loop, being the phrase before the last, which is
+                // the drop, on D and with H's loop on it as well (rule 8.5).
                 let cues = &app.library.get(id).unwrap().cues;
                 assert_eq!(cues[0].letter, 0);
                 assert_eq!(cues[0].label, "Start");
-                assert_eq!(labels(&app, id), vec!["drop".to_string()]);
+                assert_eq!(labels(&app, id), ["Intro loop", "drop", "Drop loop"]);
 
                 // And every section it did not take is a named memory cue, so
                 // the list reads as an arrangement rather than as a row of

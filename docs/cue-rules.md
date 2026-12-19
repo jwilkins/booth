@@ -89,8 +89,9 @@ waveform has End at the end of the file.
    "Instrumental · 12 bars".
 4. A voice found in the mix where no words were read is "Vocal 1", "Vocal 2".
 
-2.4 Up to eight hot cues, A to H (sections 6 to 9). A moment that doesn't get a
-button keeps its marker.
+2.4 Up to eight hot cues, A to H (sections 6 to 9). A to F are points to jump
+to; G and H are two-bar loops on the record's last two phrases (8.5). A moment
+that doesn't get a button keeps its marker.
 
 ## 3. Where the moments come from
 
@@ -236,8 +237,9 @@ the shorter line was A's, the longer line takes A.
 
 ## 8. E to H
 
-8.1 The other four buttons are filled in this order. A role the record has
-nothing for is skipped.
+8.1 E and F are filled in this order. A role the record has nothing for is
+skipped, and with two buttons for three roles, the third is reached only where
+one of the first two is missing.
 
 1. **A build before a drop.**
 2. **An instrumental stretch** of 8 bars or more (3.6).
@@ -255,7 +257,20 @@ Ties go to the earlier moment.
 8.3 Lines sung once come last. They're spread across the record's running time
 rather than taken from its start.
 
-8.4 E to H are lettered in time order.
+8.4 E and F are lettered in time order.
+
+8.5 **G and H are loops**, two bars long, on every record:
+
+1. **H** loops the first two bars of the record's last phrase.
+2. **G** loops the first two bars of the phrase before it.
+3. A phrase is a section the phrase analysis found (3.1). A drop or a break
+   the energy found inside one (5.6) isn't a phrase. A phrase known to run
+   less than two bars is passed over, and the one before it counted instead.
+4. G or H with no phrase for it stays empty, as B and D do (6.7).
+5. A phrase with a loop on it gets no other button, unless it is one of A to D
+   proper, which keep theirs as well.
+
+*(asked: 11.20)*
 
 ## 9. When moments collide
 
@@ -266,13 +281,15 @@ D, by 7.3) reads "Drop".
 
 9.2 **No two buttons within 2 bars of each other.** Of the two:
 
-1. one of A to D beats one of E to H;
+1. one of A to D, G or H beats one of E or F, and A to D never give way to
+   G or H, or G or H to them, since each is fixed by what it is for;
 2. between two of A to D, the order is A, then D, then B, then C, and a build
-   or stretch standing in on A or C (6.6) loses to any of the four proper;
-3. between two of E to H, the earlier wins.
+   or stretch standing in on A or C (6.6) loses to any of the four proper, and
+   to G or H;
+3. between E and F, the earlier wins.
 
 9.3 The loser becomes a marker. If the loser was one of A to D, its letter
-stays empty. If it was one of E to H, its button goes to the next moment in
+stays empty. If it was E or F, its button goes to the next moment in
 line, which is checked again.
 
 9.4 Without a beat grid there are no bars to measure, so 9.2 doesn't apply, and
@@ -309,6 +326,11 @@ that's been measured, rather than at the time its words were given.
    equal, and an airing whose start was measured beats one whose start was
    estimated. Then one that falls on a phrase boundary, 8 bars from the start
    of its section, or 4. Then the earliest.
+5. A doesn't go on the track's start (2.1), or within 2 bars of it, unless its
+   line meets two or more of the hook's other rules: it sings the title
+   (4.5.1), no line is sung more often (4.5.2), and it comes back after an
+   absence of 20 s or more (3.5). Where every airing is at the start, it stays
+   there. *(asked: 11.21)*
 
 10.5 Section moments land on a downbeat if one is within 2 beats, and otherwise
 on the nearest beat. The instrumental stretch lands on its first bar line, or
@@ -407,6 +429,27 @@ non-line roles stand in, because the line role has nothing to give where A or
 C has no line. A stand-in gives way to the four proper when two are within 2
 bars (9.2), since a build a bar before the main drop is the drop's place.
 
+11.20 *(asked: "make the H hotcue a loop hotcue … the first two bars of the
+last phrase of the song. G should be the first 2 bars of the second last
+phrase")* **What is a phrase, and what do E and F lose?** A phrase is a
+section of the phrase analysis, the strip a player shows; a drop the energy
+found inside one is a place, not a phrase, so it doesn't move H off the last.
+G and H are held for the loops on every record, as B and D are for the break
+and the drop, which leaves E to H's three roles two buttons. The other way,
+G and H as loops only where the record has the phrases and points otherwise,
+lost because a button that is a loop on one record and a jump on the next is
+one that has to be read before it is pressed. A loop and one of A to D on the
+same phrase are both kept, because one jumps and the other holds.
+
+11.21 *(asked: "A shouldn't be the start of the track unless 2 or more of the
+other hook rules are triggered")* **Which are the hook's other rules?** The
+three that say a line is the hook rather than a line that happens to repeat:
+it sings the title, it is sung more than any other line, and it comes back
+after a long absence (10.4.5). "The start" is Start, or anywhere within the 2
+bars that make two buttons one place (9.2). Read as moving A to another airing
+of the same line, not as giving A to a different line, since the line is still
+the record's highest-ranked; only where its button goes changes.
+
 ## 12. Open questions
 
 None at the moment. 12.1 was settled as 11.19.
@@ -430,5 +473,7 @@ None at the moment. 12.1 was settled as 11.19.
 | 7.2 | a beat before, two bars after | `cues::points_to` |
 | 9.1 | half a second | `cues::TOGETHER_MS` |
 | 9.2 | 2 bars | `cues::APART_BARS` |
+| 8.5 | loops of 2 bars | `cues::LOOP_BARS` |
+| 10.4.5 | two of the hook's three other rules | `app::HOOK_RULES_FOR_THE_START` |
 | 8.2 | the worths | `cues::Reason::priority` |
 | 10.5 | 2 beats | `cues::SNAP_BEATS` |
