@@ -178,6 +178,34 @@ pub fn history(bytes: &[u8]) -> Result<Histories> {
     Ok(Histories { lists, entries })
 }
 
+/// Every row of every table, each cut to exactly its own bytes, by the type
+/// number the header lists its table under.
+///
+/// For a write that adds to a drive rather than replacing it: a row carried
+/// as the bytes it was read as keeps every field, including the ones nothing
+/// here understands, where a row rebuilt from what [`read`] keeps would lose
+/// them. [`read`] hands back each row running to the end of its page, which is
+/// enough to find fields at known offsets and not enough to move a row.
+///
+/// A row ends where the next one on its page starts, deleted rows counted,
+/// because the format records no row lengths: the heap is the rows laid end to
+/// end, and the last one ends where the page says its heap does.
+pub fn rows_by_table(bytes: &[u8]) -> Result<Vec<(u32, Vec<Vec<u8>>)>> {
+    let file = File::new(bytes)?;
+    let mut tables = Vec::new();
+    for &(kind, ..) in &file.tables {
+        let rows = file.cut_rows(kind)?.into_iter().map(<[u8]>::to_vec).collect();
+        tables.push((kind, rows));
+    }
+    Ok(tables)
+}
+
+/// A DeviceSQL string at `at` in a row, for callers holding rows from
+/// [`rows_by_table`].
+pub fn string_in(row: &[u8], at: usize) -> Result<String> {
+    string_at(row, at)
+}
+
 fn track(row: &[u8]) -> Result<Track> {
     let string = |which: usize| -> Result<String> {
         let at = u16_at(row, TRACK_STRINGS_AT + 2 * which)? as usize;
@@ -222,6 +250,76 @@ impl<'a> File<'a> {
             })
             .collect::<Result<_>>()?;
         Ok(Self { bytes, page_len, tables })
+    }
+
+    /// Every row of one table that its pages mark as present, each cut to
+    /// where the next row on its page starts, or to the end of the page's heap.
+    fn cut_rows(&self, kind: u32) -> Result<Vec<&'a [u8]>> {
+        let mut rows = Vec::new();
+        for (index, page) in self.pages(kind)? {
+            if page[0x1b] & 0x40 != 0 {
+                continue;
+            }
+            let count = (u32_at(page, 0x18)? & 0x1fff) as usize;
+            let heap_end = PAGE_HEADER_LEN + u16_at(page, 0x1e)? as usize;
+            let mut slots = Vec::with_capacity(count);
+            for row in 0..count {
+                let group = page.len() - (row / ROWS_PER_GROUP) * ROW_GROUP_LEN;
+                let present = u16_at(page, group - 4)? & (1 << (row % ROWS_PER_GROUP)) != 0;
+                let offset = u16_at(page, group - 6 - 2 * (row % ROWS_PER_GROUP))? as usize;
+                slots.push((PAGE_HEADER_LEN + offset, present));
+            }
+            let mut starts: Vec<usize> = slots.iter().map(|(start, _)| *start).collect();
+            starts.sort_unstable();
+            starts.dedup();
+            let index_start = page.len() - count.div_ceil(ROWS_PER_GROUP) * ROW_GROUP_LEN;
+            for (start, present) in slots {
+                if !present {
+                    continue;
+                }
+                // A heap end at or before the last row's start is a page
+                // that has not said how much heap it used; the row then runs
+                // to the index, carrying its padding with it rather than
+                // losing its tail.
+                let last = match heap_end > start {
+                    true => heap_end,
+                    false => index_start,
+                };
+                let end = starts
+                    .iter()
+                    .copied()
+                    .find(|&next| next > start)
+                    .unwrap_or(last)
+                    .min(index_start);
+                if end <= start {
+                    bail!("a row of table {kind} on page {index} has no bytes before the next");
+                }
+                rows.push(&page[start..end]);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The pages of one table, in chain order, with their indexes.
+    fn pages(&self, kind: u32) -> Result<Vec<(u32, &'a [u8])>> {
+        let Some(&(_, first, last)) = self.tables.iter().find(|(k, ..)| *k == kind) else {
+            return Ok(Vec::new());
+        };
+        let count = self.bytes.len() / self.page_len;
+        let mut pages = Vec::new();
+        let mut index = first;
+        for walked in 0.. {
+            if walked > count || index as usize >= count {
+                bail!("table {kind}'s pages run past the end of the file or loop at {index}");
+            }
+            let page = &self.bytes[index as usize * self.page_len..][..self.page_len];
+            pages.push((index, page));
+            if index == last {
+                break;
+            }
+            index = u32_at(page, 0x0c)?;
+        }
+        Ok(pages)
     }
 
     /// Every row of one table that its pages mark as present, each from where

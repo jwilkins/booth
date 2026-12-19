@@ -12,8 +12,8 @@ use crate::audio::decode::decode_file;
 use crate::audio::encode::{write_file, Codec, EncodeOptions};
 use crate::audio::mp3::SeekIndex;
 use crate::cli::{
-    AnalyzeArgs, AnlzArgs, ExportArgs, GenreArgs, NormalizeArgs, NormalizeMode, OnAmbiguous,
-    RunArgs, StemsArgs, Step, TagArgs,
+    AddArgs, AnalyzeArgs, AnlzArgs, ExportArgs, GenreArgs, NormalizeArgs, NormalizeMode,
+    OnAmbiguous, RunArgs, StemsArgs, Step, TagArgs,
 };
 use crate::discover;
 use crate::export::image::{capacity_for, Destination, DriveImage};
@@ -617,6 +617,334 @@ pub fn export(
     }
 }
 
+/// Add files to drives a player already reads, keeping everything on them.
+///
+/// `export` makes a drive: its databases describe what it was given and
+/// nothing else, so pointed at a stick rekordbox prepared it would leave the
+/// player browsing only the new files. This is the other thing — the drive's
+/// own rows are carried byte for byte (see [`pdb::add_to`]) and the new tracks
+/// go after them, at the end of one playlist.
+///
+/// Every file is analysed once, however many drives it is going to: the
+/// analysis is the slow part and is the same on each. A drive failing does not
+/// stop the others, and is reported at the end.
+pub fn add(args: &AddArgs, reporter: &dyn Reporter) -> Result<()> {
+    use crate::volume::LEGACY_DATABASE;
+
+    let drives = match args.drive.is_empty() {
+        true => crate::volume::player_drives(),
+        false => args.drive.clone(),
+    };
+    if drives.is_empty() {
+        bail!(
+            "no rekordbox drive is plugged in: none of {} carries {LEGACY_DATABASE}. Name one \
+             with --drive, or use `export` to make one",
+            match cfg!(target_os = "macos") {
+                true => "the volumes under /Volumes",
+                false => "the volumes under /media, /run/media and /mnt",
+            }
+        );
+    }
+    // Checked for every drive before any is written, so that a typo in the
+    // second --drive does not leave the first one added to and the run failed.
+    for drive in &drives {
+        if !drive.join(LEGACY_DATABASE).is_file() {
+            bail!(
+                "{} has no {LEGACY_DATABASE}, so there is nothing to add to: use `export` to \
+                 make a drive",
+                drive.display()
+            );
+        }
+    }
+    report::detail(
+        reporter,
+        format!(
+            "adding to {}: {}",
+            report::plural(drives.len(), "drive"),
+            drives.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        ),
+    );
+
+    let files = discover::collect(&args.input.inputs, args.input.recursive)?;
+    let mut export_args = ExportArgs::defaults();
+    export_args.input = args.input.clone();
+    export_args.player = args.player;
+    export_args.bpm = args.bpm;
+    export_args.playlist.clone_from(&args.playlist);
+
+    let progress = Progress::new(reporter, files.len());
+    let analyses = Analyses::default();
+    let outcomes: Vec<Result<Prepared>> = files
+        .par_iter()
+        .map(|path| {
+            if progress.cancelled() {
+                return Ok(Prepared::skipped());
+            }
+            // The id is settled per drive, below; every drive numbers its own.
+            let outcome = prepare(&export_args, path, 0, &analyses, reporter);
+            progress.tick();
+            outcome
+        })
+        .collect();
+    let mut prepared = Vec::new();
+    let mut failures = Vec::new();
+    for (path, outcome) in files.iter().zip(outcomes) {
+        match outcome {
+            Ok(ready) if ready.track.is_some() => prepared.push((path.clone(), ready)),
+            Ok(_) => {}
+            Err(e) => failures.push((path.clone(), e)),
+        }
+    }
+
+    let mut refused = Vec::new();
+    for drive in &drives {
+        match add_to_drive(args, drive, &prepared, reporter) {
+            Ok(lines) => lines.into_iter().for_each(|line| reporter.event(Event::Line(line))),
+            Err(e) => {
+                reporter.event(Event::Line(format!("{}: {e:#}", drive.display())));
+                refused.push(drive.display().to_string());
+            }
+        }
+    }
+
+    let mut outcome = Outcome::new(files.len(), failures);
+    outcome.cancelled = reporter.cancelled();
+    outcome.report(reporter)?;
+    if !refused.is_empty() {
+        bail!("nothing was added to {}; the reason is above", refused.join(", "));
+    }
+    Ok(())
+}
+
+/// Add what has been prepared to one drive, and say what happened.
+///
+/// The audio and analysis go on first and the databases last, as `export`
+/// does it: a write that stops partway leaves files no database points at,
+/// and a drive that plays exactly what it played before.
+fn add_to_drive(
+    args: &AddArgs,
+    drive: &Path,
+    prepared: &[(PathBuf, Prepared)],
+    reporter: &dyn Reporter,
+) -> Result<Vec<String>> {
+    use crate::export::onelibrary;
+    use crate::volume::LEGACY_DATABASE;
+
+    let mut lines = Vec::new();
+    let legacy = std::fs::read(drive.join(LEGACY_DATABASE))
+        .with_context(|| format!("reading {LEGACY_DATABASE}"))?;
+    let library = crate::rekordbox::pdb::read(&legacy)
+        .with_context(|| format!("{LEGACY_DATABASE} did not read as a player's database"))?;
+
+    let newer = drive.join(onelibrary::DRIVE_PATH.trim_start_matches('/'));
+    let onelibrary = match newer.is_file() {
+        false => None,
+        true => {
+            // A write-ahead log beside it holds changes the file does not
+            // have yet. Adding to the file alone and putting it back would
+            // lose them, or leave the log describing a file it no longer
+            // matches.
+            let mut log = newer.clone().into_os_string();
+            log.push("-wal");
+            if std::fs::metadata(PathBuf::from(log)).is_ok_and(|m| m.len() > 0) {
+                bail!(
+                    "{} has a write-ahead log beside it that has not been folded in. Eject the \
+                     drive from rekordbox, plug it back in, and try again",
+                    onelibrary::DRIVE_PATH
+                );
+            }
+            let Some(key) = crate::rekordbox::onelibrary_key(args.onelibrary_key.as_deref()) else {
+                bail!(
+                    "the drive has a {} and there is no key to add to it with; adding to {} \
+                     alone would leave the newer players browsing a different drive from the \
+                     older ones",
+                    onelibrary::DRIVE_PATH,
+                    LEGACY_DATABASE
+                );
+            };
+            let bytes = std::fs::read(&newer)
+                .with_context(|| format!("reading {}", onelibrary::DRIVE_PATH))?;
+            Some((bytes, key))
+        }
+    };
+
+    let mut highest = library.tracks.iter().map(|t| t.id).max().unwrap_or(0);
+    if let Some((bytes, key)) = &onelibrary {
+        highest = highest.max(onelibrary::highest_content_id(bytes, key)?);
+    }
+    // FAT does not tell `a.mp3` from `A.MP3`, so neither does this.
+    let mut taken: std::collections::HashSet<String> =
+        library.tracks.iter().map(|t| t.file_path.to_lowercase()).collect();
+    let mut occupied: HashMap<String, u32> = HashMap::new();
+    for track in &library.tracks {
+        if let Some((dir, file)) = track.analyze_path.rsplit_once('/') {
+            let number = file
+                .trim_start_matches("ANLZ")
+                .split('.')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(0);
+            let next = occupied.entry(dir.to_string()).or_insert(0);
+            *next = (*next).max(number + 1);
+        }
+    }
+
+    let mut adding = Vec::new();
+    for (source, ready) in prepared {
+        let mut ready = ready.clone();
+        let Some(track) = &mut ready.track else { continue };
+        let on_disk = drive.join(track.file_path.trim_start_matches('/'));
+        // Never written over: a file already at that path is either this one,
+        // added before, or another the drive's owner put there.
+        if !taken.insert(track.file_path.to_lowercase()) || on_disk.exists() {
+            lines.push(format!(
+                "{} is already on {} at {}, so it was left as it is",
+                source.display(),
+                drive.display(),
+                track.file_path
+            ));
+            continue;
+        }
+        highest += 1;
+        track.id = highest;
+        ready.place(&mut occupied);
+        adding.push((source.clone(), ready));
+    }
+    if adding.is_empty() {
+        lines.push(format!("nothing to add to {}", drive.display()));
+        return Ok(lines);
+    }
+
+    if args.dry_run {
+        // Built and thrown away, so a dry run finds a drive whose database
+        // cannot be carried as surely as a real one would.
+        let tracks: Vec<pdb::Track> =
+            adding.iter().filter_map(|(_, ready)| ready.track.clone()).collect();
+        pdb::add_to(&legacy, &tracks, &args.playlist)?;
+        if let Some((bytes, key)) = &onelibrary {
+            onelibrary::add_to(bytes, key, &tracks, &args.playlist, 0)?;
+        }
+        for track in &tracks {
+            lines.push(format!(
+                "would add {} to {} as track {}, in {:?}",
+                track.file_path,
+                drive.display(),
+                track.id,
+                args.playlist
+            ));
+        }
+        return Ok(lines);
+    }
+
+    if !args.no_space_check {
+        let sources: Vec<PathBuf> = adding.iter().map(|(source, _)| source.clone()).collect();
+        room_for(drive, &sources, reporter)?;
+    }
+    let kept = keep_databases(drive, &legacy, onelibrary.as_ref().map(|(b, _)| b.as_slice()))?;
+    lines.push(format!("the databases as they were are kept in {}", kept.display()));
+
+    let destination = Destination::Directory(drive.to_path_buf());
+    let _awake = {
+        let (awake, said) = crate::awake::Awake::hold("adding to a drive");
+        report::detail(reporter, said);
+        awake
+    };
+    let mut landed = Vec::new();
+    let mut stopped = None;
+    for (source, ready) in &adding {
+        match ready.commit(&destination, source, reporter) {
+            Ok(()) => landed.extend(ready.track.clone()),
+            Err(e) if e.downcast_ref::<DriveFault>().is_some() => {
+                stopped = Some((source.clone(), e));
+                break;
+            }
+            Err(e) => report::failed(reporter, source, &e),
+        }
+    }
+    if let Some((source, fault)) = stopped {
+        return Err(fault.context(format!(
+            "stopped at {}: the databases were left as they were, so the drive still plays \
+             what it did before",
+            source.display()
+        )));
+    }
+    if landed.is_empty() {
+        bail!("none of the files went on, so the databases were left as they were");
+    }
+
+    // Both built before either is written, so that one failing cannot leave
+    // the drive's two databases describing different drives.
+    let legacy_after = pdb::add_to(&legacy, &landed, &args.playlist)?;
+    let onelibrary_after = match &onelibrary {
+        Some((bytes, key)) => Some((
+            onelibrary::add_to(
+                bytes,
+                key,
+                &landed,
+                &args.playlist,
+                onelibrary::analysed_bits(args.analysed_bits),
+            )?,
+            key,
+        )),
+        None => None,
+    };
+
+    let database = format!("/{LEGACY_DATABASE}");
+    destination.write(&database, &legacy_after)?;
+    pdb::inspect(&destination.read(&database)?)
+        .with_context(|| format!("{LEGACY_DATABASE} did not read back off the drive"))?;
+    let read_back = crate::rekordbox::pdb::read(&destination.read(&database)?)?;
+    if read_back.tracks.len() != library.tracks.len() + landed.len() {
+        bail!(
+            "{LEGACY_DATABASE} read back with {} tracks where {} were meant to be there",
+            read_back.tracks.len(),
+            library.tracks.len() + landed.len()
+        );
+    }
+    if let Some((bytes, key)) = &onelibrary_after {
+        destination.write(onelibrary::DRIVE_PATH, bytes)?;
+        let summary = onelibrary::inspect(&destination.read(onelibrary::DRIVE_PATH)?, key)
+            .with_context(|| format!("{} did not read back", onelibrary::DRIVE_PATH))?;
+        report::detail(
+            reporter,
+            format!("{} reads back with {} tracks", onelibrary::DRIVE_PATH, summary.tracks),
+        );
+    }
+    destination.finish()?;
+
+    lines.push(format!(
+        "added {} to {} in {:?}: {} on it now{}",
+        report::plural(landed.len(), "track"),
+        drive.display(),
+        args.playlist,
+        report::plural(read_back.tracks.len(), "track"),
+        match onelibrary_after {
+            Some(_) => ", in both databases",
+            None => ", in export.pdb (the drive has no OneLibrary database)",
+        }
+    ));
+    Ok(lines)
+}
+
+/// Copy a drive's databases somewhere off the drive before they are replaced.
+///
+/// Under `~/.cache/booth/drive-databases/<drive>/<seconds>/`. Adding to a
+/// drive is the first thing this program does to one it did not make, and if
+/// the player turns out not to like the result, these are what put it back.
+fn keep_databases(drive: &Path, legacy: &[u8], onelibrary: Option<&[u8]>) -> Result<PathBuf> {
+    let name = drive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = crate::fetch::models_dir()
+        .and_then(|models| models.parent().map(Path::to_path_buf))
+        .unwrap_or_else(std::env::temp_dir);
+    let at = base.join("drive-databases").join(name).join(crate::clock::now().to_string());
+    std::fs::create_dir_all(&at).with_context(|| format!("creating {}", at.display()))?;
+    std::fs::write(at.join("export.pdb"), legacy)?;
+    if let Some(bytes) = onelibrary {
+        std::fs::write(at.join("exportLibrary.db"), bytes)?;
+    }
+    Ok(at)
+}
+
 /// A write that put most of what it was given on the drive, and not all of it.
 ///
 /// The error [`export`] returns when some files failed. The drive is in a
@@ -643,6 +971,7 @@ impl std::error::Error for PartialWrite {}
 
 /// One track's worth of drive: the row that describes it, and the files that
 /// have to land on the drive for that row to mean anything.
+#[derive(Clone)]
 struct Prepared {
     track: Option<pdb::Track>,
     /// Where the audio goes, as the player will see it.

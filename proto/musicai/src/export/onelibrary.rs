@@ -67,7 +67,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::menu::{CATEGORIES, COLUMNS, SORTS};
 use super::pdb::{Database, Track};
@@ -270,6 +270,193 @@ pub fn to_bytes(
     let bytes = std::fs::read(&scratch.path)
         .with_context(|| format!("reading back {}", scratch.path.display()))?;
     Ok(bytes)
+}
+
+/// A drive's OneLibrary database with tracks added to it, and nothing else
+/// changed.
+///
+/// The partner of [`super::pdb::add_to`], and for the same reason: the file on
+/// a drive rekordbox wrote holds a great deal this program does not write, and
+/// adding to it in place keeps every row of that. The tracks keep the ids the
+/// legacy database gives them, so the two still describe one drive; an id
+/// already taken here is refused rather than written over, because that is the
+/// two databases disagreeing about what is on the drive.
+///
+/// Names already in a lookup table are matched without regard to case, as
+/// [`fill`] matches them, and new ones are numbered after the highest id there.
+pub fn add_to(
+    existing: &[u8],
+    key: &str,
+    tracks: &[Track],
+    playlist: &str,
+    analysed_bits: i64,
+) -> Result<Vec<u8>> {
+    let scratch = Scratch::new()?;
+    std::fs::write(&scratch.path, existing)
+        .with_context(|| format!("writing {}", scratch.path.display()))?;
+    {
+        let connection = Connection::open(&scratch.path)
+            .with_context(|| format!("opening {}", scratch.path.display()))?;
+        connection
+            .execute_batch(&format!("PRAGMA key = '{}'", key.replace('\'', "''")))
+            .context("setting the key")?;
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
+            .context("the key did not open the drive's OneLibrary database")?;
+        connection.execute_batch("PRAGMA journal_mode = DELETE").context("journal mode")?;
+        append(&connection, tracks, playlist, analysed_bits)?;
+    }
+    let bytes = std::fs::read(&scratch.path)
+        .with_context(|| format!("reading back {}", scratch.path.display()))?;
+    Ok(bytes)
+}
+
+/// The highest track id a drive's OneLibrary database uses, so that a write
+/// adding to both databases can number its tracks past both.
+pub fn highest_content_id(existing: &[u8], key: &str) -> Result<u32> {
+    let scratch = Scratch::new()?;
+    std::fs::write(&scratch.path, existing)
+        .with_context(|| format!("writing {}", scratch.path.display()))?;
+    let connection = crate::rekordbox::open(&scratch.path, key)?;
+    let highest: i64 =
+        connection
+            .query_row("SELECT coalesce(max(content_id), 0) FROM content", [], |row| row.get(0))?;
+    Ok(u32::try_from(highest).unwrap_or(u32::MAX))
+}
+
+fn append(
+    connection: &Connection,
+    tracks: &[Track],
+    playlist: &str,
+    analysed_bits: i64,
+) -> Result<()> {
+    let today: String = connection.query_row("SELECT date('now')", [], |row| row.get(0))?;
+    connection.execute_batch("BEGIN")?;
+
+    for track in tracks {
+        let taken: i64 = connection.query_row(
+            "SELECT count(*) FROM content WHERE content_id = ?1",
+            params![track.id],
+            |row| row.get(0),
+        )?;
+        if taken > 0 {
+            bail!(
+                "track id {} is already in the drive's OneLibrary database, so its two \
+                 databases disagree about what is on it",
+                track.id
+            );
+        }
+        let artist_id = named(connection, "artist", &track.artist, |id, name| {
+            connection.execute(
+                "INSERT INTO artist (artist_id, name, nameForSearch) VALUES (?1, ?2, ?3)",
+                params![id, name, name.to_lowercase()],
+            )
+        })?;
+        let album_id = named(connection, "album", &track.album, |id, name| {
+            connection.execute(
+                "INSERT INTO album (album_id, name, artist_id, image_id, isComplation, \
+                 nameForSearch) VALUES (?1, ?2, ?3, 0, 0, ?4)",
+                params![id, name, artist_id, name.to_lowercase()],
+            )
+        })?;
+        let genre_id = named(connection, "genre", &track.genre, |id, name| {
+            connection
+                .execute("INSERT INTO genre (genre_id, name) VALUES (?1, ?2)", params![id, name])
+        })?;
+        let label_id = named(connection, "label", &track.label, |id, name| {
+            connection
+                .execute("INSERT INTO label (label_id, name) VALUES (?1, ?2)", params![id, name])
+        })?;
+        insert_track(
+            connection,
+            track,
+            &today,
+            Links { artist_id, album_id, genre_id, label_id },
+            analysed_bits,
+        )?;
+    }
+
+    if !tracks.is_empty() {
+        let found: Option<i64> = connection
+            .query_row(
+                "SELECT playlist_id FROM playlist WHERE name = ?1 AND attribute = 0 \
+                 AND coalesce(playlist_id_parent, 0) = 0 ORDER BY playlist_id LIMIT 1",
+                params![playlist],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id: i64 = connection.query_row(
+                    "SELECT coalesce(max(playlist_id), 0) + 1 FROM playlist",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let sequence: i64 = connection.query_row(
+                    "SELECT coalesce(max(sequenceNo), 0) + 1 FROM playlist \
+                     WHERE coalesce(playlist_id_parent, 0) = 0",
+                    [],
+                    |row| row.get(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO playlist (playlist_id, sequenceNo, name, image_id, attribute, \
+                     playlist_id_parent) VALUES (?1, ?2, ?3, 0, 0, 0)",
+                    params![id, sequence, playlist],
+                )?;
+                id
+            }
+        };
+        let after: i64 = connection.query_row(
+            "SELECT coalesce(max(sequenceNo), 0) FROM playlist_content WHERE playlist_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        for (n, track) in tracks.iter().enumerate() {
+            connection.execute(
+                "INSERT INTO playlist_content (playlist_id, content_id, sequenceNo) \
+                 VALUES (?1, ?2, ?3)",
+                params![id, track.id, after + n as i64 + 1],
+            )?;
+        }
+    }
+
+    connection
+        .execute("UPDATE property SET numberOfContents = (SELECT count(*) FROM content)", [])?;
+    connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+/// The id of `name` in one of the lookup tables, inserting it with the next
+/// free id when it is not there. Blank is no row at all, which is id 0.
+fn named(
+    connection: &Connection,
+    table: &str,
+    name: &str,
+    insert: impl Fn(i64, &str) -> rusqlite::Result<usize>,
+) -> Result<i64> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(0);
+    }
+    // `table` is one of four names written in this file, never input.
+    let found: Option<i64> = connection
+        .query_row(
+            &format!("SELECT {table}_id FROM {table} WHERE lower(name) = lower(?1) LIMIT 1"),
+            params![name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = found {
+        return Ok(id);
+    }
+    let id: i64 = connection.query_row(
+        &format!("SELECT coalesce(max({table}_id), 0) + 1 FROM {table}"),
+        [],
+        |row| row.get(0),
+    )?;
+    insert(id, name)?;
+    Ok(id)
 }
 
 /// Everything that goes in the file, in one transaction.
@@ -884,6 +1071,42 @@ mod tests {
             .query_row("SELECT attribute FROM playlist WHERE playlist_id = 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(folder, 1);
+    }
+
+    fn opened(bytes: &[u8]) -> (Scratch, Connection) {
+        let scratch = Scratch::new().unwrap();
+        std::fs::write(&scratch.path, bytes).unwrap();
+        let connection = crate::rekordbox::open(&scratch.path, KEY).unwrap();
+        (scratch, connection)
+    }
+
+    #[test]
+    fn adding_keeps_every_track_and_puts_the_new_one_at_the_end_of_its_playlist() {
+        let before = to_bytes(&a_database(), KEY, "USB", 105).unwrap();
+        assert_eq!(highest_content_id(&before, KEY).unwrap(), 2);
+        let after =
+            add_to(&before, KEY, &[a_track(3, "Sirens", "peverelist")], "A night", 105).unwrap();
+
+        let (_scratch, connection) = opened(&after);
+        let column = |sql: &str| -> Vec<i64> {
+            let mut statement = connection.prepare(sql).unwrap();
+            statement.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(column("SELECT content_id FROM content ORDER BY content_id"), [1, 2, 3]);
+        assert_eq!(
+            column("SELECT content_id FROM playlist_content ORDER BY sequenceNo"),
+            [1, 2, 3]
+        );
+        assert_eq!(column("SELECT count(*) FROM playlist"), [1], "a second playlist was made");
+        assert_eq!(column("SELECT count(*) FROM artist"), [1], "the same artist twice");
+        assert_eq!(column("SELECT numberOfContents FROM property"), [3]);
+    }
+
+    #[test]
+    fn an_id_the_drive_already_uses_is_refused_rather_than_written_twice() {
+        let before = to_bytes(&a_database(), KEY, "USB", 105).unwrap();
+        let error = add_to(&before, KEY, &[a_track(2, "Again", "X")], "A night", 105).unwrap_err();
+        assert!(format!("{error:#}").contains("disagree"), "{error:#}");
     }
 
     #[test]

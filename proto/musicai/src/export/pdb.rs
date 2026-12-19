@@ -483,6 +483,232 @@ impl Database {
     }
 }
 
+/// A drive's database with tracks added to it, and nothing else changed.
+///
+/// Every row already there is carried as the bytes it was read as, so a drive
+/// rekordbox wrote keeps what this program does not model: its artwork, its
+/// colours, the history its players recorded, the fields of a track row
+/// nothing here reads. Rebuilding the file from what [`Database`] holds would
+/// have been less code and would have dropped all of that, on a drive that
+/// was somebody's before it was this program's.
+///
+/// What is new is the `tracks`, given their ids already, and their place at
+/// the end of `playlist`: the top-level playlist of that name if the drive
+/// has one, else a new one after the others. An artist, album, genre, label or
+/// key the drive already names is pointed at rather than written again, so
+/// the player's browse by artist does not grow a second entry for the same
+/// one.
+///
+/// The pages themselves are laid out afresh by [`Database::lay_out`], which is
+/// the layout a CDJ-3000 has been shown to accept; only the rows are carried.
+pub fn add_to(existing: &[u8], tracks: &[Track], playlist: &str) -> Result<Vec<u8>> {
+    use crate::rekordbox::pdb::rows_by_table;
+
+    let mut rows: BTreeMap<u8, Vec<RowData>> = BTreeMap::new();
+    for (kind, table) in rows_by_table(existing)? {
+        let Some(known) = Table::ALL.iter().find(|t| **t as u32 == kind) else {
+            if table.is_empty() {
+                continue;
+            }
+            bail!(
+                "the drive's database has a table of type {kind} holding {} rows, which this \
+                 does not know and would drop",
+                table.len()
+            );
+        };
+        // The three row types that record their own place in the page index;
+        // carried rows are placed again, so theirs is written again.
+        let shift = matches!(known, Table::Tracks | Table::Artists | Table::Albums).then_some(2);
+        rows.entry(*known as u8)
+            .or_default()
+            .extend(table.into_iter().map(|bytes| RowData { bytes, index_shift_at: shift }));
+    }
+    let carried = |table: Table| rows.get(&(table as u8)).map(Vec::as_slice).unwrap_or(&[]);
+
+    let mut known_ids = std::collections::BTreeSet::new();
+    for row in carried(Table::Tracks) {
+        known_ids.insert(word(&row.bytes, 0x48)?);
+    }
+    for track in tracks {
+        if !known_ids.insert(track.id) {
+            bail!("track id {} is already on the drive ({:?})", track.id, track.title);
+        }
+        if track.file_path.is_empty() {
+            bail!("track {:?} has no path on the drive", track.title);
+        }
+    }
+
+    let mut artists = Names::read(carried(Table::Artists), |row| {
+        let at = match half(row, 0)? & 0x04 {
+            0 => usize::from(*row.get(0x09).ok_or_else(|| anyhow::anyhow!("short artist row"))?),
+            _ => usize::from(half(row, 0x0a)?),
+        };
+        Ok((word(row, 0x04)?, at))
+    })?;
+    let mut albums = Names::read(carried(Table::Albums), |row| {
+        let at = match half(row, 0)? & 0x04 {
+            0 => usize::from(*row.get(0x15).ok_or_else(|| anyhow::anyhow!("short album row"))?),
+            _ => usize::from(half(row, 0x16)?),
+        };
+        Ok((word(row, 0x0c)?, at))
+    })?;
+    let mut genres = Names::read(carried(Table::Genres), |row| Ok((word(row, 0)?, 4)))?;
+    let mut labels = Names::read(carried(Table::Labels), |row| Ok((word(row, 0)?, 4)))?;
+    let mut keys = Names::read(carried(Table::Keys), |row| Ok((word(row, 0)?, 8)))?;
+
+    let written_on = crate::clock::day(crate::clock::now());
+    let mut new_tracks = Vec::new();
+    for track in tracks {
+        let row = track_row(
+            track,
+            artists.intern(&track.artist),
+            albums.intern(&track.album),
+            genres.intern(&track.genre),
+            labels.intern(&track.label),
+            keys.intern(&track.key),
+            &written_on,
+        );
+        new_tracks.push(RowData { bytes: row, index_shift_at: Some(2) });
+    }
+    let mut extend = |table: Table, more: Vec<RowData>| {
+        rows.entry(table as u8).or_default().extend(more);
+    };
+    extend(Table::Tracks, new_tracks);
+    extend(Table::Artists, artists.added(|id, name| named_row(0x0060, id, name, 0x0a)));
+    extend(Table::Albums, albums.added(album_row));
+    extend(Table::Genres, genres.added(id_and_name_row));
+    extend(Table::Labels, labels.added(id_and_name_row));
+    extend(Table::Keys, keys.added(key_row));
+
+    if !tracks.is_empty() {
+        let (tree, entries) = playlist_rows(&rows, tracks, playlist)?;
+        rows.entry(Table::PlaylistTree as u8).or_default().extend(tree);
+        rows.entry(Table::PlaylistEntries as u8).or_default().extend(entries);
+    }
+
+    // The one figure in the history row that is about what is on the drive,
+    // and the one a CDJ-3000 shows as Songs.
+    let total = rows.get(&(Table::Tracks as u8)).map_or(0, Vec::len) as u32;
+    if let Some(first) = rows.get_mut(&(Table::History as u8)).and_then(|h| h.first_mut()) {
+        if first.bytes.len() >= 8 {
+            first.bytes[4..8].copy_from_slice(&total.to_le_bytes());
+        }
+    }
+
+    Database::default().lay_out(&rows)
+}
+
+/// The playlist rows adding `tracks` to `name` takes: a tree row when the drive
+/// has no top-level playlist called that, and an entry for each track after
+/// whatever the playlist already holds.
+fn playlist_rows(
+    rows: &BTreeMap<u8, Vec<RowData>>,
+    tracks: &[Track],
+    name: &str,
+) -> Result<(Vec<RowData>, Vec<RowData>)> {
+    let tree = rows.get(&(Table::PlaylistTree as u8)).map(Vec::as_slice).unwrap_or(&[]);
+    let mut found = None;
+    let mut highest_id = 0;
+    let mut highest_sort = 0;
+    for row in tree {
+        let (parent, sort, id, folder) = (
+            word(&row.bytes, 0)?,
+            word(&row.bytes, 8)?,
+            word(&row.bytes, 0x0c)?,
+            word(&row.bytes, 0x10)?,
+        );
+        highest_id = highest_id.max(id);
+        if parent == 0 {
+            highest_sort = highest_sort.max(sort);
+            if folder == 0 && crate::rekordbox::pdb::string_in(&row.bytes, 0x14)? == name {
+                found = Some(id);
+            }
+        }
+    }
+    let mut added_tree = Vec::new();
+    let (id, after) = match found {
+        Some(id) => {
+            let entries =
+                rows.get(&(Table::PlaylistEntries as u8)).map(Vec::as_slice).unwrap_or(&[]);
+            let mut last = 0;
+            for row in entries {
+                if word(&row.bytes, 8)? == id {
+                    last = last.max(word(&row.bytes, 0)?);
+                }
+            }
+            (id, last)
+        }
+        None => {
+            let id = highest_id + 1;
+            let mut playlist = Playlist::new(id, name, Vec::new());
+            playlist.sort_order = highest_sort + 1;
+            added_tree.push(RowData::plain(playlist_tree_row(&playlist)));
+            (id, 0)
+        }
+    };
+    let entries = tracks
+        .iter()
+        .enumerate()
+        .map(|(n, track)| RowData::plain(playlist_entry_row(after + n as u32 + 1, track.id, id)))
+        .collect();
+    Ok((added_tree, entries))
+}
+
+/// The names a drive's lookup table already holds, and the ones a write adds
+/// to it, numbered after the highest id already used.
+struct Names {
+    ids: BTreeMap<String, u32>,
+    next: u32,
+    added: Vec<(u32, String)>,
+}
+
+impl Names {
+    /// `at` gives a row's id and where in the row its name starts.
+    fn read(rows: &[RowData], at: impl Fn(&[u8]) -> Result<(u32, usize)>) -> Result<Self> {
+        let mut ids = BTreeMap::new();
+        let mut highest = 0;
+        for row in rows {
+            let (id, name_at) = at(&row.bytes)?;
+            highest = highest.max(id);
+            let name = crate::rekordbox::pdb::string_in(&row.bytes, name_at)?;
+            ids.entry(name).or_insert(id);
+        }
+        Ok(Self { ids, next: highest + 1, added: Vec::new() })
+    }
+
+    fn intern(&mut self, name: &str) -> u32 {
+        if name.is_empty() {
+            return 0;
+        }
+        if let Some(id) = self.ids.get(name) {
+            return *id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(name.to_string(), id);
+        self.added.push((id, name.to_string()));
+        id
+    }
+
+    fn added(&self, encode: impl Fn(u32, &str) -> RowData) -> Vec<RowData> {
+        self.added.iter().map(|(id, name)| encode(*id, name)).collect()
+    }
+}
+
+fn word(row: &[u8], at: usize) -> Result<u32> {
+    match row.get(at..at + 4) {
+        Some(b) => Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        None => bail!("a {}-byte row has no word at {at}", row.len()),
+    }
+}
+
+fn half(row: &[u8], at: usize) -> Result<u16> {
+    match row.get(at..at + 2) {
+        Some(b) => Ok(u16::from_le_bytes([b[0], b[1]])),
+        None => bail!("a {}-byte row has no half-word at {at}", row.len()),
+    }
+}
+
 /// A row, and where in it the packer must write the position it ends up at.
 struct RowData {
     bytes: Vec<u8>,
@@ -1334,6 +1560,118 @@ mod tests {
             tempo_x100: 12_800,
             ..Track::default()
         }
+    }
+
+    /// A drive with history on it and an artist, album and key in use, the way
+    /// one comes back from a night out.
+    fn a_played_drive() -> Database {
+        let mut first = a_track(1);
+        first.album = "Jarvik".to_string();
+        first.key = "8A".to_string();
+        Database {
+            tracks: vec![first, a_track(2)],
+            playlists: vec![Playlist::new(1, "Saturday", vec![2, 1])],
+            device_name: "STICK".to_string(),
+            history: vec![HistoryPlaylist {
+                id: 1,
+                name: "HISTORY 001".to_string(),
+                track_ids: vec![1, 2],
+            }],
+        }
+    }
+
+    /// Every row of one table, without the bytes that say where on its page
+    /// the row was placed, which an add is free to change.
+    fn rows_of(bytes: &[u8], want: Table) -> Vec<Vec<u8>> {
+        let shifts = matches!(want, Table::Tracks | Table::Artists | Table::Albums);
+        crate::rekordbox::pdb::rows_by_table(bytes)
+            .unwrap()
+            .into_iter()
+            .find(|(kind, _)| *kind == want as u32)
+            .map(|(_, rows)| rows)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut row| {
+                if shifts {
+                    row[2..4].fill(0);
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_row_is_cut_to_exactly_the_bytes_it_was_written_as() {
+        let database = a_played_drive();
+        let bytes = database.to_bytes().unwrap();
+        let written: Vec<Vec<u8>> = database
+            .playlists
+            .iter()
+            .map(|p| {
+                let mut row = playlist_tree_row(p);
+                row.resize(aligned(row.len()), 0);
+                row
+            })
+            .collect();
+        assert_eq!(rows_of(&bytes, Table::PlaylistTree), written);
+    }
+
+    #[test]
+    fn adding_carries_every_row_that_was_there_and_puts_the_new_ones_after_it() {
+        let before = a_played_drive().to_bytes().unwrap();
+        let mut new = a_track(3);
+        new.album = "Jarvik".to_string();
+        new.key = "8A".to_string();
+        let after = add_to(&before, &[new], "Saturday").unwrap();
+        pages_are_sane(&after);
+        inspect(&after).unwrap();
+
+        // The history row is the exception, and is checked on its own below.
+        for table in Table::ALL.into_iter().filter(|t| *t != Table::History) {
+            let (was, now) = (rows_of(&before, table), rows_of(&after, table));
+            assert_eq!(&now[..was.len()], &was[..], "{table:?} lost or changed a row");
+        }
+        let read = crate::rekordbox::pdb::read(&after).unwrap();
+        assert_eq!(read.tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(
+            read.entries.iter().map(|e| (e.playlist, e.index, e.track)).collect::<Vec<_>>(),
+            [(1, 1, 2), (1, 2, 1), (1, 3, 3)],
+            "the new track went on the end of the playlist that was there"
+        );
+        let history = crate::rekordbox::pdb::history(&after).unwrap();
+        assert_eq!(history.entries.len(), 2, "what the players recorded is still there");
+        for (table, rows) in [(Table::Artists, 1), (Table::Albums, 1), (Table::Keys, 1)] {
+            assert_eq!(rows_of(&after, table).len(), rows, "{table:?} named one twice");
+        }
+    }
+
+    #[test]
+    fn adding_to_a_playlist_the_drive_does_not_have_makes_one_after_the_others() {
+        let before = a_played_drive().to_bytes().unwrap();
+        let mut new = a_track(3);
+        new.artist = "Pinch".to_string();
+        let after = add_to(&before, &[new], "Sunday").unwrap();
+        let read = crate::rekordbox::pdb::read(&after).unwrap();
+        assert_eq!(
+            read.nodes.iter().map(|n| (n.id, n.sort_order, n.name.as_str())).collect::<Vec<_>>(),
+            [(1, 1, "Saturday"), (2, 2, "Sunday")]
+        );
+        assert_eq!(rows_of(&after, Table::Artists).len(), 2);
+    }
+
+    #[test]
+    fn the_history_row_counts_the_tracks_after_an_add() {
+        let after =
+            add_to(&a_played_drive().to_bytes().unwrap(), &[a_track(3)], "Saturday").unwrap();
+        let row = &rows_of(&after, Table::History)[0];
+        assert_eq!(u32::from_le_bytes(row[4..8].try_into().unwrap()), 3);
+    }
+
+    #[test]
+    fn an_id_the_drive_already_uses_is_refused_rather_than_written_twice() {
+        let before = a_played_drive().to_bytes().unwrap();
+        let error = add_to(&before, &[a_track(2)], "Saturday").unwrap_err();
+        assert!(error.to_string().contains("already on the drive"), "{error}");
     }
 
     fn table(bytes: &[u8], want: Table) -> TableInfo {
