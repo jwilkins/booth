@@ -485,6 +485,8 @@ pub const CROSS: &str = "×";
 pub const SPINNER: &str = "◐";
 /// A warning, on the sheet and in the inspector.
 pub const WARN: &str = "⚠";
+/// A loop: on a hot cue that is one, and on the transport while one plays.
+pub const LOOP: &str = "↻";
 
 /// Apply the palette to a context. Called once, at startup.
 /// How long the pointer has to rest on a control before its help appears.
@@ -684,7 +686,7 @@ mod tests {
     fn every_mark_the_window_draws_is_in_a_bundled_font() {
         // Hack covers these; it is on the proportional fallback chain so they
         // draw in both families.
-        for mark in ["↳", "▾", "▣", "▢", "•", "—", "·", SPINNER, CROSS] {
+        for mark in ["↳", "▾", "▣", "▢", "•", "—", "·", SPINNER, CROSS, LOOP] {
             assert!(in_hack(mark), "{mark} is not in Hack");
         }
         // These two are only in the emoji faces, which are on both chains.
