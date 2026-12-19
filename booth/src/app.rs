@@ -518,6 +518,10 @@ pub struct App {
     /// where a new cue goes, so it is a position rather than a playing thing —
     /// nothing here makes a sound.
     playhead_ms: Option<u32>,
+    /// A hot loop pressed on a track the deck has not been given yet: track,
+    /// start and end in milliseconds. Played once the track lands, so that
+    /// pressing a loop and then space is a loop, as it is on a loaded track.
+    armed_loop: Option<(u32, u32, u32)>,
     /// The cue being named, and the text as typed.
     cue_entry: (Option<(u32, usize)>, String),
     /// The same, for the field in a cue's right-click menu. Its own, because
@@ -939,6 +943,23 @@ enum Pending {
     SeekDeck {
         id: u32,
         time_ms: u32,
+    },
+    /// Press a hot cue that is a saved loop: jump to its start and play it
+    /// over and over until it is left.
+    LoopDeck {
+        id: u32,
+        time_ms: u32,
+        end_ms: u32,
+    },
+    /// The player's reloop/exit button: leave the loop playing, or go back
+    /// into the one last left.
+    ReloopOrExit,
+    /// Make a hot cue a loop of so many bars from where it is, or, with
+    /// `None`, a plain cue again.
+    SetLoop {
+        id: u32,
+        which: WhichCue,
+        bars: Option<u8>,
     },
     RemoveCue {
         id: u32,
@@ -1368,6 +1389,7 @@ impl App {
             drive_now: std::collections::HashMap::new(),
             drive_broken: Vec::new(),
             playhead_ms: None,
+            armed_loop: None,
             prep_height: PREP_HEIGHT_AT_FIRST,
             cue_entry: (None, String::new()),
             cue_menu: (None, String::new()),
@@ -4902,6 +4924,11 @@ impl App {
                         if let Some(ms) = self.playhead_ms {
                             player.seek_secs(ms as f64 / 1000.0);
                         }
+                        if let Some((_, start, end)) =
+                            self.armed_loop.take().filter(|(armed, ..)| *armed == id)
+                        {
+                            player.enter_loop(start as f64 / 1000.0, end as f64 / 1000.0);
+                        }
                         if self.loading.take().is_some_and(|(_, play)| play) {
                             player.play();
                         }
@@ -7375,6 +7402,11 @@ impl App {
                     self.pending.push(Pending::TogglePlayback(id));
                 }
             }
+            // A player's reloop/exit. One key for both, as it is one button
+            // there: the question is only ever "in or out of the loop".
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::L) {
+                self.pending.push(Pending::ReloopOrExit);
+            }
             // Escape is the way back out of anything. A sheet is the
             // outermost thing to be inside, so it goes first, one press per
             // sheet; only once they are all shut does the key mean the
@@ -9273,6 +9305,43 @@ impl App {
             self.pending.push(Pending::TogglePlayback(track.id));
         }
 
+        // Only once there is a loop to be in or out of, so the row is not
+        // carrying a button that does nothing on most tracks.
+        if let Some((start, end)) = player.region_secs().filter(|_| loaded) {
+            let looping = player.looping().is_some();
+            let clicked = ui
+                .add(
+                    egui::Button::new(RichText::new(theme::LOOP).font(theme::mono(12.0)).color(
+                        match looping {
+                            true => theme::booth(),
+                            false => theme::dim(),
+                        },
+                    ))
+                    .fill(match looping {
+                        true => theme::amber(),
+                        false => theme::booth(),
+                    })
+                    .min_size(egui::vec2(30.0, 18.0)),
+                )
+                .on_hover_text(format!(
+                    "{} {} to {}\nL, or click, to {}",
+                    match looping {
+                        true => "looping",
+                        false => "left the loop",
+                    },
+                    time_text((start * 1000.0) as u32),
+                    time_text((end * 1000.0) as u32),
+                    match looping {
+                        true => "play on out of it",
+                        false => "go back into it",
+                    }
+                ))
+                .clicked();
+            if clicked {
+                self.pending.push(Pending::ReloopOrExit);
+            }
+        }
+
         // Where it is, in the unit a set is counted in. The playhead rather
         // than the deck when the deck is not on this track, so the reading
         // follows the marker being placed.
@@ -9392,13 +9461,22 @@ impl App {
                     0 => "MEM".to_string(),
                     n => char::from(b'A' + n - 1).to_string(),
                 };
+                // Marked on the button itself, as a player lights a loop's pad
+                // in a colour of its own: pressing it does something different
+                // from a jump, and that is worth knowing before the press.
+                let is_loop = letter != 0
+                    && cue.is_some_and(|cue| cue.loop_end_ms.is_some_and(|end| end > cue.time_ms));
+                let shown = match is_loop {
+                    true => format!("{name}{}", theme::LOOP),
+                    false => name.clone(),
+                };
                 let color = match cue {
                     Some(cue) => Color32::from_rgb(cue.color[0], cue.color[1], cue.color[2]),
                     None => theme::rule(),
                 };
                 let response = ui
                     .add(
-                        egui::Button::new(RichText::new(&name).font(theme::mono(10.5)).color(
+                        egui::Button::new(RichText::new(&shown).font(theme::mono(10.5)).color(
                             match cue {
                                 Some(_) => theme::booth(),
                                 None => theme::dim(),
@@ -9426,8 +9504,17 @@ impl App {
                                 ),
                                 false => String::new(),
                             },
-                            "\nclick to jump, shift-click to clear, right-click for more, \
-                             or drag it on the waveform"
+                            match cue.loop_end_ms.filter(|end| letter != 0 && *end > cue.time_ms) {
+                                Some(end) => format!(
+                                    "\na loop to {} \u{2014} click to loop it, L or the loop \
+                                     button to leave it, shift-click to clear, right-click for \
+                                     more",
+                                    time_text(end)
+                                ),
+                                None => "\nclick to jump, shift-click to clear, right-click for \
+                                         more, or drag it on the waveform"
+                                    .to_string(),
+                            }
                         ),
                         None => "click to put a cue at the playhead".to_string(),
                     });
@@ -9575,6 +9662,58 @@ impl App {
                                 });
                             }
                             _ => {
+                                ui.label(
+                                    RichText::new(theme::label_text("Loop"))
+                                        .size(theme::LABEL)
+                                        .color(theme::dim())
+                                        .strong(),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for bars in [1u8, 2, 4, 8] {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(bars.to_string())
+                                                        .font(theme::mono(10.0)),
+                                                )
+                                                .min_size(egui::vec2(20.0, 16.0)),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Make it a loop of {} from here. Pressing it \
+                                                 then plays that over and over until it is \
+                                                 left, and it goes on the drive a loop.",
+                                                plural(bars as usize, "bar")
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.pending.push(Pending::SetLoop {
+                                                id,
+                                                which,
+                                                bars: Some(bars),
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new("bars")
+                                            .size(theme::SMALL)
+                                            .color(theme::dim()),
+                                    );
+                                });
+                                if is_loop
+                                    && ui
+                                        .button("Make it a plain cue")
+                                        .on_hover_text(
+                                            "Keeps the cue where it is and drops the loop, so \
+                                             pressing it jumps there and plays on.",
+                                        )
+                                        .clicked()
+                                {
+                                    self.pending.push(Pending::SetLoop { id, which, bars: None });
+                                    ui.close();
+                                }
+                                ui.separator();
                                 if ui
                                     .button("Make it a memory cue")
                                     .on_hover_text(
@@ -9613,10 +9752,16 @@ impl App {
                         }
                         // Jumping to a cue takes the deck with it, so an ear
                         // can check a cue rather than only an eye.
+                        // A saved loop is pressed as a loop, the way a player
+                        // has it: it jumps and holds there until it is left.
                         (Some(cue), false) => {
                             self.playhead_ms = Some(cue.time_ms);
-                            self.pending
-                                .push(Pending::SeekDeck { id: track.id, time_ms: cue.time_ms });
+                            self.pending.push(match cue.loop_end_ms {
+                                Some(end_ms) if letter != 0 && end_ms > cue.time_ms => {
+                                    Pending::LoopDeck { id: track.id, time_ms: cue.time_ms, end_ms }
+                                }
+                                _ => Pending::SeekDeck { id: track.id, time_ms: cue.time_ms },
+                            });
                         }
                         (None, _) => {
                             if let Some(time_ms) = at {
@@ -10729,6 +10874,14 @@ impl App {
                             player.seek_secs(time_ms as f64 / 1000.0);
                         }
                     }
+                    // A jump anywhere is a change of mind about a loop that
+                    // was waiting for the track to land.
+                    self.armed_loop = None;
+                }
+                Pending::LoopDeck { id, time_ms, end_ms } => self.press_loop(id, time_ms, end_ms),
+                Pending::ReloopOrExit => self.reloop_or_exit(),
+                Pending::SetLoop { id, which, bars } => {
+                    touched |= self.set_loop(id, which, bars);
                 }
                 Pending::RemoveCue { id, which } => {
                     if let Some(track) = self.library.get_mut(id) {
@@ -11155,6 +11308,70 @@ impl App {
             cue.color = crate::job::cue_color(into);
         }
         track.cues.sort_by_key(|cue| (cue.letter, cue.time_ms));
+        self.prep_changed(id);
+        true
+    }
+
+    /// A hot loop pressed. On the deck if the track is on it; otherwise held
+    /// for when it lands, the way a plain hot cue moves the playhead that the
+    /// track then starts from.
+    fn press_loop(&mut self, id: u32, time_ms: u32, end_ms: u32) {
+        let Some(player) = &self.player else { return };
+        if player.loaded() == Some(id) {
+            self.armed_loop = None;
+            player.enter_loop(time_ms as f64 / 1000.0, end_ms as f64 / 1000.0);
+        } else {
+            self.armed_loop = Some((id, time_ms, end_ms));
+        }
+    }
+
+    fn reloop_or_exit(&mut self) {
+        let Some(player) = &self.player else { return };
+        if self.selected.is_none() || player.loaded() != self.selected {
+            return;
+        }
+        match player.looping() {
+            Some(_) => player.exit_loop(),
+            None => {
+                if player.reloop() {
+                    if let Some((start, _)) = player.region_secs() {
+                        self.playhead_ms = Some((start * 1000.0) as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Make a hot cue a loop of `bars` bars, counted on the grid from where
+    /// the cue is, or take its loop away.
+    ///
+    /// Counted in beats off the grid rather than worked out from the tempo, so
+    /// that a loop on a grid that bends still ends on the bar line it is drawn
+    /// against. Past the last beat the grid is carried on at the last beat's
+    /// spacing, because a loop on the last phrase is exactly where H goes.
+    /// Refused without a grid: a loop that is not a whole number of bars is a
+    /// loop that drifts against the next record, and there is nothing to count
+    /// bars with.
+    fn set_loop(&mut self, id: u32, which: WhichCue, bars: Option<u8>) -> bool {
+        let Some(track) = self.library.get(id) else { return false };
+        let beats = beat_times(track);
+        let duration_ms = (track.duration_secs * 1000.0) as u32;
+        let Some(at) = which.find(&track.cues) else { return false };
+        let start = track.cues[at].time_ms;
+        let end = match bars {
+            None => None,
+            Some(bars) => match loop_end_on_grid(&beats, start, bars as usize, duration_ms) {
+                Some(end) => Some(end),
+                None => {
+                    self.note("a loop needs a beat grid to count its bars on", theme::amber());
+                    return false;
+                }
+            },
+        };
+        let Some(cue) = self.library.get_mut(id).and_then(|track| track.cues.get_mut(at)) else {
+            return false;
+        };
+        cue.loop_end_ms = end;
         self.prep_changed(id);
         true
     }
@@ -17554,6 +17771,35 @@ pub(crate) fn time_text(ms: u32) -> String {
     format!("{}:{:02}.{:02}", total / 60, total % 60, (ms % 1000) / 10)
 }
 
+/// Where a loop of `bars` bars from `start_ms` ends, on a grid of beat times.
+///
+/// As long as that many bars are from the beat nearest the start, and added
+/// to the start itself: a cue a few milliseconds off its beat still gets a
+/// loop of whole bars, rather than one a few milliseconds short that drifts a
+/// little further against the next record on every pass. Beyond the last beat
+/// the grid goes on at its last spacing. Cut at the end of the track, since a
+/// player cannot loop sound that is not there; `None` when there is no grid,
+/// or the loop would have nothing in it.
+fn loop_end_on_grid(beats: &[u32], start_ms: u32, bars: usize, duration_ms: u32) -> Option<u32> {
+    use crate::library::BEATS_PER_BAR;
+    if beats.len() < 2 || bars == 0 {
+        return None;
+    }
+    let from = (0..beats.len()).min_by_key(|at| beats[*at].abs_diff(start_ms))?;
+    let to = from + bars * BEATS_PER_BAR;
+    let beat_end = match beats.get(to) {
+        Some(end) => *end as u64,
+        None => {
+            let last = beats.len() - 1;
+            let spacing = beats[last].saturating_sub(beats[last - 1]) as u64;
+            beats[last] as u64 + (to - last) as u64 * spacing
+        }
+    };
+    let length = beat_end.saturating_sub(beats[from] as u64);
+    let end = (start_ms as u64 + length).min(duration_ms as u64) as u32;
+    (end > start_ms).then_some(end)
+}
+
 /// The nearest beat to a time, counting only every `every`th one.
 ///
 /// Falls back to the time itself when there is no grid: a track nobody has
@@ -22002,6 +22248,73 @@ mod tests {
                     }];
                     app.rebuild();
                     (app, id)
+                }
+
+                #[test]
+                fn a_hot_cue_made_a_two_bar_loop_ends_two_bars_on() {
+                    // 128 bpm: a beat is 468.75 ms and two bars 3,750 ms.
+                    let (mut app, id) = cued("loop-two-bars");
+                    let b = which_cue(&app, id, 2);
+                    assert!(app.set_loop(id, b, Some(2)));
+                    let cue = app.library.get(id).unwrap().cues.iter().find(|c| c.letter == 2);
+                    assert_eq!(cue.unwrap().loop_end_ms, Some(62_500 + 3_750));
+
+                    let b = which_cue(&app, id, 2);
+                    assert!(app.set_loop(id, b, None));
+                    let cue = app.library.get(id).unwrap().cues.iter().find(|c| c.letter == 2);
+                    assert_eq!(cue.unwrap().loop_end_ms, None, "the loop was not taken away");
+                }
+
+                #[test]
+                fn a_loop_is_refused_on_a_track_with_no_grid_rather_than_guessed() {
+                    let (mut app, id) = cued("loop-no-grid");
+                    app.library.get_mut(id).unwrap().has_grid = false;
+                    let b = which_cue(&app, id, 2);
+                    assert!(!app.set_loop(id, b, Some(2)));
+                    let cue = app.library.get(id).unwrap().cues.iter().find(|c| c.letter == 2);
+                    assert_eq!(cue.unwrap().loop_end_ms, None);
+                }
+
+                #[test]
+                fn pressing_a_hot_loop_asks_the_deck_to_loop_rather_than_to_jump() {
+                    let (mut app, id) = cued("loop-press");
+                    let b = which_cue(&app, id, 2);
+                    app.set_loop(id, b, Some(2));
+                    app.rebuild();
+
+                    let mut harness = panel(app);
+                    harness.run();
+                    harness.get_by_label(&format!("B{}", theme::LOOP)).click();
+                    harness.run();
+
+                    let asked: Vec<_> = harness
+                        .state()
+                        .pending
+                        .iter()
+                        .filter(|want| {
+                            matches!(want, Pending::LoopDeck { .. } | Pending::SeekDeck { .. })
+                        })
+                        .collect();
+                    assert!(
+                        matches!(
+                            asked.as_slice(),
+                            [Pending::LoopDeck { time_ms: 62_500, end_ms: 66_250, .. }]
+                        ),
+                        "a hot loop was pressed as a jump"
+                    );
+                }
+
+                #[test]
+                fn a_hot_loop_pressed_before_its_track_is_on_the_deck_waits_for_it() {
+                    // No sound card here, so this is the part without one: the
+                    // press is held for the track, and a jump elsewhere before
+                    // it lands drops it.
+                    let (mut app, id) = cued("loop-armed");
+                    app.armed_loop = Some((id, 62_500, 66_250));
+                    app.pending.push(Pending::SeekDeck { id, time_ms: 1_000 });
+                    let ctx = egui::Context::default();
+                    app.apply_pending(&ctx);
+                    assert_eq!(app.armed_loop, None);
                 }
 
                 /// Three memory cues, so that "the one with letter 0" is a
@@ -26649,6 +26962,30 @@ mod tests {
         // Refusing to place a cue because the tracker found no beats would be
         // the wrong way round: the cue is what the user is sure of.
         assert_eq!(snap_to(&[], 1_234, 1), 1_234);
+    }
+
+    #[test]
+    fn a_loop_on_a_bending_grid_is_as_long_as_its_bars_are_there() {
+        // Beats 500 ms apart for two bars, then 400: a loop of one bar from
+        // the second bar is 1,600 ms, not the 2,000 the first bar was.
+        let beats = [0, 500, 1_000, 1_500, 2_000, 2_400, 2_800, 3_200, 3_600, 4_000];
+        assert_eq!(loop_end_on_grid(&beats, 2_000, 1, 60_000), Some(3_600));
+        // Off its beat by a little, a loop keeps its length in whole bars.
+        assert_eq!(loop_end_on_grid(&beats, 2_010, 1, 60_000), Some(3_610));
+    }
+
+    #[test]
+    fn a_loop_past_the_last_beat_carries_the_grid_on_and_stops_at_the_end() {
+        let beats = [0, 500, 1_000, 1_500];
+        assert_eq!(loop_end_on_grid(&beats, 1_000, 1, 60_000), Some(3_000));
+        assert_eq!(loop_end_on_grid(&beats, 1_000, 2, 2_200), Some(2_200));
+        assert_eq!(loop_end_on_grid(&beats, 2_200, 1, 2_200), None, "a loop with nothing in it");
+    }
+
+    #[test]
+    fn a_loop_needs_a_grid_to_count_bars_on() {
+        assert_eq!(loop_end_on_grid(&[], 1_000, 2, 60_000), None);
+        assert_eq!(loop_end_on_grid(&[1_000], 1_000, 2, 60_000), None);
     }
 
     #[test]
