@@ -19,6 +19,20 @@ use super::structure::{Kind, Structure};
 /// A player has eight hot cues, A through H.
 const HOT_CUES: usize = 8;
 
+/// G and H: a loop on each of the record's last two phrases, H on the last
+/// and G on the one before it (rule 8.5 of `docs/cue-rules.md`).
+///
+/// Asked for by the owner: the way out of a record is where a DJ wants to
+/// hold it while the next one comes in, and a loop already set on the last
+/// phrases is that held without reaching for the loop buttons mid-mix. Held
+/// for that on every record, like B and D: a record with one phrase has its
+/// loop on H and G empty, rather than G given to something that would mean
+/// something else on the next record.
+const LOOP_LETTERS: [u8; 2] = [7, 8];
+
+/// How long G and H's loops run, in bars. Asked for: two.
+pub const LOOP_BARS: usize = 2;
+
 /// The four buttons that mean the same thing on every record, so that they
 /// are pressed without being looked for: A the hook, B the main break, C the
 /// second line the room sings, D the main drop.
@@ -241,6 +255,14 @@ pub struct Candidate {
     /// [`crate::transcribe::Moment::rank`]. Carried onto a section that takes
     /// the moment in, with its words.
     pub line: Option<usize>,
+    /// Whether this is a drop or a break the energy found where the phrase
+    /// analysis has no section: see [`mark_the_main_ones`].
+    ///
+    /// Kept apart because it is a place inside a phrase rather than the start
+    /// of one, and G and H are counted in phrases from the end of the record:
+    /// a main drop found halfway through an outro is not the record's last
+    /// phrase.
+    pub found_by_energy: bool,
 }
 
 impl Candidate {
@@ -253,6 +275,7 @@ impl Candidate {
             memory_only: false,
             main: false,
             line: None,
+            found_by_energy: false,
         }
     }
 
@@ -266,6 +289,7 @@ impl Candidate {
             memory_only: false,
             main: false,
             line: None,
+            found_by_energy: false,
         }
     }
 
@@ -319,7 +343,7 @@ pub fn from_moment(moment: &crate::transcribe::Moment) -> Candidate {
 ///
 /// Half a second. A cue that near another one is not a second place to drop
 /// in — it is the same place, found twice by two different measurements.
-const TOGETHER_MS: u32 = 500;
+pub const TOGETHER_MS: u32 = 500;
 
 /// How near two buttons can be, in bars, and still both be worth one.
 ///
@@ -465,6 +489,7 @@ pub fn mark_the_main_ones(
             None => candidates.push(Candidate {
                 bars: u16::try_from(run.bars()).ok(),
                 main: true,
+                found_by_energy: true,
                 ..Candidate::new(at, Reason::Section(kind))
             }),
         }
@@ -655,6 +680,7 @@ pub fn assemble_with_reasons(
     };
 
     let mut kept = fold(rank(candidates));
+    let loops = phrase_loops(&kept, grid);
 
     // Every moment worth cueing becomes a memory cue, whether or not it also
     // gets one of the eight buttons. A player holds as many of these as the
@@ -682,6 +708,15 @@ pub fn assemble_with_reasons(
     }
     kept.retain(|(candidate, _)| !candidate.memory_only);
     let mut slots: Vec<Option<Slot>> = kept.iter().map(|(candidate, _)| slot(candidate)).collect();
+    // A phrase with G or H's loop on it doesn't take a second button as well,
+    // unless it is one of A to D proper: those say what the record is, on
+    // every record, and the loop says only that this is where it ends.
+    let looped: Vec<bool> = kept
+        .iter()
+        .map(|(candidate, _)| {
+            candidate.reason.is_section() && loops.iter().any(|l| l.at == candidate.time_ms)
+        })
+        .collect();
 
     // A and C with no line for them take the first two of E to H's roles that
     // aren't lines, a build and then an instrumental stretch, A first: rule
@@ -697,7 +732,8 @@ pub fn assemble_with_reasons(
     let mut empty = empty.into_iter();
     let mut stand_in = vec![false; kept.len()];
     for wanted in [Reason::Section(Kind::Up), Reason::Instrumental] {
-        let Some(i) = (0..kept.len()).find(|&i| slots[i].is_none() && kept[i].0.reason == wanted)
+        let Some(i) = (0..kept.len())
+            .find(|&i| slots[i].is_none() && !looped[i] && kept[i].0.reason == wanted)
         else {
             continue;
         };
@@ -726,7 +762,11 @@ pub fn assemble_with_reasons(
             slots[i].map_or(u8::MAX, Slot::precedence)
         }
     };
-    let mut barred = vec![false; kept.len()];
+    let mut barred: Vec<bool> = (0..kept.len()).map(|i| looped[i] && slots[i].is_none()).collect();
+    let near = |a: u32, b: u32| {
+        beats_between(grid, a.min(b), a.max(b))
+            .is_some_and(|beats| beats < (APART_BARS * BEATS_PER_BAR) as f32)
+    };
     let chosen = loop {
         let chosen = to_the_buttons(&kept, &slots, &barred, next_line);
         // A line inside another line on the eight: "praise you" and "I have to
@@ -754,13 +794,28 @@ pub fn assemble_with_reasons(
         match crowded {
             Some(pair) if precedence(pair[0]) > precedence(pair[1]) => barred[pair[0]] = true,
             Some(pair) => barred[pair[1]] = true,
-            None => break chosen,
+            None => {
+                // G and H are fixed by where the record's phrases are, as A
+                // to D are by what the record is, so neither crowds the other
+                // out; one of E and F within two bars of a loop gives way to
+                // it, as it would to one of A to D — and so does a stand-in on
+                // A or C, which gives way to everything fixed.
+                let under_a_loop = chosen.iter().copied().find(|&i| {
+                    (slots[i].is_none() || stand_in[i])
+                        && loops.iter().any(|l| near(kept[i].0.time_ms, l.at))
+                });
+                match under_a_loop {
+                    Some(i) => barred[i] = true,
+                    None => break chosen,
+                }
+            }
         }
     };
 
-    // The fixed four on their own letters; the rest from E, in time order.
+    // The fixed four on their own letters; the rest from E, in time order;
+    // and the loops on G and H.
     let mut rest = Slot::ALL.len() as u8;
-    let mut reasons = Vec::new();
+    let mut hot: Vec<(Cue, Reason)> = Vec::new();
     for i in chosen {
         let candidate = &kept[i].0;
         let letter = match slots[i] {
@@ -771,14 +826,72 @@ pub fn assemble_with_reasons(
             }
         };
         let color = candidate.reason.color();
-        cues.push(
+        hot.push((
             Cue::hot(letter, candidate.time_ms)
                 .with_comment(&candidate.comment())
                 .with_color(color.r, color.g, color.b),
-        );
-        reasons.push(candidate.reason);
+            candidate.reason,
+        ));
     }
+    for l in &loops {
+        let reason = Reason::Section(l.kind);
+        let color = reason.color();
+        let mut cue = Cue::hot(l.letter, l.at)
+            .with_comment(&format!("{} loop", section_word(l.kind)))
+            .with_color(color.r, color.g, color.b)
+            .looping(l.end);
+        cue.loop_beats = Some(((LOOP_BARS * BEATS_PER_BAR) as u16, 1));
+        hot.push((cue, reason));
+    }
+    // In time order, as the list has always come: a player reads them by
+    // letter, and the account of them by where they are.
+    hot.sort_by_key(|(cue, _)| (cue.time_ms, cue.hot_cue));
+    let reasons = hot.iter().map(|(_, reason)| *reason).collect();
+    cues.extend(hot.into_iter().map(|(cue, _)| cue));
     (cues, reasons)
+}
+
+/// One of G and H's loops: see [`LOOP_LETTERS`].
+struct PhraseLoop {
+    letter: u8,
+    kind: Kind,
+    at: u32,
+    end: u32,
+}
+
+/// The loops on the record's last two phrases: H on the first [`LOOP_BARS`]
+/// of the last, G on the first of the one before it. Rule 8.5 of
+/// `docs/cue-rules.md`.
+///
+/// A phrase is a section the phrase analysis found, not a drop or a break the
+/// energy added inside one (see [`Candidate::found_by_energy`]). One known to
+/// run less than the loop's two bars is passed over: a one-bar tail the
+/// analysis split off the end is not where a record is held, and a loop on it
+/// would run on into the silence after. With no grid there are no bars to
+/// loop, and no loops.
+fn phrase_loops(kept: &[(Candidate, u32)], grid: &[u32]) -> Vec<PhraseLoop> {
+    use super::place::BEATS_PER_BAR;
+    let length = LOOP_BARS * BEATS_PER_BAR;
+    let phrases = kept.iter().map(|(candidate, _)| candidate).filter(|candidate| {
+        candidate.reason.is_section()
+            && !candidate.found_by_energy
+            && candidate.bars.is_none_or(|bars| usize::from(bars) >= LOOP_BARS)
+    });
+    let mut loops: Vec<PhraseLoop> = phrases
+        .rev()
+        .filter_map(|phrase| {
+            let Reason::Section(kind) = phrase.reason else { return None };
+            // The beat the phrase starts on, which it was put on.
+            let from = grid.partition_point(|&beat| beat + TOGETHER_MS / 2 <= phrase.time_ms);
+            let end = *grid.get(from + length)?;
+            Some(PhraseLoop { letter: 0, kind, at: phrase.time_ms, end })
+        })
+        .take(LOOP_LETTERS.len())
+        .collect();
+    for (l, &letter) in loops.iter_mut().zip(LOOP_LETTERS.iter().rev()) {
+        l.letter = letter;
+    }
+    loops
 }
 
 /// Which of the record's repeated lines are left for A, C and the line role in
@@ -899,7 +1012,9 @@ fn to_the_buttons(
             taken[i] = true;
         }
     }
-    let room = HOT_CUES - Slot::ALL.len();
+    // G and H are the loops', on every record, whether or not it has the
+    // phrases for them.
+    let room = HOT_CUES - Slot::ALL.len() - LOOP_LETTERS.len();
     let mut others: Vec<usize> = Vec::new();
 
     let earliest = |taken: &[bool], wanted: &dyn Fn(&Candidate) -> bool| {
@@ -1339,10 +1454,15 @@ mod tests {
         assert_eq!(cues[0].time_ms, 0);
         assert_eq!(cues[0].comment.as_deref(), Some("Start"));
 
-        let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
-        assert_eq!(hot.len(), 2);
-        assert_eq!(hot[0].time_ms, 8 * 4 * BEAT_MS);
-        assert_eq!(hot[1].time_ms, 16 * 4 * BEAT_MS);
+        // The build and the drop are the last two phrases, so they carry G
+        // and H's loops, and the drop is D as well (rule 8.5).
+        let hot: Vec<(u8, u32, bool)> = cues
+            .iter()
+            .filter(|c| c.is_hot())
+            .map(|c| (c.hot_cue, c.time_ms, c.kind != CueKind::Point))
+            .collect();
+        let (build, drop) = (8 * 4 * BEAT_MS, 16 * 4 * BEAT_MS);
+        assert_eq!(hot, [(7, build, true), (4, drop, false), (8, drop, true)]);
     }
 
     #[test]
@@ -1363,7 +1483,7 @@ mod tests {
             0,
             Arranged::UNKNOWN,
         );
-        let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
+        let hot: Vec<&Cue> = points(&cues);
 
         // The intro is on the memory cue, where the player parks anyway.
         assert_eq!(cues[0].comment.as_deref(), Some("Start"));
@@ -1465,15 +1585,14 @@ mod tests {
         assert_eq!((letter(1).as_deref(), letter(3)), (Some("build"), None), "{hot:?}");
         assert_eq!(letter(2).as_deref(), Some("break"), "{hot:?}");
         assert_eq!(letter(4).as_deref(), Some("drop"), "{hot:?}");
-        // D, and of E to H the next build before a drop, which is a role,
-        // and then by worth the other two drops and a break, lettered in time
-        // order. The intro and the outro have no roles of their own (rule
-        // 8.1), and the outro is worth less than all of those: the intro is
-        // under Start.
+        // E the next build before a drop, which is a role, and F by worth the
+        // next drop, the last drop being the phrase before the outro and so
+        // G's loop rather than a second button (rule 8.5). H loops the
+        // outro. The intro is under Start.
         let said = |n: u8| letter(n).unwrap_or_default();
         assert_eq!(
             (5..=8).map(said).collect::<Vec<_>>(),
-            ["break", "build", "drop", "drop"],
+            ["build", "drop", "Drop loop", "Outro loop"],
             "{hot:?}"
         );
         // And E to H are in time order.
@@ -1764,9 +1883,10 @@ mod tests {
 
         let cues = assemble(0, None, &[], candidates);
         let hot: Vec<&Cue> = cues.iter().filter(|c| c.is_hot()).collect();
-        // A, the main drop on D, and four of the rest: no break for B, and
-        // nothing for C without a second line.
-        assert_eq!(hot.len(), 6, "{hot:?}");
+        // A, the main drop on D, and two of the rest on E and F: no break
+        // for B, nothing for C without a second line, and no grid to loop G
+        // and H by.
+        assert_eq!(hot.len(), 4, "{hot:?}");
         assert!(
             hot.iter()
                 .any(|c| c.hot_cue == 1 && c.comment.as_deref() == Some("hold me closer now")),
@@ -1805,6 +1925,11 @@ mod tests {
         "counting the stops to the river",
     ];
 
+    /// The hot cues that jump rather than loop: everything but G and H.
+    fn points(cues: &[Cue]) -> Vec<&Cue> {
+        cues.iter().filter(|c| c.is_hot() && c.kind == CueKind::Point).collect()
+    }
+
     /// The hot cues a set came out with, in time order.
     fn buttons(cues: &[Cue]) -> Vec<String> {
         cues.iter()
@@ -1834,8 +1959,9 @@ mod tests {
         candidates.extend(words.moments().iter().map(from_moment));
 
         let hot = buttons(&assemble(0, None, &[], candidates));
+        // D says the line it lands on, and E and F go to two more.
         let sung = hot.iter().filter(|name| VERSE.contains(&name.as_str())).count();
-        assert!(sung >= 4, "the spare buttons should have gone to the words: {hot:?}");
+        assert!(sung >= 3, "the spare buttons should have gone to the words: {hot:?}");
         assert!(hot.len() <= HOT_CUES, "{hot:?}");
     }
 
@@ -1905,7 +2031,7 @@ mod tests {
         // the one button pressed without looking doing nothing on exactly the
         // record where it was the drop and the hook at once. With no other
         // line on the record, A takes the build instead: rules 7.2, 7.3 and
-        // 6.6.
+        // 6.6. G and H loop the last drop and the outro (8.5).
         let cues = assemble(0, None, &beats(600), the_hook_a_bar_after_the_drop());
         let hot: Vec<(u8, u32)> =
             cues.iter().filter(|cue| cue.is_hot()).map(|cue| (cue.hot_cue, cue.time_ms)).collect();
@@ -1917,8 +2043,8 @@ mod tests {
                 (2, 100_000),
                 (5, 150_000),
                 (6, 160_000),
-                (7, 200_000),
-                (8, 220_000)
+                (7, 220_000),
+                (8, 240_000)
             ],
             "{cues:?}"
         );
@@ -2186,6 +2312,9 @@ mod tests {
             .map(|cue| (cue.hot_cue, cue.time_ms))
             .collect();
         assert!(hot.contains(&(4, 96_000)), "{hot:?}");
+        // And it is a place inside a phrase, not one: G and H loop the intro
+        // and the outro, the two the arrangement found (rule 8.5.3).
+        assert!(hot.contains(&(7, 0)) && hot.contains(&(8, 200_000)), "{hot:?}");
     }
 
     #[test]
@@ -2265,7 +2394,7 @@ mod tests {
             Candidate::named(48_000, Reason::SecondLine, "take me home").of_line(1),
         ];
         let cues = assemble(0, None, &beats(600), candidates);
-        let hot: Vec<u8> = cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.hot_cue).collect();
+        let hot: Vec<u8> = points(&cues).iter().map(|cue| cue.hot_cue).collect();
         assert_eq!(hot, [4, 1, 2], "C is left empty: {cues:?}");
         let b = cues.iter().find(|cue| cue.hot_cue == 2).unwrap();
         assert_eq!(b.comment.as_deref(), Some("break"), "the line is not the break's");
@@ -2291,11 +2420,9 @@ mod tests {
         };
         let mut candidates = vec![Candidate::new(30_000, Reason::Section(Kind::Chorus))];
         candidates.extend(words.moments().iter().map(from_moment));
-        let hot: Vec<(u8, u32)> = assemble(0, None, &beats(600), candidates)
-            .iter()
-            .filter(|cue| cue.is_hot())
-            .map(|cue| (cue.hot_cue, cue.time_ms))
-            .collect();
+        let cues = assemble(0, None, &beats(600), candidates);
+        let hot: Vec<(u8, u32)> =
+            points(&cues).iter().map(|cue| (cue.hot_cue, cue.time_ms)).collect();
         assert_eq!(hot, vec![(1, 0), (4, 30_000)]);
     }
 
@@ -2311,8 +2438,8 @@ mod tests {
             Candidate::new(160_000, Reason::Section(Kind::Chorus)),
         ];
         let cues = assemble(0, None, &beats(600), candidates);
-        let hot: Vec<u32> = cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.time_ms).collect();
-        assert_eq!(hot, vec![60_000, 100_000, 160_000], "{cues:?}");
+        let hot: Vec<u32> = points(&cues).iter().map(|cue| cue.time_ms).collect();
+        assert_eq!(hot, vec![60_000, 100_000], "{cues:?}");
         assert!(cues.iter().any(|cue| !cue.is_hot() && cue.time_ms == 58_000), "{cues:?}");
     }
 
@@ -2322,11 +2449,8 @@ mod tests {
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(64_000, Reason::Section(Kind::Down)),
         ];
-        let hot: Vec<u32> = assemble(0, None, &beats(600), candidates)
-            .iter()
-            .filter(|cue| cue.is_hot())
-            .map(|cue| cue.time_ms)
-            .collect();
+        let cues = assemble(0, None, &beats(600), candidates);
+        let hot: Vec<u32> = points(&cues).iter().map(|cue| cue.time_ms).collect();
         assert_eq!(hot, vec![60_000, 64_000]);
     }
 
@@ -2335,9 +2459,10 @@ mod tests {
         // Everything on offer: six sections past the start, a hook that comes
         // back after a long break, a second, shorter line — between lines sung
         // as often, the longer is the hook — and a verse of one-off lines. A
-        // is the hook, B the break, C the second line, D the first drop, and
-        // E to H the build in, the second build, the second drop and the
-        // outro — not the hook again where it comes back nor any verse line.
+        // is the hook, B the break, C the second line, D the first drop, E
+        // the build in, which is a role, and F the second drop, by worth —
+        // not the hook again where it comes back nor any verse line. No grid,
+        // so nothing to loop G and H by.
         let mut lines = vec![
             line(64_000, "hold me closer now"),
             line(70_000, "take me home"),
@@ -2368,28 +2493,18 @@ mod tests {
             .collect();
         assert_eq!(
             hot,
-            vec![
-                (5, 30_000),
-                (4, 60_000),
-                (1, 64_000),
-                (3, 70_000),
-                (2, 120_000),
-                (6, 150_000),
-                (7, 180_000),
-                (8, 240_000)
-            ],
+            vec![(5, 30_000), (4, 60_000), (1, 64_000), (3, 70_000), (2, 120_000), (6, 180_000)],
             "{hot:?}"
         );
     }
 
     #[test]
-    fn the_instrumental_stretch_and_the_next_line_both_have_buttons_now_the_ends_have_no_roles() {
+    fn e_and_f_go_to_the_build_and_the_instrumental_stretch_before_the_next_line() {
         // The same record with eight bars of nothing sung at 200 s, and a
         // third line that comes round, after the hook on A and the second line
-        // on C. A way in and a way out took two of E to H before either was
-        // reached, and the third line gave way. Now the build, the stretch
-        // and the line have theirs, and the fourth goes by worth to the drop
-        // at 180 s rather than to the outro (rules 8.1 and 8.2).
+        // on C. With G and H held for the loops, E and F are two buttons for
+        // three roles: the build and the stretch have theirs, and the third
+        // line is a marker (rules 8.1 and 8.5).
         let mut lines = vec![
             line(64_000, "hold me closer now"),
             line(70_000, "take me home"),
@@ -2419,7 +2534,7 @@ mod tests {
 
         let cues = assemble(0, None, &[], candidates);
         let hot: Vec<u32> = cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.time_ms).collect();
-        assert_eq!(hot, vec![30_000, 60_000, 64_000, 70_000, 100_000, 120_000, 180_000, 200_000]);
+        assert_eq!(hot, vec![30_000, 60_000, 64_000, 70_000, 120_000, 200_000]);
         assert!(
             marks(&cues).iter().any(|mark| mark == "Instrumental \u{b7} 16 bars"),
             "{:?}",
@@ -2482,13 +2597,14 @@ mod tests {
             .filter(Cue::is_hot)
             .map(|cue| (cue.time_ms, cue.comment.unwrap_or_default()))
             .collect();
-        // A, C, D and four of the rest: no break on the record.
-        assert_eq!(hot.len(), 7, "{hot:?}");
+        // A, C, D and two of the rest on E and F: no break on the record, and
+        // no grid to loop G and H by.
+        assert_eq!(hot.len(), 5, "{hot:?}");
         for (at, what) in [(31_000, "the hook"), (37_000, "the second line")] {
             assert!(hot.iter().any(|(when, _)| *when == at), "{what} has no button: {hot:?}");
         }
         assert!(!hot.iter().any(|(when, _)| *when == 151_000), "the hook twice: {hot:?}");
-        assert_eq!(hot.iter().filter(|(_, name)| name == "drop").count(), 5, "{hot:?}");
+        assert_eq!(hot.iter().filter(|(_, name)| name == "drop").count(), 3, "{hot:?}");
     }
 
     #[test]
@@ -2553,7 +2669,8 @@ mod tests {
         // No line for A or C, so A takes the first build (6.6). There's no
         // instrumental stretch for C — every section is "sung" as far as the
         // words can tell, there being none — and a second build is E to H's,
-        // so C is empty. B is the break and D the drop, as on every record.
+        // so C is empty. B is the break and D the drop, as on every record,
+        // and E and F the second build and the first break by worth.
         let kinds = [
             Kind::Intro,
             Kind::Up,
@@ -2573,7 +2690,7 @@ mod tests {
 
         let cues = assemble(0, None, &[], candidates);
         let letters: Vec<u8> = cues.iter().filter(|c| c.is_hot()).map(|c| c.hot_cue).collect();
-        assert_eq!(letters, [5, 1, 4, 2, 6, 7, 8], "{cues:?}");
+        assert_eq!(letters, [1, 4, 2, 5, 6], "{cues:?}");
         assert_eq!(on(1, &cues), [31_000]);
         assert!(on(3, &cues).is_empty(), "{cues:?}");
     }
@@ -2617,10 +2734,14 @@ mod tests {
         // 500 ms a beat, so the build is one bar before the drop: one place,
         // and the drop keeps its button. A is left empty, not given the
         // stretch, which is C's.
+        // A break and an outro after it, so that the build and the drop are
+        // not the last two phrases, which G and H's loops would take.
         let candidates = vec![
             Candidate::new(58_000, Reason::Section(Kind::Up)),
             Candidate::new(60_000, Reason::Section(Kind::Chorus)),
             Candidate::new(100_000, Reason::Instrumental),
+            Candidate::new(120_000, Reason::Section(Kind::Down)),
+            Candidate::new(150_000, Reason::Section(Kind::Outro)),
         ];
         let cues = assemble(0, None, &beats(600), candidates);
         assert_eq!(on(4, &cues), [60_000], "{cues:?}");
@@ -2713,17 +2834,17 @@ mod tests {
         let early_lines = hot.iter().filter(|(at, _)| *at < 20_000 && verse.contains(at)).count();
         assert!(early_lines <= 1, "the first twenty seconds took {early_lines} buttons: {hot:?}");
         // A, B, C — "take me higher now", sung seven times to the hook's
-        // eight — and four of the rest. The arrangement analysis found no
-        // drop, so D is empty here: in the window the energy finds it — see
-        // `mark_the_main_ones`.
-        assert_eq!(hot.len(), 7, "{hot:?}");
+        // eight — and two of the rest on E and F. The arrangement analysis
+        // found no drop, so D is empty here: in the window the energy finds
+        // it — see `mark_the_main_ones`. No grid, so no loops on G and H.
+        assert_eq!(hot.len(), 5, "{hot:?}");
         assert!(hot.contains(&(49_140, "take me higher now".to_string())), "{hot:?}");
     }
 
     #[test]
     fn spare_buttons_go_to_lines_spread_over_the_record_not_the_earliest_ones() {
-        // Eight one-off lines offered, four slots for them: the four are
-        // spread over the record rather than the first four by the clock.
+        // Eight one-off lines offered, two slots for them, E and F: the two
+        // are spread over the record rather than the first two by the clock.
         let words = crate::transcribe::Transcript {
             lines: UNALIKE
                 .iter()
@@ -2738,10 +2859,10 @@ mod tests {
         let cues = assemble(0, None, &[], candidates);
         let times: Vec<u32> =
             cues.iter().filter(|cue| cue.is_hot()).map(|cue| cue.time_ms).collect();
-        // Four buttons after the fixed four, and eight lines for them: the
-        // spread shows.
-        assert_eq!(times.len(), 4, "{times:?}");
-        assert_ne!(times, vec![10_000, 15_000, 20_000, 25_000], "the first four by the clock");
+        // Two buttons after the fixed four, and eight lines for them: the
+        // spread shows. No grid, so no loops on G and H.
+        assert_eq!(times.len(), 2, "{times:?}");
+        assert_ne!(times, vec![10_000, 15_000], "the first two by the clock");
 
         let mut candidates = vec![
             Candidate::new(0, Reason::Section(Kind::Intro)),
@@ -2756,9 +2877,129 @@ mod tests {
             .filter(|cue| cue.comment.as_deref().is_some_and(|c| UNALIKE.contains(&c)))
             .map(|cue| cue.time_ms)
             .collect();
-        assert_eq!(lines.len(), 4, "{lines:?}");
-        assert_ne!(lines, vec![10_000, 15_000, 20_000, 25_000], "the first four by the clock");
-        assert!(lines.iter().any(|&at| at >= 40_000), "the back of the verse too: {lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_ne!(lines, vec![10_000, 15_000], "the first two by the clock");
+        assert!(lines.iter().any(|&at| at >= 30_000), "the back of the verse too: {lines:?}");
+    }
+
+    /// The hot loops a set came out with: (letter, start, end).
+    fn loops(cues: &[Cue]) -> Vec<(u8, u32, u32)> {
+        cues.iter()
+            .filter_map(|cue| match cue.kind {
+                CueKind::Loop { end_ms } if cue.is_hot() => {
+                    Some((cue.hot_cue, cue.time_ms, end_ms))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn h_loops_the_first_two_bars_of_the_last_phrase_and_g_the_first_two_of_the_one_before() {
+        // 500 ms a beat, so two bars are four seconds. Rule 8.5.
+        let candidates = vec![
+            Candidate::new(30_000, Reason::Section(Kind::Up)),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(120_000, Reason::Section(Kind::Down)),
+            Candidate::new(180_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(240_000, Reason::Section(Kind::Outro)),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(7, 180_000, 184_000), (8, 240_000, 244_000)], "{cues:?}");
+        let h = cues.iter().find(|cue| cue.hot_cue == 8).unwrap();
+        assert_eq!(h.comment.as_deref(), Some("Outro loop"));
+        assert_eq!(h.loop_beats, Some((8, 1)), "a quantised loop of eight beats");
+        assert_eq!(h.color, Some(Reason::Section(Kind::Outro).color()));
+        // The phrase a loop is on takes no second button: the last drop is
+        // G's, and the outro H's, and neither is also a point.
+        assert!(points(&cues).iter().all(|cue| cue.time_ms != 180_000), "{cues:?}");
+        assert!(points(&cues).iter().all(|cue| cue.time_ms != 240_000), "{cues:?}");
+    }
+
+    #[test]
+    fn a_drop_the_energy_found_inside_the_outro_is_not_the_last_phrase() {
+        // Rule 8.5.3. The arrangement's last phrase is the outro at 240 s; a
+        // drop the energy found at 260 s is a place inside it, so H stays on
+        // the outro and G on the drop before it.
+        // As `mark_the_main_ones` adds it where no section starts near it.
+        let candidates = vec![
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(180_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(240_000, Reason::Section(Kind::Outro)),
+            Candidate {
+                main: true,
+                found_by_energy: true,
+                ..Candidate::new(260_000, Reason::Section(Kind::Chorus))
+            },
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(7, 180_000, 184_000), (8, 240_000, 244_000)], "{cues:?}");
+    }
+
+    #[test]
+    fn a_last_phrase_shorter_than_the_loop_is_passed_over() {
+        // A bar's tail split off the end isn't where a record is held.
+        let candidates = vec![
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(120_000, Reason::Section(Kind::Down)),
+            Candidate::new(180_000, Reason::Section(Kind::Outro)),
+            Candidate { bars: Some(1), ..Candidate::new(250_000, Reason::Section(Kind::Outro)) },
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(7, 120_000, 124_000), (8, 180_000, 184_000)], "{cues:?}");
+    }
+
+    #[test]
+    fn a_record_with_one_phrase_has_its_loop_on_h_and_leaves_g_empty() {
+        // G is the phrase before the last on every record, or nothing: it
+        // isn't given to a point cue that would mean something else.
+        let candidates = vec![
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::named(90_000, Reason::Line, "copper kettles whistle at dawn"),
+            Candidate::named(110_000, Reason::Line, "the ferry leaves without us"),
+            Candidate::named(130_000, Reason::Line, "paper lanterns over the harbour"),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(8, 60_000, 64_000)], "{cues:?}");
+        assert!(cues.iter().all(|cue| cue.hot_cue != 7), "{cues:?}");
+        // D is the drop as well as H's loop: one jumps and the other holds.
+        assert_eq!(on(4, &cues), [60_000], "{cues:?}");
+    }
+
+    #[test]
+    fn one_of_e_and_f_within_two_bars_of_a_loop_gives_way_to_it() {
+        // The stretch a bar before the outro would be E, A and C having lines.
+        // It is one place with H's loop, and the loop is fixed by where the
+        // record ends.
+        let candidates = vec![
+            Candidate::named(30_000, Reason::Hook, "hold me closer now").of_line(0),
+            Candidate::named(90_000, Reason::SecondLine, "take me home").of_line(1),
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(120_000, Reason::Section(Kind::Down)),
+            Candidate::new(150_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(208_000, Reason::Instrumental),
+            Candidate::new(210_000, Reason::Section(Kind::Outro)),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert_eq!(loops(&cues), [(7, 150_000, 154_000), (8, 210_000, 214_000)], "{cues:?}");
+        assert!(points(&cues).iter().all(|cue| cue.time_ms != 208_000), "{cues:?}");
+        assert!(cues.iter().any(|cue| !cue.is_hot() && cue.time_ms == 208_000), "{cues:?}");
+    }
+
+    #[test]
+    fn a_stand_in_on_a_gives_way_to_a_loop_a_bar_after_it() {
+        // No lines, so the stretch stands in on A (6.6); a bar before the
+        // outro, it is one place with H's loop, and gives way as it would to
+        // one of the four proper (9.2.2). A is left empty.
+        let candidates = vec![
+            Candidate::new(60_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(150_000, Reason::Section(Kind::Chorus)),
+            Candidate::new(208_000, Reason::Instrumental),
+            Candidate::new(210_000, Reason::Section(Kind::Outro)),
+        ];
+        let cues = assemble(0, None, &beats(600), candidates);
+        assert!(on(1, &cues).is_empty(), "{cues:?}");
+        assert_eq!(loops(&cues).last(), Some(&(8, 210_000, 214_000)), "{cues:?}");
     }
 
     #[test]

@@ -231,7 +231,7 @@ const MIN_TIMES: usize = 2;
 /// else in the record. Measured on a report where the hook's return after a
 /// thirty-six second break had no button while three lines of the first verse
 /// did.
-const COMEBACK_MS: u32 = 20_000;
+pub const COMEBACK_MS: u32 = 20_000;
 
 /// The longest comment worth putting on a cue.
 ///
