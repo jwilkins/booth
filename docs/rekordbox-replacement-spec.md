@@ -871,7 +871,7 @@ an older one: nothing before the CDJ-3000 has been tried.
 | The library and query language (LIB-1..5) | Done, and saved queries are smart playlists with no cap — but the store is a JSON document, where LIB-1 asks for SQLite under a published schema. It is readable without this program either way; the swap is still owed. |
 | The window (§6) | One window, query bar, browser, prep editor, dock. Built. |
 | Preparation — cues, tags, ratings, bulk and per-track (PREP-1..5) | Done, bar user-chosen cue colours. |
-| Preview deck (PREP-6) | One deck, not two. Enough to audition and set cues. Hot loops play as loops: a hot cue that is a saved loop (G and H on every record, or any loop a player saved) holds the deck in it until **L** or the transport's loop button leaves it, and the same goes back in. A hot cue's right-click menu makes it a loop of 1, 2, 4 or 8 bars on the grid, or a plain cue again. No pitch, key-lock, or the loop and jump row in Next item 4. |
+| Preview deck (PREP-6) | One deck, not two. Enough to audition and set cues. Hot loops play as loops: a hot cue that is a saved loop (G and H on every record, or any loop a player saved) holds the deck in it until **L** or the transport's loop button leaves it, and the same goes back in. A hot cue's right-click menu makes it a loop of 1, 2, 4 or 8 bars on the grid, or a plain cue again. Two transport buttons, **4** and **8** (asked for by the owner on 2026-12-19), start a loop that many beats long at the nearest beat; in a loop, 4 halves it and 8 doubles it. The running loop is shaded on the waveform. No pitch, key-lock, or the beat jumps in Next item 4. |
 | Stems, rendered and playable (STEM-1..3, 7, 8, 11, 12) | Done: three rows a track, folded under it in the window and on the drive, each inheriting the parent's analysis and sorted under it in the exported playlist, from demucs or a RoFormer. Quality scoring (STEM-6) and the drive's loudness pass (STEM-4, STEM-5) are not. |
 | rekordbox import (INTEROP-1) | Done, from the encrypted `master.db`. |
 | OneLibrary (INTEROP-5, EXP-3 for the 3000X) | Reads and dumps a schema; writes one beside the legacy database, verified off the drive and played on a real CDJ-3000X and CDJ-1500X. [`docs/onelibrary.md`](onelibrary.md). |
@@ -1131,7 +1131,9 @@ question left in the format — whether a cue point written as type 1 shows up a
    moving.
 3. Stem quality scoring (STEM-6) and the drive's own loudness pass (STEM-4, STEM-5), which
    are what separate a rendered kit from one that is safe to play loud.
-4. A row of loop and jump buttons on the player, asked for by the owner on 2026-10-23. Loops:
+4. A row of loop and jump buttons on the player, asked for by the owner on 2026-10-23. The
+   loops are now **4** and **8** on the transport (2026-12-19), which do the halving and
+   doubling too; the jumps are still to do. As first asked, loops:
    **1/2**, which halves the current loop's length; **1**, a one-bar loop; **2**, a two-bar
    loop; and **2x**, which doubles the current loop's length. Jumps, measured in beats, `<`
    back and `>` forward: **<16**, **<8**, **<4**, **<2**, **<1**, **<1/2**, **1/2>**, **1>**,

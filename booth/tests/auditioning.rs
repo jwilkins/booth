@@ -201,6 +201,24 @@ fn a_deck_stays_in_a_loop_until_it_is_left_and_a_jump_out_leaves_it() {
     assert!(player.looping().is_some());
 }
 
+/// Halving a running loop from its second half keeps the deck in it.
+#[test]
+fn a_deck_halving_its_loop_from_the_second_half_stays_inside_it() {
+    use booth::player::Player;
+
+    let Ok(mut player) = Player::open() else {
+        eprintln!("no audio device here — skipping the live halving test");
+        return;
+    };
+    let sound = Arc::new(Sound { samples: vec![0.0; 44_100 * 4], channels: 1, rate: 44_100 });
+    player.load(1, sound);
+    assert!(player.enter_loop(1.0, 2.0));
+    player.seek_secs(1.75);
+    assert!(player.hold_loop(1.0, 1.5));
+    let at = player.position_secs();
+    assert!((at - 1.25).abs() < 0.01, "halved from 1.75, the deck is at {at}, not 1.25");
+}
+
 #[test]
 fn a_two_bar_loop_played_for_a_minute_through_real_buffers_is_still_on_its_beat() {
     // What a minute of a hot loop is to the callback: a 44.1 kHz file on a
