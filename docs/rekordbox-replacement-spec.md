@@ -499,7 +499,7 @@ question comes to mind is not something a grammar should have an opinion about.
 **A saved query is a smart playlist** — there is no second concept and no separate
 editor, and it has no 1,000-track ceiling.
 
-The grammar is documented in the window itself, under the `?` beside the query bar, and
+The grammar is documented in the window itself, under **Search help** beside the query bar, and
 that help is a table in `booth/src/query.rs` that a test parses every example of. Help
 that has drifted from the parser is worse than none, because it is believed.
 

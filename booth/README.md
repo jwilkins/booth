@@ -41,7 +41,7 @@ bundle, and a disk image to install it from. See the packaging section of the
 
 ## One window
 
-There are no modes. The query bar is across the top, the collection down the
+There are no modes. The search bar is across the top, the collection down the
 left, the browser in the middle with the prep editor beneath it rather than in
 place of it, the inspector on the right, and the drive dock along the bottom
 where the delta is always visible.
@@ -58,14 +58,14 @@ program's own. The eight hot-cue colours are not among them — those are writte
 into the cues and go on the drive, so a player lights its buttons with them.
 
 **Any of the five sections can go to a window of its own** — the collection,
-the browser, the prep editor, the inspector, the drive dock. The **⧉** menu on
-the query bar sends one out and brings it back; so does closing the window it
+the browser, the prep editor, the inspector, the drive dock. The **Windows** menu
+on the search bar sends one out and brings it back; so does closing the window it
 went to, so nothing can be shut out of existence. Which ones are out is
 remembered between runs, because which screen the waveform lives on is exactly
 the sort of thing that is annoying to set twice. The log has always had a
 window of its own and is listed in the same menu.
 
-The query bar stays in the main window whatever else leaves, and it still
+The search bar stays in the main window whatever else leaves, and it still
 filters a list that has gone to another screen: it is the browser, and the two
 being in different windows does not change that.
 
@@ -114,28 +114,29 @@ the fingerprint's score, the model's activation (which is not a probability:
 lines already heard off the track that turn up in the found words. Each of
 those groups shows where its numbers sit, a line to set, and **Accept the N at
 … or above**, which answers yes to each exactly as a click would. The tick
-under it, or **Answer without asking** in Settings, turns that line into a
+under it, or **Automatic approval** in Settings, turns that line into a
 threshold for new results. All three start with none, matches included: a
 threshold is a yes given in advance, and it is yours to give. A threshold
 never overrules a name or genre somebody typed or chose, and a file's tags are
-only ever written as the **Tags** setting says. Everything a threshold answers
-is listed under **Applied on its own**, with what it replaced.
+only ever written as **Write tags to files** says. Everything a threshold answers
+is listed under **Applied automatically**, with what it replaced.
 
 **The Next line** above the list names the one thing that would help most —
-tracks a CDJ will refuse, then suggestions waiting, then tracks with no grid,
+tracks that need attention, saying how many of them a CDJ will refuse, then
+suggestions waiting, then tracks with no grid,
 then what the drive is missing — with its button, and the step after it in
 grey. It only points: each button does what the button it stands in for does.
 
-**Work goes on in the background.** The running jobs' line on the query bar
+**Work goes on in the background.** The running jobs' line on the search bar
 opens everything running and queued, and anything can be stopped or, if not yet
 started, taken out.
 When a job ends the bar says what it applied and what it left to review, with a
 button to the inbox.
 
-## The query bar is the browser
+## The search bar is the browser
 
 Every filter is text, which means every filter can be saved, pasted, and read.
-A saved query *is* a smart playlist — there is no second concept and no rule
+A saved search *is* a smart playlist — there is no second concept and no rule
 editor.
 
 | Query | Finds |
@@ -209,7 +210,7 @@ The arrow keys walk the list. **Hold shift** and they take everything they pass;
 **⌘-click** (control on Linux and Windows) adds or removes one row on its own;
 and **⌘A** takes everything the query has left showing — everything showing
 rather than the whole collection, because narrowing to what you want and then
-taking all of it is what the query bar is for.
+taking all of it is what the search bar is for.
 
 A range grows from an anchor, which is the last row picked plainly, so holding
 shift and pressing down four times takes five rows and coming back up again
@@ -225,10 +226,16 @@ drive by itself.
 ## Doing one track at a time
 
 Every batch job has a single-track twin. The prep editor under the waveform has
-**Analyse**, **Look up tags**, **Render stems**, **Quick Cues from Lyrics File**
-and **Precise Cues from Words** for whatever is selected, and right-clicking any
-row offers the same five plus play, **Guess genre**, copy-into-library, copy the
+**Analyse**, **Identify**, **Make stems**, **Cue from lyrics**, **Cue from
+vocals** and **Find lyrics** for whatever is selected, and right-clicking any
+row offers the first five plus play, **Guess genre**, copy-into-library, copy the
 path, and remove.
+
+**Removing can be undone.** A removed track's file stays where it is, but its
+cues, grid, tags and places in playlists go with it, and none of those can be
+measured again. So **Undo** stands over the list for half a minute after a
+track is removed or a playlist deleted, and puts it back as it was. Only the
+last removal is kept, and only while Booth is open.
 
 A job that has already been done says so: the button reads **Re-analyse** rather
 than **Analyse**, because the honest answer to "will this take twenty minutes"
@@ -266,9 +273,9 @@ written into a file an analysis is reading, a drive is not read while it is bein
 written, a stem is not listened to while it is being rendered again. The one
 that would wait does, and the work behind it in its queue goes ahead.
 
-The query bar's line names the job that has been going longest and counts the
+The search bar's line names the job that has been going longest and counts the
 rest; it opens the list of everything running and waiting, each with its own
-Stop or Remove. The per-track buttons — **Re-analyse**, **Render stems** and the
+Stop or Remove. The per-track buttons — **Re-analyse**, **Make stems** and the
 rest — stay pressable while work runs, and what they ask for waits its turn in
 its queue. The one thing held back is a stem whose kit is being rendered at that
 moment: it is not drawn or played until the kit lands, because its file is still
@@ -288,23 +295,22 @@ other, say. A suggestion is a button; nothing changes until it is pressed. The
 numbers stay on the computer, in `performance.json` beside the settings, and
 **Copy as text** is the only way they leave it.
 
-**Hold shift and every verb on the batch strip turns round**: Analyse becomes
-Re-analyse, Identify becomes Re-identify, Stems becomes Re-stem, and Quick cues
-and Precise cues count every track showing, each acting on everything showing
-rather than only the tracks that have never been done. That is what to reach for when what one of them
+**Each button on the batch strip has a ▾ beside it, with Only new and Redo
+all.** The button itself does the tracks that need it, and says how many; *Redo
+all* does everything showing, whatever it has been through. Holding shift is
+the shortcut for the second, and turns the labels round to say so: Analyse
+becomes Re-analyse, Make stems becomes Remake stems. The strip opens with what
+it will act on, *All 9 shown* or *3 selected*. That is what to reach for when what one of them
 produces has changed — a new waveform, a different grid, a better recogniser —
 and every track in the collection is holding an answer from the old code.
-Without it a track that has been through a job is simply not counted, so a
-collection that has had everything done to it reads "Stems 0" and offers no way
-to ask again.
+Without it a track that has been through a job is simply not counted, and a
+collection that has had everything done to it reads *All have stems*.
 
-The labels change with the key, not just the hover text, because each pair acts
-on a different number of tracks and a button has to say what pressing it will
-do. The disabled hover says so too, which is the case it most needs saying in:
-a finished collection is exactly the one with no enabled button to hover over.
-The query bar still decides what the batch is, so narrowing the list narrows
+It used to be shift alone, which nothing on screen said until the pointer had
+rested on a button.
+The search bar still decides what the batch is, so narrowing the list narrows
 the work — and so does picking tracks out, which is most of what a selection is
-for. Check keeps shift for the thorough read it already meant: a check is
+for. **Check files** offers *Size and tags* or *Every byte* instead: a check is
 always done over, so there is nothing for it to skip.
 
 Right-clicking does not move the selection, and the menu names the track it will
@@ -626,7 +632,7 @@ The wheel zooms about the pointer — what you were looking at stays where it is
 rather than sliding off while you chase it. Shift, or a sideways wheel, pans.
 The phrase strip underneath goes through the same zoom, so a block stays under
 the music it names; grab it away from a boundary and drag to scroll the view.
-**fit** next to the colour modes, or **esc**, goes back to the whole track.
+**Show whole track** next to the waveform modes, or **esc**, goes back to the whole track.
 
 It used to draw the whole track at every zoom and carry the window as a box
 over itself, which made it a map but put the drop's block nowhere near the
@@ -873,14 +879,14 @@ clap, a chord held for minutes — the one is a guess. None of that is fixed by
 analysing again — the same audio gives the same answer — and all of it is a
 press or two for somebody looking at the waveform.
 
-**fix**, beside the grid reading, opens the controls:
+**Fix grid**, beside the grid reading, opens the controls:
 
 | | |
 |---|---|
 | `÷2` `×2` | Halve or double the tempo. 174 read as 348, or 140 read as 70. |
-| `«` `‹` `›` `»` | Slide the whole grid earlier or later — four milliseconds a nudge, forty a shove. |
-| **Beat here** | Slide the grid until a beat lands on the playhead, keeping the tempo and which beat of the bar it is. |
-| **One here** | Call the beat nearest the playhead a downbeat. Moves no beat at all. |
+| **Move grid** ⏪ ◀ ▶ ⏩ | Slide the whole grid earlier or later — four milliseconds a nudge, forty a shove. |
+| **Put beat at playhead** | Slide the grid until a beat lands on the playhead, keeping the tempo and which beat of the bar it is. |
+| **Make this beat 1** | Call the beat nearest the playhead a downbeat. Moves no beat at all. |
 
 The last two are two different corrections and they are deliberately separate.
 Sliding the grid is for lines that are not on the kicks; setting the one is for
@@ -1046,7 +1052,7 @@ Two choices in Settings, **demucs** by default:
   words read off the record cut by it came back line for line.
 
 RoFormer does not come with Booth. Changing the choice renders nothing again on its own:
-a kit already on disk stays, and **Re-stem** is what asks for a new one. On the
+a kit already on disk stays, and **Remake stems** is what asks for a new one. On the
 command line it is `--backend demucs|roformer|dsp`.
 
 
@@ -1059,7 +1065,7 @@ Meta's server. Nobody was asked, and demucs's own download bars arrived
 through the separation's progress, which jumped about while they did.
 
 So **Booth asks first.** The first separation on a machine without the
-weights — from **Stems**, **Words**, or a playlist being cued — stops at a
+weights — from **Make stems**, **Cue from vocals**, or a playlist being cued — stops at a
 sheet saying which model, how big, from where, and where it goes, and nothing
 is fetched or separated until it is answered. *Download* fetches it and
 starts the separations waiting on it once it is in; *Not now*, or Escape,
@@ -1126,8 +1132,8 @@ minutes of work a track, and a preference must not look like a delete.
 
 ## Cues from the words
 
-**Quick cues** and **Precise cues** on the batch strip, and **Quick Cues from
-Lyrics File** and **Precise Cues from Words** on a row, set a track's hot cues
+**Cue from lyrics** and **Cue from vocals**, on the batch strip and on a row,
+set a track's hot cues
 and markers from what is sung on it as well as from how loud it gets.
 
 The rules they follow are written down, numbered, in
@@ -1145,7 +1151,7 @@ apart. The words do.
 **There are two ways to get the words' times**, and the choice is seconds
 against minutes a track:
 
-- **Quick Cues from Lyrics File** cues from the times a lyric file gives each
+- **Cue from lyrics** cues from the times a lyric file gives each
   line, as they are. Words the track already has written down and timed are
   used as they stand; otherwise the file beside the track is read, or a lyrics
   server is asked. Nothing is rendered and nothing is listened to, so a crate
@@ -1154,7 +1160,7 @@ against minutes a track:
   anyway: checking them against this one is what the other button is for.
   Where no file is found, the track is cued from whatever words it has, and
   from its arrangement where it has none, and Booth says so.
-- **Precise Cues from Words** times every line by when its words are heard
+- **Cue from vocals** times every line by when its words are heard
   sung. The lyric file is looked for the same way, the vocal stem is rendered
   where there is none, and the recogniser is run with a time for every word —
   every time, even where the words are already known, because when they are
@@ -1167,13 +1173,13 @@ hand, saved on a player, or brought from rekordbox stays as it is, and the new
 ones go in round it. Finding lyrics on its own changes no cues at all.
 
 Both then cue by the same rules; the only difference is where each line's time
-comes from. Precise, once it has looked for a lyric file, is three steps, and
-the third is where Quick starts:
+comes from. Cue from vocals, once it has looked for a lyric file, is three steps, and
+the third is where Cue from lyrics starts:
 
 1. **Render the vocal stem**, if there is not one. A recogniser handed a club
    record whole transcribes the kick drum, and the stem is what says where on
    the record the singing is. This is the expensive step — minutes a track — and
-   it is the same separation the **Stems** button runs, so a track that already
+   it is the same separation the **Make stems** button runs, so a track that already
    has a kit skips straight past it.
 2. **Read the record where the stem is singing**, with whichever Whisper is
    installed. The stem is the voice, so where it is loud is where the singing
@@ -1489,8 +1495,8 @@ watching" forty times over a breakdown.
 
 Before anything is listened to, the words are asked for: a lyric file beside
 the track first, and then [lrclib.net](https://lrclib.net), which is free, needs
-no key and times its lyrics line by line. For Quick Cues that is the whole of
-it. For Precise Cues, words that come back are what the recogniser times rather
+no key and times its lyrics line by line. For Cue from lyrics that is the whole
+of it. For Cue from vocals, words that come back are what the recogniser times rather
 than words it has to guess at, and a record marked as an instrumental saves a
 separation and a recogniser pass. Most of a crate of white labels is not there,
 and a miss costs a request and nothing else.
@@ -1568,7 +1574,7 @@ put where the singing is afterwards, by the same rule, against the same
 measurement of the stem.
 
 Words a lyrics server has only as text are the other way round: right, and
-without times. Precise reads those for their times — the stem goes through the
+without times. Cue from vocals reads those for their times — the stem goes through the
 recogniser, and what it heard lends its times to the written lines,
 word by word, the way the karaoke tools make a timed lyric out of a database
 entry and a transcript. The written words stay; the recogniser's are forgotten,
@@ -1595,14 +1601,14 @@ whole lends its lines and not its words.
 from a server with seventeen lines at `[00:03.52]` across the first half-minute
 and the hook among them, and the hook's button went to 3.5 s where it is sung
 at 7. A line with the time of the line before is now a time it is sung and not
-a place it lands, so nothing is cued there; Precise times such a stretch by ear
+a place it lands, so nothing is cued there; Cue from vocals times such a stretch by ear
 like words with no times at all.
 
-The words are kept in the collection once they have been heard, so Quick Cues
-re-cue the same track instantly, with no stem render and no recogniser. Precise
-Cues listen again every time, because that is what they are for. The memory cue
-the grid is anchored to is never moved, but the hot cues are replaced
-wholesale, which is what both buttons say they do.
+The words are kept in the collection once they have been heard, so Cue from
+lyrics cues the same track again instantly, with no stem render and no
+recogniser. Cue from vocals listens again every time, because that is what it
+is for. The memory cue the grid is anchored to is never moved, and of the rest
+only the cues Booth placed are replaced.
 
 The inspector shows the words in three panels, in the order they are read:
 **Lyrics**, the words themselves with the time of each line; **Cue Analysis**,
@@ -1614,7 +1620,7 @@ them out to fifty lines, and **collapse** to put them back. A lyric is read top
 to bottom, and reading one through a slot a few lines tall is reading it through
 a letterbox.
 
-Beside **Find the words again**, **Copy** puts the words on the clipboard a line
+Beside **Find lyrics again**, **Copy lyrics** puts the words on the clipboard a line
 to a line, and **Copy with times** puts them there as a lyric file holds them —
 `[01:04.20]` and the line, the same lines Booth writes into the `.lrc` beside
 the track — so that what is pasted into a tagger or a lyric editor is read as
@@ -1648,7 +1654,7 @@ whenever the words change — placed against the stem, corrected by hand — so 
 is never behind the collection. A lyric file Booth did not write is somebody's
 answer: it is read, and never written over. Booth's own carries `[re:Booth]` so
 that it can be told apart, and is passed over when a lyric file beside the track
-is looked for — which is what makes **Look up the words** ask a server rather
+is looked for — which is what makes **Find lyrics** ask a server rather
 than hand back the last answer.
 
 **Where the singing is** is kept with the words once a stem has been measured:
@@ -1665,7 +1671,7 @@ bar it sits on and whether it falls inside a word. These are measurements
 rather than rules, taken first so that the rules for where a cue goes can be
 set from what records do. A collection whose words were placed before this
 existed, or measured before the breaths were kept, takes the measurement the
-next time Precise Cues listen to those tracks.
+next time Cue from vocals listens to those tracks.
 
 **Where a line starts** is looked for rather than taken from its lyric. A lyric
 timed against another pressing, or a recogniser's segment inside a verse, gives
@@ -1943,7 +1949,7 @@ Importing the same library twice changes nothing the second time.
 
 ## Missing tracks
 
-**Add music → Missing tracks…** lists every track with no file on this
+**Missing files → Missing tracks…**, on the bar along the bottom, lists every track with no file on this
 computer, best rated first and then most played, because a library with two
 thousand holes in it is filled from the top. Each says where it was and so
 what would bring it back:
@@ -2128,7 +2134,7 @@ was last written to it, so a moved cue shows as *changed* rather than as a
 re-add. Play counts and tags do not count as changes: they are not things the
 player will see.
 
-**Details** opens the whole list of changes: one to a line, scrolled and
+**List every change** opens the whole list of changes: one to a line, scrolled and
 wrapped, colour-coded by what is happening to it — added, changed with the
 reason, removed, or a stem going on beside its track. The four lines above it
 answer "is this the write I meant"; this answers "which track is that", which is
@@ -2153,7 +2159,7 @@ neither: for a drive Booth syncs, the next write rebuilds both databases from
 one description, which is the repair. `booth-cli audit /Volumes/USB` is the same
 from the terminal.
 
-**Carry stems** puts each track's vocals, drums and melody on the drive with
+**Include stems** puts each track's vocals, drums and melody on the drive with
 it. It is **on** by default: a kit exists because somebody asked for one, and
 when carrying them was a choice that defaulted to no, made on a sheet most
 people never open, rendered kits stayed on the laptop and the drive said nothing
@@ -2177,7 +2183,7 @@ parent's grid and cues, so a track whose prep changed is three stems whose
 analysis is now wrong, and they go on again with it. Anything that cannot be
 carried — a collection written before its rows were kept, a kit re-rendered to
 another format, a write that failed — is simply prepared afresh, which costs a
-decode and is always right. **Write it all again** drops the record entirely,
+decode and is always right. **Rewrite everything** drops the record entirely,
 for a drive something else has been at.
 
 The sheet lists what would happen, then the preflight — every check on it is a
@@ -2272,9 +2278,9 @@ it looked like, so its tracks are never treated as edited: no evidence is not
 evidence of a change, and the alternative would make every older drive
 unwritable.
 
-## My Settings
+## Player settings
 
-**My Settings**, beside Settings in the dock, is the players' and the mixer's
+**Player settings**, beside Settings in the dock, is the players' and the mixer's
 settings rather than this program's: quantize, tempo range, auto cue, jog mode,
 the language, the waveform colour, the crossfader curve, 46 in all, grouped as
 rekordbox's preferences group them. They go on a drive as the four files
@@ -2317,14 +2323,14 @@ not known.
 ## The collection against its files
 
 A collection is a set of claims about files other programs can also move,
-retag and delete. **Check** reads them back and says where the two have come
+retag and delete. **Check files** reads them back and says where the two have come
 apart: a file that is not where it should be, one that changed size, one
 rewritten at the same length (which only a thorough check can see, since it
 means reading every byte), a stem the kit lists and the disk has not got, and a
 tag that answers something the collection answers differently.
 
 Most of those are facts about the file, so the collection is simply out of date
-and *Take the files' word* brings it up to date in one go. Nothing there is
+and *Update 9 tracks from their files* brings it up to date in one go. Nothing there is
 written back to a file.
 
 One kind is not a fault, and is treated differently. **A file's own name is
@@ -2336,12 +2342,12 @@ renamed, or an edit filed under the original's name; only a person knows which �
 and sometimes neither answer is quite it. So each one is a row of its own: both
 answers, each with a **use** button that puts it in the boxes below, and the
 boxes themselves — the artist, the title and the file name the track is to have,
-all typed into freely. **after the names** fills the file name in as
+all typed into freely. **Use Artist - Title** fills the file name in as
 *Artist - Title*.
 
 A row only changes anything once its **Change** box is ticked, and typing in it
 ticks it; untick it and the track is left alone whatever the boxes say. Then
-the button that counts them, *Change 2 ticked tracks*, does what each says.
+the button that counts them, *Rename and retag 2 files*, does what each says.
 This is the one place the check writes to your files, because it is a row you
 ticked and typed into: the file is renamed on disk, with any lyric file beside
 it under the same name, the names go into the collection, and they go into the
@@ -2432,7 +2438,7 @@ everything once and slowly anyway. It shows on the night.
   be a placeholder rather than a file, and the thing that finds out is the deck,
   two bars before the drop.
 
-Both are reported when a track is imported and again by **Check**, which already
+Both are reported when a track is imported and again by **Check files**, which already
 has every path in hand. The quarantine flag is the half Booth can take off, and
 "take the files' word" does: it calls `removexattr` rather than shelling out,
 and a folder holding more than one flagged track is swept whole the way

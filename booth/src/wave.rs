@@ -51,9 +51,9 @@ impl Paint {
 
     pub fn label(self) -> &'static str {
         match self {
-            Paint::Bands => "bands",
-            Paint::Frequency => "colour",
-            Paint::Stems => "stems",
+            Paint::Bands => "3-band",
+            Paint::Frequency => "Colour",
+            Paint::Stems => "Stems",
         }
     }
 
@@ -61,7 +61,7 @@ impl Paint {
         match self {
             Paint::Bands => "Low, mid and high stacked — easiest for finding the kick",
             Paint::Frequency => "Hue from the frequency mix — what the player draws",
-            Paint::Stems => "Hue from which stem is loudest — needs a rendered kit",
+            Paint::Stems => "Hue from which stem is loudest — needs stems",
         }
     }
 }
