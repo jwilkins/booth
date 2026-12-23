@@ -19,6 +19,7 @@ pub mod features;
 pub mod genre_tempo;
 pub mod key;
 pub mod place;
+pub mod ruleset;
 pub mod structure;
 pub mod style;
 pub mod style_classes;
