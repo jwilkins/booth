@@ -17,7 +17,8 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     /// Tracks a player will not load or play.
-    Fix(usize),
+    /// How many need attention, and how many of those a player will not open.
+    Fix(usize, usize),
     /// Questions waiting in the inbox.
     Review(usize),
     /// Tracks with no grid, key or cues yet. `busy` when work is already
@@ -37,6 +38,7 @@ pub(super) enum Step {
 /// for: writing it before the rest is writing tracks that are not ready.
 pub(super) fn steps(
     attention: usize,
+    unplayable: usize,
     waiting: usize,
     unprepared: usize,
     busy: bool,
@@ -45,7 +47,7 @@ pub(super) fn steps(
 ) -> Vec<Step> {
     let mut steps = Vec::new();
     if attention > 0 {
-        steps.push(Step::Fix(attention));
+        steps.push(Step::Fix(attention, unplayable));
     }
     if waiting > 0 {
         steps.push(Step::Review(waiting));
@@ -63,7 +65,19 @@ impl Step {
     /// The sentence for when this is the thing to do.
     fn sentence(&self) -> String {
         match self {
-            Step::Fix(n) => format!("{} will not play on a CDJ as they are.", plural_tracks(*n)),
+            // Most of what needs attention plays: a guessed tempo, no grid.
+            // Only a file no player will open is said to not play.
+            Step::Fix(n, unplayable) => {
+                let need = if *n == 1 { "needs" } else { "need" };
+                match unplayable {
+                    0 => format!("{} {need} attention.", plural_tracks(*n)),
+                    all if all == n => format!("{} will not play on a CDJ.", plural_tracks(*n)),
+                    some => format!(
+                        "{} {need} attention, and {some} will not play on a CDJ.",
+                        plural_tracks(*n)
+                    ),
+                }
+            }
             Step::Review(n) => format!(
                 "{} {} waiting for a yes or a no.",
                 plural(*n, "suggestion"),
@@ -85,7 +99,7 @@ impl Step {
     /// The same, short, for the "then" that follows.
     fn short(&self) -> String {
         match self {
-            Step::Fix(n) => format!("fix {}", plural_tracks(*n)),
+            Step::Fix(n, _) => format!("fix {}", plural_tracks(*n)),
             Step::Review(n) => format!("review {}", plural(*n, "suggestion")),
             Step::Analyse { tracks, .. } => format!("analyse {}", plural_tracks(*tracks)),
             Step::Sync { tracks, drive } => format!("sync {} to {drive}", plural_tracks(*tracks)),
@@ -95,7 +109,7 @@ impl Step {
     /// What the button says, where there is one.
     fn button(&self) -> Option<&'static str> {
         match self {
-            Step::Fix(_) => Some("Show them"),
+            Step::Fix(..) => Some("Show them"),
             Step::Review(_) => Some("Review"),
             Step::Analyse { busy: false, .. } => Some("Analyse them"),
             Step::Analyse { busy: true, .. } => None,
@@ -113,6 +127,7 @@ impl App {
         let drive = self.library.drives.get(self.drive).map(|d| d.label.as_str());
         let mut steps = steps(
             self.library.attention_count(),
+            self.library.tracks.iter().filter(|t| t.incompatibility().is_some()).count(),
             self.review_count(),
             self.library.unprepared_count(),
             self.analysing(),
@@ -162,7 +177,7 @@ impl App {
 
     fn take_step(&mut self, step: &Step) {
         match step {
-            Step::Fix(_) => {
+            Step::Fix(..) => {
                 self.reviewing = false;
                 self.view = View::Attention;
                 self.rebuild();
@@ -190,31 +205,42 @@ mod tests {
 
     #[test]
     fn a_track_that_will_not_play_comes_before_everything_else() {
-        let found = steps(2, 5, 9, false, 9, Some("TRANSCEND"));
-        assert_eq!(found[0], Step::Fix(2));
+        let found = steps(2, 1, 5, 9, false, 9, Some("TRANSCEND"));
+        assert_eq!(found[0], Step::Fix(2, 1));
         assert_eq!(found.len(), 4);
     }
 
     #[test]
+    fn a_track_that_plays_is_not_said_to_be_one_that_will_not() {
+        assert_eq!(Step::Fix(3, 0).sentence(), "3 tracks need attention.");
+        assert_eq!(Step::Fix(1, 0).sentence(), "1 track needs attention.");
+        assert_eq!(
+            Step::Fix(3, 1).sentence(),
+            "3 tracks need attention, and 1 will not play on a CDJ."
+        );
+        assert_eq!(Step::Fix(2, 2).sentence(), "2 tracks will not play on a CDJ.");
+    }
+
+    #[test]
     fn the_drive_comes_last_because_writing_it_early_writes_tracks_that_are_not_ready() {
-        let found = steps(0, 3, 4, false, 9, Some("TRANSCEND"));
+        let found = steps(0, 0, 3, 4, false, 9, Some("TRANSCEND"));
         assert!(matches!(found.last(), Some(Step::Sync { tracks: 9, .. })));
     }
 
     #[test]
     fn with_no_drive_set_up_there_is_nothing_to_sync_to() {
-        assert!(steps(0, 0, 0, false, 9, None).is_empty());
+        assert!(steps(0, 0, 0, 0, false, 9, None).is_empty());
     }
 
     #[test]
     fn analysis_already_running_is_reported_and_not_offered_again() {
-        let found = steps(0, 0, 4, true, 0, None);
+        let found = steps(0, 0, 0, 4, true, 0, None);
         assert_eq!(found, [Step::Analyse { tracks: 4, busy: true }]);
         assert_eq!(found[0].button(), None);
     }
 
     #[test]
     fn a_collection_with_nothing_to_do_gets_no_line_at_all() {
-        assert!(steps(0, 0, 0, false, 0, Some("TRANSCEND")).is_empty());
+        assert!(steps(0, 0, 0, 0, false, 0, Some("TRANSCEND")).is_empty());
     }
 }

@@ -361,9 +361,9 @@ pub enum Normalize {
 impl Normalize {
     pub fn label(self) -> &'static str {
         match self {
-            Normalize::Off => "off",
-            Normalize::Tags => "tags only",
-            Normalize::Reencode => "re-encode",
+            Normalize::Off => "Off",
+            Normalize::Tags => "Tags only",
+            Normalize::Reencode => "Re-encode",
         }
     }
 
@@ -401,8 +401,8 @@ pub enum StemsIn {
 impl StemsIn {
     pub fn label(self) -> &'static str {
         match self {
-            StemsIn::Beside => "beside the track",
-            StemsIn::Folder => "one folder",
+            StemsIn::Beside => "Beside the track",
+            StemsIn::Folder => "One folder",
         }
     }
 
@@ -977,9 +977,9 @@ impl WriteTags {
 
     pub fn label(self) -> &'static str {
         match self {
-            WriteTags::Never => "never",
-            WriteTags::Fill => "only where the file is blank",
-            WriteTags::Always => "always",
+            WriteTags::Never => "Never",
+            WriteTags::Fill => "Only fill blanks",
+            WriteTags::Always => "Always",
         }
     }
 

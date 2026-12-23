@@ -962,13 +962,13 @@ impl App {
                     false => found.synced.lines.iter().map(|l| l.text.as_str()).collect(),
                 };
                 let mut take = choice::Line::change(
-                    "These are the words",
+                    "Use these lyrics",
                     match w.cueing {
                         true => {
-                            "Return. The track takes these words and is cued from them. Cues \
+                            "Return. The track takes these lyrics and is cued from them. Cues \
                              you set stay."
                         }
-                        false => "Return. The track takes these words. Its cues stay as they are.",
+                        false => "Return. The track takes these lyrics. Its cues stay as they are.",
                     },
                 )
                 .diff("artist", &artist, &found.artist)
@@ -1003,8 +1003,8 @@ impl App {
                 (
                     vec![
                         choice::Line::now(
-                            "Not this record",
-                            "K. The track's words stay as they are.",
+                            "Keep my lyrics",
+                            "K. The track's lyrics stay as they are.",
                         )
                         .same("artist", &artist)
                         .same("title", &title)
@@ -1086,7 +1086,7 @@ impl App {
         }
         ui.add_space(14.0);
         egui::CollapsingHeader::new(
-            RichText::new(format!("Applied on its own ({})", self.applied.len()))
+            RichText::new(format!("Applied automatically ({})", self.applied.len()))
                 .color(theme::text()),
         )
         .id_salt("applied")

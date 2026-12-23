@@ -1884,11 +1884,11 @@ impl Library {
     /// spec, and they double as documentation of what the bar understands.
     pub fn starter_queries() -> Vec<SavedQuery> {
         [
-            ("Unprepared", "missing:grid"),
+            ("No beat grid", "missing:grid"),
             ("No stems yet", "missing:stems"),
             ("Never played", "played:never"),
-            ("New instrumentals", "added:<14d -tag:vocal"),
-            ("Won't survive the booth", "format:mp3 bitrate:<256"),
+            ("New, no vocal tag", "added:<14d -tag:vocal"),
+            ("Low-bitrate MP3s", "format:mp3 bitrate:<256"),
         ]
         .into_iter()
         .map(|(name, text)| SavedQuery { name: name.into(), text: text.into() })
@@ -2513,6 +2513,20 @@ impl Library {
             }
             claim_older_cues(track);
         }
+        // The searches a collection starts with, under the names they had.
+        // Only where neither half was touched: a search somebody renamed or
+        // rewrote is theirs.
+        for saved in &mut library.saved {
+            for (was, now, text) in [
+                ("Unprepared", "No beat grid", "missing:grid"),
+                ("New instrumentals", "New, no vocal tag", "added:<14d -tag:vocal"),
+                ("Won't survive the booth", "Low-bitrate MP3s", "format:mp3 bitrate:<256"),
+            ] {
+                if saved.name == was && saved.text == text {
+                    saved.name = now.into();
+                }
+            }
+        }
         Ok(library)
     }
 
@@ -2803,6 +2817,23 @@ mod tests {
 
     fn edges(phrases: &[Phrase]) -> Vec<(u32, u32, String)> {
         phrases.iter().map(|p| (p.start_ms, p.end_ms, p.kind.clone())).collect()
+    }
+
+    #[test]
+    fn the_searches_a_collection_started_with_take_their_new_names_and_nobody_elses_do() {
+        let path = std::env::temp_dir().join(format!("booth-searches-{}.json", std::process::id()));
+        let mut library = Library::new();
+        let saved = |name: &str, text: &str| SavedQuery { name: name.into(), text: text.into() };
+        library.saved = vec![
+            saved("Unprepared", "missing:grid"),
+            saved("Unprepared", "missing:key"),
+            saved("Mine", "missing:grid"),
+        ];
+        std::fs::write(&path, serde_json::to_string(&library).unwrap()).unwrap();
+        let read = Library::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let names: Vec<_> = read.saved.iter().map(|saved| saved.name.as_str()).collect();
+        assert_eq!(names, ["No beat grid", "Unprepared", "Mine"]);
     }
 
     #[test]

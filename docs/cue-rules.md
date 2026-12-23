@@ -16,7 +16,7 @@ else here holds whichever is chosen.
 
 ## 1. Two ways to cue from the words
 
-1.1 **Quick Cues from Lyrics File** cues from words somebody wrote down, at the
+1.1 **Cue from lyrics** cues from words somebody wrote down, at the
 times the file gives each line. It never renders stems and never runs the
 recogniser, so it takes a second a track.
 
@@ -38,7 +38,7 @@ recogniser, so it takes a second a track.
    already has, and where it has none, from its arrangement alone. Booth says
    so, and that Precise can listen for the words.
 
-1.2 **Precise Cues from Words** times every line by when its words are sung, as
+1.2 **Cue from vocals** times every line by when its words are sung, as
 the recogniser hears them.
 
 1. Written words the track already has (1.1.1) are kept, timed or not. Where it
@@ -55,32 +55,35 @@ the recogniser hears them.
 5. Where there are no written words and no lyric file was found, the
    recogniser's own words are taken.
 
+Below, *Quick* is Cue from lyrics and *Precise* is Cue from vocals, which is
+what they were called until 11.24.
+
 1.3 Both then cue the same way, by the rest of these rules. The only difference
 between them is where each line's time comes from.
 
 1.4 A track that is an instrumental (its name says so, or a lyrics server or
 the recogniser found no words on it) is cued from its arrangement alone.
-Precise listens to it again only when asked to with shift, and then doesn't
+Cue from vocals listens to it again only when asked to redo all, and then doesn't
 ask a lyrics server first: what one says about it is already known.
 
-1.5 The batch strip's **Quick cues** button counts the tracks showing that
-haven't been cued from their words by either command; **Precise cues** counts
-the ones the recogniser hasn't been over. With shift, each counts every track
+1.5 The batch strip's **Cue from lyrics** button counts the tracks showing that
+haven't been cued from their words by either command; **Cue from vocals** counts
+the ones the recogniser hasn't been over. **Redo all**, or shift, counts every track
 showing.
 
 1.6 **Finding words is not cueing.** The buttons that only look for lyrics take
 the words and leave every cue as it is. The track then counts as not cued from
-its words (1.5), so Quick cues offers it. *(asked: 11.23)*
+its words (1.5), so Cue from lyrics offers it. *(asked: 11.23)*
 
 1.7 **Somebody's own cues stay.** A cue placed, moved, named, coloured or
 looped by hand, saved on a player, or brought from rekordbox is theirs, and
-neither command moves, renames or replaces it, with shift or without.
+neither command moves, renames or replaces it, the first time or again.
 
 1. A new button gives way where its letter is theirs, or where one of theirs
    is within half a second of it. It isn't given another letter.
 2. A new marker gives way to a memory cue of theirs within half a second.
 3. A first analysis, and Re-analyse on one track, keep them too.
-   **Re-analyse** over a list, with shift, is the way to start a track over:
+   **Re-analyse** over a list, from *Redo all* or with shift, is the way to start a track over:
    it replaces them, and says so.
 
 *(asked: 11.23)*
@@ -486,6 +489,11 @@ other way; it lost because a batch would ask a hundred times and the answer is
 nearly always the same. A button of theirs less than two bars from a new one
 doesn't move the new one (9.2), because theirs says nothing about what the
 new one is for.
+
+11.24 *(asked: "the proposed changes look good")* **What are the two commands
+called?** Cue from lyrics and Cue from vocals, after what each one uses. Quick
+and Precise said how fast and how careful, which is only a choice to somebody
+who already knows what the two do.
 
 ## 12. Open questions
 

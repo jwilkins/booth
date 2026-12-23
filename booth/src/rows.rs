@@ -75,7 +75,7 @@ impl Column {
             Column::Key => "Camelot key",
             Column::Energy => "How hard it goes, as a rank",
             Column::Genre => "What kind of record it is, as the genre model heard it",
-            Column::Stems => "Whether a kit has been rendered",
+            Column::Stems => "Whether it has stems",
             Column::Location => "The file it plays from",
         }
     }
@@ -583,9 +583,9 @@ pub enum Action {
 /// different way to cue rather than a step that has or has not been taken,
 /// and somebody choosing between them should find the same words wherever
 /// they look.
-pub const QUICK_CUES: &str = "Quick Cues from Lyrics File";
+pub const QUICK_CUES: &str = "Cue from lyrics";
 /// See [`QUICK_CUES`].
-pub const PRECISE_CUES: &str = "Precise Cues from Words";
+pub const PRECISE_CUES: &str = "Cue from vocals";
 
 impl Action {
     /// What the menu item says, given what the track already has.
@@ -600,19 +600,19 @@ impl Action {
             Action::Analyze if track.analyzed => "Re-analyse",
             Action::Analyze => "Analyse",
             Action::GuessGenre => "Guess genre",
-            Action::Identify if track.identified => "Look up again",
-            Action::Identify => "Look up tags",
+            Action::Identify if track.identified => "Identify again",
+            Action::Identify => "Identify",
             Action::UpdateTags => "Update tags\u{2026}",
             Action::UpdateFolderTags => "Update tags in this folder\u{2026}",
-            Action::Separate if !track.stems.is_empty() => "Render stems again",
-            Action::Separate => "Render stems",
+            Action::Separate if !track.stems.is_empty() => "Remake stems",
+            Action::Separate => "Make stems",
             Action::QuickCue => QUICK_CUES,
             Action::PreciseCue => PRECISE_CUES,
             Action::AddTo(_) | Action::AddToNew => "Add to playlist",
             Action::CopyIn => "Copy into the library",
             Action::Reveal => "Copy the file path",
             Action::RemoveFromPlaylist => "Remove from this playlist",
-            Action::Forget => "Remove from the collection",
+            Action::Forget => "Remove from collection",
         }
     }
 
@@ -635,7 +635,7 @@ impl Action {
                 "Fingerprint the audio and ask what it is. Nothing already filled in is overwritten."
             }
             Action::Separate => {
-                "Render a vocals, drums and melody kit with demucs. Slow, and done once."
+                "Split it into vocals, melody and drums. Minutes, and done once."
             }
             Action::QuickCue => {
                 "Cue the hook, the drops and the lines from the times a lyric file gives them: \
@@ -662,7 +662,8 @@ impl Action {
                 "Take it out of this playlist only. It stays in the collection."
             }
             Action::Forget => {
-                "Take it out of the collection and out of every playlist. The file is not deleted."
+                "Take it, its cues and its tags out of Booth, and out of every playlist. The file stays \
+                 where it is. Undo is offered over the list for a moment."
             }
         }
     }

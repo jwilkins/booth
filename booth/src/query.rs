@@ -485,7 +485,7 @@ pub const HELP: &[(&str, &[Help])] = &[
     (
         "Preparation",
         &[
-            Help { example: "has:stems", means: "a rendered kit — also grid, key, cues, tags" },
+            Help { example: "has:stems", means: "all three stems — also grid, key, cues, tags" },
             Help { example: "missing:stems", means: "the other way round" },
             Help { example: "no:grid", means: "the same as missing:" },
             Help { example: "!missing:cues", means: "not missing them, i.e. has them" },

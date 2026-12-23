@@ -121,7 +121,7 @@ impl App {
     ///
     /// Only the buttons, and with no account written: an account is how a
     /// track says it has been cued from its words, which this isn't, and
-    /// Quick Cues would pass over every track that had one.
+    /// Cue from lyrics would pass over every track that had one.
     pub(super) fn recue_analyzed(&mut self, id: u32, bands: &[u8]) {
         let Some(chosen) = self.config.cue_rules.in_force() else { return };
         let Some(track) = self.library.get(id) else { return };
@@ -186,9 +186,9 @@ impl App {
         dim(
             ui,
             "How the eight hot cues are chosen. Changing this moves nothing by itself: it is \
-             what the next analysis, Quick cues or Precise cues goes by, and those replace the \
-             cues Booth placed. Cues you set stay. Shift-click Quick cues to go over tracks \
-             already cued. The memory cues are the same whichever is chosen.",
+             what the next analysis, Cue from lyrics or Cue from vocals goes by, and those \
+             replace the cues Booth placed. Cues you set stay. To go over tracks already cued, \
+             pick Redo all beside Cue from lyrics. The memory cues are the same whichever is chosen.",
         );
         ui.add_space(4.0);
 

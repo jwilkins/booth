@@ -92,7 +92,7 @@ impl Kind {
             Kind::Match => "Matches",
             Kind::Genre => "Genres",
             Kind::Words => "Lyrics",
-            Kind::Naming => "Tag writes",
+            Kind::Naming => "Write tags to files",
             Kind::Rename => "Renames",
             Kind::Relink => "Missing files",
         }

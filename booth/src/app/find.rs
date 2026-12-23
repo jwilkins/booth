@@ -50,24 +50,39 @@ impl FindSheet {
 impl App {
     /// The dock's button: opens the dialog, counting what is missing now.
     pub(super) fn find_missing_button(&mut self, ui: &mut Ui) {
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(theme::label_text("Find missing files"))
-                        .size(theme::LABEL)
-                        .color(theme::dim())
-                        .strong(),
+        let name = RichText::new(theme::label_text("Missing files \u{25be}"))
+            .size(theme::LABEL)
+            .color(theme::dim())
+            .strong();
+        ui.menu_button(name, |ui| {
+            if ui
+                .button("Find missing files\u{2026}")
+                .on_hover_text(
+                    "Look in one folder, and the folders inside it, for the files of tracks \
+                     whose file is not where the collection says.",
                 )
-                .fill(theme::booth()),
-            )
-            .on_hover_text(
-                "Look in one folder, and the folders inside it, for the files of tracks whose \
-                 file is not where the collection says.",
-            )
-            .clicked()
-        {
-            self.open_find();
-        }
+                .clicked()
+            {
+                self.open_find();
+                ui.close();
+            }
+            // Here rather than in the menu that adds music: it mends tracks
+            // already in the collection.
+            if ui
+                .button("Missing tracks\u{2026}")
+                .on_hover_text(
+                    "Tracks with no file on this computer \u{2014} moved, on a drive that is \
+                     not plugged in, or only ever streamed \u{2014} most played first, with \
+                     where to find each or buy it again.",
+                )
+                .clicked()
+            {
+                self.look_for_files(job::Looking::Missing);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Find files that have moved, or see which tracks have none.");
     }
 
     /// Open the dialog, and ask in the background which tracks have no file.
