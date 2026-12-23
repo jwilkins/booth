@@ -17,7 +17,7 @@ use super::features::Features;
 use super::structure::{Kind, Structure};
 
 /// A player has eight hot cues, A through H.
-const HOT_CUES: usize = 8;
+pub(super) const HOT_CUES: usize = 8;
 
 /// G and H: a loop on each of the record's last two phrases, H on the last
 /// and G on the one before it (rule 8.5 of `docs/cue-rules.md`).
@@ -219,7 +219,7 @@ impl Reason {
         }
     }
 
-    fn is_section(self) -> bool {
+    pub(super) fn is_section(self) -> bool {
         matches!(self, Reason::Section(_))
     }
 }
@@ -315,7 +315,7 @@ impl Candidate {
         !self.memory_only
     }
 
-    fn comment(&self) -> String {
+    pub(super) fn comment(&self) -> String {
         self.label.clone().unwrap_or_else(|| self.reason.label().to_string())
     }
 }

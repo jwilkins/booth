@@ -30,6 +30,7 @@ mod find;
 mod guide;
 mod inbox;
 mod performance;
+mod rulesets;
 mod tags;
 mod tasks;
 
@@ -329,6 +330,10 @@ pub struct App {
     record_failure_said: bool,
     /// The inputs a set can be recorded from, listed when the settings open.
     inputs: Option<Vec<crate::recorder::Input>>,
+    /// A hot cue ruleset being written in Settings.
+    ruleset_form: Option<rulesets::RulesetForm>,
+    /// What the rulesets shown there do to the selected track.
+    ruleset_previews: Vec<rulesets::RulesetPreview>,
     /// Models coming down, each batch on a thread of its own.
     fetching: Vec<Fetching>,
     /// Whether the Downloads window is open. It opens when a download starts
@@ -1326,6 +1331,8 @@ impl App {
             record_meter: [0.0; 2],
             record_failure_said: false,
             inputs: None,
+            ruleset_form: None,
+            ruleset_previews: Vec::new(),
             fetching: Vec::new(),
             downloads_open: false,
             downloaded: Vec::new(),
@@ -4620,15 +4627,7 @@ impl App {
             .library
             .get(id)
             .and_then(|track| crate::library::cached_waveform(id, &track.sources()));
-        // The drum stem's picture as well, where the kit has been drawn: it
-        // finds the breaks the mix hides. Not drawn here if it is missing —
-        // the mix alone is what this read before there were stems.
-        let drums = crate::library::companion_id(id, crate::library::Role::Drums);
-        let drum_bands = self
-            .library
-            .get(id)
-            .and_then(|track| track.stems.drums.clone())
-            .and_then(|stem| crate::library::cached_waveform(drums, &[stem]));
+        let drum_bands = self.library.get(id).and_then(drum_picture);
         self.auto_cue_from(id, bands.as_deref(), drum_bands.as_deref())
     }
 
@@ -4637,102 +4636,36 @@ impl App {
     /// collection keeps them — which is a folder of the user's, and no place
     /// for a test.
     fn auto_cue_from(&mut self, id: u32, bands: Option<&[u8]>, drums: Option<&[u8]>) -> usize {
-        use booth_cli::analysis::cues::{self, Candidate, Reason};
-        use booth_cli::analysis::structure::Kind;
-        use booth_cli::transcribe::MomentKind;
+        use booth_cli::analysis::cues;
 
         let Some(track) = self.library.get(id) else { return 0 };
-        let beats = beat_times(track);
-        let mut candidates: Vec<Candidate> = track
-            .phrases
-            .iter()
-            .filter_map(|phrase| {
-                let kind = Kind::from_label(&phrase.kind)?;
-                Some(Candidate {
-                    // How long it runs, so that a two-bar break is not taken
-                    // for the record's break — see `cues::the_break`.
-                    bars: crate::wave::bars_of(phrase, &beats)
-                        .and_then(|bars| u16::try_from(bars).ok()),
-                    ..Candidate::new(snap_to(&beats, phrase.start_ms, 4), Reason::Section(kind))
-                })
-            })
-            .collect();
-
-        // Where the sections start, on the grid, for counting phrases from —
-        // before the energy adds a drop the arrangement missed, which is a
-        // place a section starts but not one a phrase is counted from.
-        let sections: Vec<u32> = candidates.iter().map(|candidate| candidate.time_ms).collect();
-
-        // The main drop and the main break by how much each bar plays, read
-        // off the picture the collection keeps — see `energy` — and the drum
-        // stem's where there is one. No picture, no measurement: the first
-        // section named each, as before.
-        let shape = bands
-            .map(|bands| {
-                booth_cli::analysis::energy::read(bands, drums, &beats)
-                    .arranged_as(arranged_for(track))
-            })
-            .unwrap_or_default();
-        cues::mark_the_main_ones(&mut candidates, &beats, &shape);
-        let main = |kind: Kind| {
-            candidates
-                .iter()
-                .find(|candidate| candidate.main && candidate.reason == Reason::Section(kind))
-                .map(|candidate| candidate.time_ms)
-        };
-        let (main_drop, main_break) = (main(Kind::Chorus), main(Kind::Down));
-        let drops = drop_spans(track, &beats, &shape);
-
-        let words = crate::library::words_of(track);
-        let sounds = track.sounds.clone();
-        let start = track
-            .cues
-            .iter()
-            .find(|cue| cue.letter == 0)
-            .map(|cue| cue.time_ms)
-            .or_else(|| beats.first().copied())
-            .unwrap_or(0);
-        let hook = Hook { drops: &drops, main_drop, main_break, start };
-        let (moments, chosen) =
-            cued_airings(words.moments(), &words, &beats, &sounds, &sections, &hook);
-        for moment in &moments {
-            let mut candidate = cues::from_moment(moment);
-            // From where the stem has the line's singing start, not from the
-            // time its lyric gave it, which inside a verse is an estimate.
-            let begins = heard_start(moment.time_ms, &words, &sounds);
-            candidate.time_ms = match moment.kind {
-                // A marker is for reading the words where they are sung, so it
-                // stays on the beat before them. A button is for pressing on
-                // the one, so it climbs the ladder — see `place`.
-                MomentKind::Return | MomentKind::Comeback => snap_back(&beats, begins),
-                _ => booth_cli::analysis::place::place(begins, &beats, &sounds).time_ms,
-            };
-            candidates.push(candidate);
-        }
-        // And the room between the words: the longest stretch with nothing
-        // sung, for laying another record's vocal over. Only a track whose
-        // words have been read knows where its singing is.
-        if let Some(stretch) = cues::instrumental_stretch(&beats, &sounds) {
-            candidates.push(stretch);
-        }
-
+        let work = cue_work(track, bands, drums);
         let before = track.cues.clone();
         let name = format!("{} \u{2014} {}", track.artist, track.display_title());
         let lines = track.lyrics.len();
 
-        // Where the sound stops, read off the picture — see
-        // `energy::sound_ends` — and with no picture, where the file does.
-        let end = bands.and_then(booth_cli::analysis::energy::sound_ends).or_else(|| {
-            self.library
-                .get(id)
-                .map(|track| (track.duration_secs * 1000.0) as u32)
-                .filter(|end| *end > 0)
-        });
-        let (assembled, reasons) = cues::assemble_with_reasons(start, end, &beats, candidates);
-        let placed = crate::job::cue_marks(&assembled);
+        let (assembled, reasons) =
+            cues::assemble_with_reasons(work.start, work.end, &work.beats, work.candidates.clone());
+        let mut placed = crate::job::cue_marks(&assembled);
+        let by_ruleset = self.by_the_ruleset(&work, &placed);
+        let CueWork { beats, words, sounds, chosen, .. } = work;
+        // What the words decided is Booth's own rules' business: under another
+        // ruleset the account is of that one, and not of a hook it never
+        // looked for.
+        let decided = match by_ruleset {
+            Some((cues, said)) => {
+                placed = cues;
+                said
+            }
+            None => {
+                let mut decided = the_cue_points(&placed, &reasons, &beats, &words);
+                decided.extend(what_the_words_decided(
+                    &words, &before, &placed, &beats, &sounds, &chosen,
+                ));
+                decided
+            }
+        };
         let hot = placed.iter().filter(|cue| cue.letter != 0).count();
-        let mut decided = the_cue_points(&placed, &reasons, &beats, &words);
-        decided.extend(what_the_words_decided(&words, &before, &placed, &beats, &sounds, &chosen));
         crate::info!("cueing #{id} {name} from {}", plural(lines, "line"));
         for line in &decided {
             crate::info!("  {line}");
@@ -5161,6 +5094,7 @@ impl App {
                     if let Some(track) = self.library.get_mut(analyzed.id) {
                         take_analysis(track, &analyzed);
                     }
+                    self.recue_analyzed(analyzed.id, &analyzed.bands);
                     self.hear_genre(
                         analyzed.id,
                         &analyzed.genre,
@@ -13675,6 +13609,10 @@ impl App {
                     });
 
                     ui.add_space(14.0);
+                    pane_label(ui, "Hot cues");
+                    changed |= self.ruleset_settings(ui);
+
+                    ui.add_space(14.0);
                     pane_label(ui, "Music from elsewhere");
                     for policy in OnExternal::ALL {
                         if ui
@@ -14601,6 +14539,7 @@ impl App {
             self.settings = false;
             // So the next opening lists what is plugged in then.
             self.inputs = None;
+            self.ruleset_previews.clear();
         }
     }
 
@@ -16957,6 +16896,117 @@ fn drop_spans(
         .iter()
         .filter_map(|run| Some((at(run.from)?, at(run.to).unwrap_or(u32::MAX))))
         .collect()
+}
+
+/// What there is to cue a track from, worked out once whichever rules it is
+/// then cued by.
+struct CueWork {
+    /// The memory cue a player parks on.
+    start: u32,
+    end: Option<u32>,
+    beats: Vec<u32>,
+    /// Every moment worth a cue, each line's button on its best airing.
+    candidates: Vec<booth_cli::analysis::cues::Candidate>,
+    words: booth_cli::transcribe::Transcript,
+    sounds: Vec<(u32, u32)>,
+    chosen: Vec<Chosen>,
+}
+
+/// The drum stem's picture, where the kit has been drawn: it finds the breaks
+/// the mix hides. Not drawn here if it is missing — the mix alone is what the
+/// cues read before there were stems.
+fn drum_picture(track: &Track) -> Option<Vec<u8>> {
+    let stem = track.stems.drums.clone()?;
+    let id = crate::library::companion_id(track.id, crate::library::Role::Drums);
+    crate::library::cached_waveform(id, &[stem])
+}
+
+/// Everything known about a track that a cue could be set from: the sections,
+/// the main drop and break, the lines, and the room between them.
+fn cue_work(track: &Track, bands: Option<&[u8]>, drums: Option<&[u8]>) -> CueWork {
+    use booth_cli::analysis::cues::{self, Candidate, Reason};
+    use booth_cli::analysis::structure::Kind;
+    use booth_cli::transcribe::MomentKind;
+
+    let beats = beat_times(track);
+    let mut candidates: Vec<Candidate> = track
+        .phrases
+        .iter()
+        .filter_map(|phrase| {
+            let kind = Kind::from_label(&phrase.kind)?;
+            Some(Candidate {
+                // How long it runs, so that a two-bar break is not taken
+                // for the record's break — see `cues::the_break`.
+                bars: crate::wave::bars_of(phrase, &beats)
+                    .and_then(|bars| u16::try_from(bars).ok()),
+                ..Candidate::new(snap_to(&beats, phrase.start_ms, 4), Reason::Section(kind))
+            })
+        })
+        .collect();
+
+    // Where the sections start, on the grid, for counting phrases from —
+    // before the energy adds a drop the arrangement missed, which is a
+    // place a section starts but not one a phrase is counted from.
+    let sections: Vec<u32> = candidates.iter().map(|candidate| candidate.time_ms).collect();
+
+    // The main drop and the main break by how much each bar plays, read
+    // off the picture the collection keeps — see `energy` — and the drum
+    // stem's where there is one. No picture, no measurement: the first
+    // section named each, as before.
+    let shape = bands
+        .map(|bands| {
+            booth_cli::analysis::energy::read(bands, drums, &beats).arranged_as(arranged_for(track))
+        })
+        .unwrap_or_default();
+    cues::mark_the_main_ones(&mut candidates, &beats, &shape);
+    let main = |kind: Kind| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.main && candidate.reason == Reason::Section(kind))
+            .map(|candidate| candidate.time_ms)
+    };
+    let (main_drop, main_break) = (main(Kind::Chorus), main(Kind::Down));
+    let drops = drop_spans(track, &beats, &shape);
+
+    let words = crate::library::words_of(track);
+    let sounds = track.sounds.clone();
+    let start = track
+        .cues
+        .iter()
+        .find(|cue| cue.letter == 0)
+        .map(|cue| cue.time_ms)
+        .or_else(|| beats.first().copied())
+        .unwrap_or(0);
+    let hook = Hook { drops: &drops, main_drop, main_break, start };
+    let (moments, chosen) =
+        cued_airings(words.moments(), &words, &beats, &sounds, &sections, &hook);
+    for moment in &moments {
+        let mut candidate = cues::from_moment(moment);
+        // From where the stem has the line's singing start, not from the
+        // time its lyric gave it, which inside a verse is an estimate.
+        let begins = heard_start(moment.time_ms, &words, &sounds);
+        candidate.time_ms = match moment.kind {
+            // A marker is for reading the words where they are sung, so it
+            // stays on the beat before them. A button is for pressing on
+            // the one, so it climbs the ladder — see `place`.
+            MomentKind::Return | MomentKind::Comeback => snap_back(&beats, begins),
+            _ => booth_cli::analysis::place::place(begins, &beats, &sounds).time_ms,
+        };
+        candidates.push(candidate);
+    }
+    // And the room between the words: the longest stretch with nothing
+    // sung, for laying another record's vocal over. Only a track whose
+    // words have been read knows where its singing is.
+    if let Some(stretch) = cues::instrumental_stretch(&beats, &sounds) {
+        candidates.push(stretch);
+    }
+
+    // Where the sound stops, read off the picture — see
+    // `energy::sound_ends` — and with no picture, where the file does.
+    let end = bands
+        .and_then(booth_cli::analysis::energy::sound_ends)
+        .or_else(|| Some((track.duration_secs * 1000.0) as u32).filter(|end| *end > 0));
+    CueWork { start, end, beats, candidates, words, sounds, chosen }
 }
 
 /// What deciding the lines' buttons needs to know about the record.
@@ -21150,6 +21200,130 @@ mod tests {
                 assert_eq!(marks.first(), Some(&"Start"));
                 assert!(marks.contains(&"Drop 1 \u{b7} 16 bars"), "{marks:?}");
                 assert_eq!(marks.last(), Some(&"End"), "{marks:?}");
+            }
+
+            /// A record of eight-bar sections, sixteen seconds each.
+            fn arranged(name: &str, kinds: &[&str]) -> (App, u32) {
+                let (mut app, id) = sung(name, &[]);
+                let track = app.library.get_mut(id).unwrap();
+                track.phrases = (0u32..)
+                    .zip(kinds)
+                    .map(|(i, kind)| Phrase {
+                        start_ms: i * 16_000,
+                        end_ms: (i + 1) * 16_000,
+                        kind: kind.to_string(),
+                    })
+                    .collect();
+                (app, id)
+            }
+
+            fn hot(app: &App, id: u32) -> Vec<(String, u32, Option<u32>)> {
+                let cues = &app.library.get(id).unwrap().cues;
+                let hot = cues.iter().filter(|cue| cue.letter != 0);
+                hot.map(|cue| (cue.name(), cue.time_ms / 1000, cue.loop_end_ms.map(|e| e / 1000)))
+                    .collect()
+            }
+
+            fn markers(app: &App, id: u32) -> Vec<(u32, String)> {
+                let cues = &app.library.get(id).unwrap().cues;
+                let marks = cues.iter().filter(|cue| cue.letter == 0);
+                marks.map(|cue| (cue.time_ms, cue.label.clone())).collect()
+            }
+
+            const SONG: [&str; 6] = ["intro", "build", "drop", "break", "drop", "outro"];
+
+            #[test]
+            fn a_chosen_ruleset_sets_the_hot_cues_and_leaves_the_markers_as_they_were() {
+                let (mut app, id) = arranged("ruleset", &SONG);
+                app.auto_cue_from(id, None, None);
+                let (own, marks) = (hot(&app, id), markers(&app, id));
+
+                app.config.cue_rules.chosen = "Phrases, from both ends".into();
+                assert_eq!(hot(&app, id), own, "choosing one moves nothing by itself");
+                assert_eq!(app.auto_cue_from(id, None, None), 4);
+                assert_eq!(
+                    hot(&app, id),
+                    [
+                        ("A".into(), 16, Some(20)),
+                        ("B".into(), 32, None),
+                        ("G".into(), 48, None),
+                        ("H".into(), 64, Some(68)),
+                    ]
+                );
+                assert_eq!(markers(&app, id), marks);
+                let said = &app.library.get(id).unwrap().words_decided;
+                assert!(said[0].contains("Phrases, from both ends"), "{said:?}");
+                assert!(said.iter().any(|line| line.starts_with("C:  \u{2014}")), "{said:?}");
+
+                app.config.cue_rules.chosen.clear();
+                app.auto_cue_from(id, None, None);
+                assert_eq!(hot(&app, id), own, "and Booth's own are there to go back to");
+            }
+
+            #[test]
+            fn a_track_just_analysed_takes_the_ruleset_without_counting_as_cued_from_its_words() {
+                let (mut app, id) = arranged("ruleset-analysed", &SONG);
+                app.auto_cue_from(id, None, None);
+                app.library.get_mut(id).unwrap().words_decided.clear();
+                let own = hot(&app, id);
+                app.recue_analyzed(id, &[]);
+                assert_eq!(hot(&app, id), own, "Booth's own rules are the analyser's already");
+
+                app.config.cue_rules.chosen = "Phrases, in order".into();
+                app.library.get_mut(id).unwrap().from_rekordbox.cues = true;
+                app.recue_analyzed(id, &[]);
+                assert_eq!(hot(&app, id), own, "cues out of rekordbox are kept");
+
+                app.library.get_mut(id).unwrap().from_rekordbox.cues = false;
+                app.recue_analyzed(id, &[]);
+                let letters: Vec<String> = hot(&app, id).into_iter().map(|cue| cue.0).collect();
+                assert_eq!(letters, ["A", "B", "C", "D"]);
+                assert!(!cued_from_words(app.library.get(id).unwrap()));
+            }
+
+            #[test]
+            fn a_ruleset_can_be_written_in_settings_and_chosen() {
+                use egui_kittest::kittest::{NodeT, Queryable};
+                let (mut app, id) = arranged("ruleset-written", &SONG);
+                app.selected = Some(id);
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(700.0, 2600.0))
+                    .build_ui_state(
+                        |ui, app: &mut App| {
+                            app.ruleset_settings(ui);
+                        },
+                        app,
+                    );
+                harness.run();
+                harness.get_by_label_contains("A: the hook");
+                harness.get_by_label("Add a ruleset\u{2026}").click_accesskit();
+                harness.run();
+                assert!(harness.get_by_label("Save ruleset").accesskit_node().is_disabled());
+
+                let boxes = harness.query_all_by_role(egui::accesskit::Role::TextInput);
+                boxes.last().unwrap().focus();
+                harness.run();
+                harness.event(egui::Event::Text("Drops".into()));
+                harness.run();
+                harness.get_by_role(egui::accesskit::Role::MultilineTextInput).focus();
+                harness.run();
+                harness
+                    .event(egui::Event::Text("A to C on each drop, unless it is raining".into()));
+                harness.run();
+                // What it was read as, what it wasn't, and what it would do.
+                harness.get_by_label_contains("A, B and C: each drop");
+                harness.get_by_label_contains("\u{201c}unless raining\u{201d}");
+                harness.get_by_label_contains("A 0:32 drop");
+                harness.get_by_label("Save ruleset").click_accesskit();
+                harness.run();
+                assert_eq!(harness.state().config.cue_rules.written.len(), 1);
+                assert_eq!(harness.state().config.cue_rules.in_force(), None, "saved, not chosen");
+
+                harness.get_by_label("Drops").click_accesskit();
+                harness.run();
+                let app = harness.state_mut();
+                app.auto_cue_from(id, None, None);
+                assert_eq!(hot(app, id), [("A".into(), 32, None), ("B".into(), 64, None)]);
             }
 
             #[test]

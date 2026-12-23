@@ -647,6 +647,73 @@ pub struct Config {
     /// [`crate::job::Queue::workers`].
     #[serde(default)]
     pub workers: crate::telemetry::Workers,
+    /// What the hot cues are chosen by.
+    #[serde(default)]
+    pub cue_rules: CueRules,
+}
+
+/// A ruleset for the hot cues: its name, and the English it is read from.
+///
+/// The English is what is kept, not what it was read as, so that there is one
+/// thing to show, to edit and to go by, and no second copy to disagree with it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CueRuleset {
+    pub name: String,
+    pub text: String,
+}
+
+/// Which ruleset the hot cues are chosen by, and the ones somebody has written.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CueRules {
+    /// By name. Empty for Booth's own, and a name nothing has any more is
+    /// Booth's own too.
+    pub chosen: String,
+    pub written: Vec<CueRuleset>,
+}
+
+impl CueRules {
+    /// Every ruleset besides Booth's own, and whether it is one somebody wrote.
+    pub fn all(&self) -> Vec<(CueRuleset, bool)> {
+        let built_in = booth_cli::analysis::ruleset::BUILT_IN
+            .iter()
+            .map(|&(name, text)| (CueRuleset { name: name.into(), text: text.into() }, false));
+        built_in.chain(self.written.iter().cloned().map(|set| (set, true))).collect()
+    }
+
+    /// The ruleset the hot cues are chosen by, or `None` for Booth's own.
+    pub fn in_force(&self) -> Option<CueRuleset> {
+        self.all().into_iter().map(|(set, _)| set).find(|set| set.name == self.chosen)
+    }
+
+    /// Whether `name` is a ruleset's already, other than the one called `was`.
+    pub fn taken(&self, name: &str, was: Option<&str>) -> bool {
+        let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+        same(booth_cli::analysis::ruleset::BOOTHS_OWN)
+            || self.all().iter().any(|(set, _)| Some(set.name.as_str()) != was && same(&set.name))
+    }
+
+    /// Keep a ruleset, in the place of the one called `was` where there is one.
+    /// Renaming the one in force leaves it in force.
+    pub fn keep(&mut self, set: CueRuleset, was: Option<&str>) {
+        match self.written.iter_mut().find(|have| Some(have.name.as_str()) == was) {
+            Some(have) => {
+                if self.chosen == have.name {
+                    self.chosen = set.name.clone();
+                }
+                *have = set;
+            }
+            None => self.written.push(set),
+        }
+    }
+
+    /// Forget a ruleset. Where it was the one in force, Booth's own are again.
+    pub fn remove(&mut self, name: &str) {
+        self.written.retain(|set| set.name != name);
+        if self.chosen == name {
+            self.chosen.clear();
+        }
+    }
 }
 
 /// What to run when nothing says otherwise: whisper.cpp's own binary name, as
@@ -1003,6 +1070,7 @@ impl Default for Config {
             genre: Genre::default(),
             lyrics: Lyrics::default(),
             workers: crate::telemetry::Workers::default(),
+            cue_rules: CueRules::default(),
         }
     }
 }
@@ -1450,10 +1518,33 @@ mod tests {
         config.stem_quality = Quality::Standard;
         config.separator = Separator::Roformer;
         config.sort = crate::rows::Sort { column: crate::rows::Column::Bpm, descending: true };
+        config
+            .cue_rules
+            .keep(CueRuleset { name: "Mine".into(), text: "A on the first drop".into() }, None);
+        config.cue_rules.chosen = "Mine".into();
         config.save(&path).unwrap();
 
         assert_eq!(Config::load(&path), config);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_ruleset_renamed_stays_in_force_and_one_removed_hands_back_to_booths_own() {
+        let set = |name: &str| CueRuleset { name: name.into(), text: "A on the hook".into() };
+        let mut rules = CueRules::default();
+        assert_eq!(rules.in_force(), None, "Booth's own until something else is chosen");
+        rules.keep(set("Mine"), None);
+        rules.chosen = "Mine".into();
+        rules.keep(set("Ours"), Some("Mine"));
+        assert_eq!(rules.in_force(), Some(set("Ours")));
+        assert_eq!(rules.written.len(), 1);
+        assert!(rules.taken("ours", None) && !rules.taken("Ours", Some("Ours")));
+        assert!(rules.taken("phrases, in order", None), "nor may one take a built-in's name");
+        rules.remove("Ours");
+        assert_eq!(rules.in_force(), None);
+        // A name nothing has, in a file edited by hand.
+        rules.chosen = "Gone".into();
+        assert_eq!(rules.in_force(), None);
     }
 
     #[test]

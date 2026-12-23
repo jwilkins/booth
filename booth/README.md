@@ -288,6 +288,15 @@ other, say. A suggestion is a button; nothing changes until it is pressed. The
 numbers stay on the computer, in `performance.json` beside the settings, and
 **Copy as text** is the only way they leave it.
 
+**The rules the hot cues are chosen by can be changed**, in Settings under Hot
+cues. Booth's own are the default. Two others come with it, both one cue a
+phrase, and any number can be written in plain English: "A on the main drop. H
+is a 4 bar loop on the last phrase. Fill the rest with phrases, but skip the
+intro." Under each, Booth says how it read it, which words it didn't
+understand, and where the buttons would go on the selected track. Choosing one
+moves no cues until a track is next cued or analysed. The whole of it is section
+13 of [`docs/cue-rules.md`](../docs/cue-rules.md).
+
 **Hold shift and every verb on the batch strip turns round**: Analyse becomes
 Re-analyse, Identify becomes Re-identify, Stems becomes Re-stem, and Quick cues
 and Precise cues count every track showing, each acting on everything showing
