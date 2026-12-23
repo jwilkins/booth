@@ -38,13 +38,31 @@ pub fn copy_for_stem(source: &Path, dest: &Path, stem: Stem) -> Result<()> {
     match (from, to) {
         // Same format: copy the whole tag, so genre, composer, comments and
         // anything else the user curated comes along too.
-        (Some(Codec::Flac), Codec::Flac) => copy_vorbis(source, dest, stem),
+        (Some(Codec::Flac), Codec::Flac) => copy_vorbis(source, dest, Some(stem)),
         (Some(Codec::Mp3), Codec::Mp3) => copy_id3(source, dest, stem),
         // Crossing formats, or coming from a wav with no tags at all. Only the
         // fields with an agreed meaning in both dialects can survive.
         _ => copy_known_fields(source, dest, stem),
     }
     .with_context(|| format!("copying tags from {} to {}", source.display(), dest.display()))
+}
+
+/// Copy the tags of `source` onto `dest`, a flac of the same audio at another
+/// level. `stem` is which part of a kit it is, where it is one.
+///
+/// Everything but the ReplayGain, which was the gain for the level the audio
+/// had before. The title is left as it is: this is the same recording, and a
+/// stem already says which one it is.
+pub fn copy_for_levelled(source: &Path, dest: &Path, stem: Option<Stem>) -> Result<()> {
+    if Codec::from_path(source) == Some(Codec::Flac) {
+        return copy_vorbis(source, dest, None);
+    }
+    let metadata = read_metadata(source)?;
+    write_tags(dest, &metadata, OnExisting::Overwrite, None)?;
+    match stem {
+        Some(stem) => finish_stem(dest, stem),
+        None => Ok(()),
+    }
 }
 
 /// True for the tag names ReplayGain uses, in either dialect.
@@ -59,7 +77,9 @@ fn stem_title(original: Option<&str>, stem: Stem) -> Option<String> {
 
 // -- same-format copies ----------------------------------------------------
 
-fn copy_vorbis(source: &Path, dest: &Path, stem: Stem) -> Result<()> {
+/// `stem` is given when the copy is a part newly cut from `source`, which has
+/// to say so in its title. Without it every tag is carried as it stands.
+fn copy_vorbis(source: &Path, dest: &Path, stem: Option<Stem>) -> Result<()> {
     let src = metaflac::Tag::read_from_path(source)?;
     let mut dst = metaflac::Tag::read_from_path(dest)?;
 
@@ -83,10 +103,12 @@ fn copy_vorbis(source: &Path, dest: &Path, stem: Stem) -> Result<()> {
                 out.comments.insert(key.clone(), values.clone());
             }
         }
-        if let Some(title) = stem_title(original_title.as_deref(), stem) {
-            out.set("TITLE", vec![title]);
+        if let Some(stem) = stem {
+            if let Some(title) = stem_title(original_title.as_deref(), stem) {
+                out.set("TITLE", vec![title]);
+            }
+            out.set(STEM_KEY, vec![stem.name().to_string()]);
         }
-        out.set(STEM_KEY, vec![stem.name().to_string()]);
     }
 
     // Cover art belongs to the release, so it applies to the stems too. Clear

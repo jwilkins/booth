@@ -31,9 +31,9 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "booth/src/job.rs",
         "tag::write_tags(",
-        3,
+        2,
         "Job::Retag writing what was queued (see to_retag.push below), and the names copied \
-         onto the new file a levelling or a conversion makes — the original is not written",
+         onto the new file a conversion makes — the original is not written",
     ),
     (
         "booth/src/job.rs",
@@ -42,10 +42,17 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "Job::WriteTags, started only by the inspector's \"Write these into the file\"",
     ),
     (
-        "booth/src/job.rs",
+        "booth/src/level.rs",
         "replaygain::{write_tags",
         1,
-        "ReplayGain from Level tracks, a job somebody starts, with levelling off by default",
+        "ReplayGain from Normalize volume, on the track and its stems, a job somebody starts, with levelling off by default",
+    ),
+    (
+        "booth/src/level.rs",
+        "copy::copy_for_levelled(",
+        1,
+        "the tags carried onto a copy Normalize volume is writing, before it is put in place — \
+         the original is not written",
     ),
     // Where each of those jobs is started.
     (
@@ -54,7 +61,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         "the inspector's tag sheet, once \"Write these into the file\" is pressed",
     ),
-    ("booth/src/app.rs", "Job::Normalize { tracks:", 1, "level_tracks, from Level tracks"),
+    ("booth/src/app.rs", "Job::Normalize { tracks:", 1, "level_tracks, from Normalize volume"),
     (
         "booth/src/app.rs",
         "start(Job::Retag(",
@@ -111,6 +118,7 @@ const ROADS: &[&str] = &[
     "every::write(",
     "replaygain::{write_tags",
     "replaygain::write_tags(",
+    "copy::copy_for_levelled(",
     "write_to_path(",
     "Job::WriteTags { id:",
     "Job::Normalize { tracks:",

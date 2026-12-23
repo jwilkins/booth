@@ -24,6 +24,12 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "App::rename_files: the file and the lyrics filed beside it, reached only from an \
          inbox Rename answered yes or a ticked row in the collection check",
     ),
+    (
+        "booth/src/level.rs",
+        1,
+        "a copy Normalize volume made, from its half-written name: onto a name nothing had, or \
+         over the copy an earlier run of it made",
+    ),
     ("booth/src/library.rs", 1, "library.json, written beside itself and renamed over"),
     ("booth/src/review.rs", 2, "review.json: the same save, and an unreadable one kept aside"),
     ("booth/src/log.rs", 1, "Booth's own log, rolled over"),
