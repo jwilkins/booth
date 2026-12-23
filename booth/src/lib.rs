@@ -34,6 +34,7 @@ pub mod query;
 pub mod recorder;
 pub mod review;
 pub mod rows;
+pub mod said;
 pub mod saving;
 pub mod storage;
 pub mod sync;
