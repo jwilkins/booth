@@ -1162,6 +1162,10 @@ against minutes a track:
   file's words are kept, and each line starts where the first of its words
   that was heard starts.
 
+Neither touches a cue you set: one placed, moved, named, coloured or looped by
+hand, saved on a player, or brought from rekordbox stays as it is, and the new
+ones go in round it. Finding lyrics on its own changes no cues at all.
+
 Both then cue by the same rules; the only difference is where each line's time
 comes from. Precise, once it has looked for a lyric file, is three steps, and
 the third is where Quick starts:

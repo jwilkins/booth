@@ -173,6 +173,7 @@ fn a_folder_of_music_becomes_a_drive_a_player_can_read() {
         label: "drop".into(),
         color: [226, 160, 63],
         loop_end_ms: None,
+        yours: false,
     });
     let plan = sync::plan(&collection, &collection.drives[0]);
     assert!(plan.add.is_empty(), "the file is already there");
@@ -448,6 +449,7 @@ fn booth_analyze(
             label: cue.comment.clone().unwrap_or_default(),
             color: [226, 160, 63],
             loop_end_ms: None,
+            yours: false,
         })
         .collect();
     let phrases = analysis

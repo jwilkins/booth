@@ -583,11 +583,12 @@ pub struct Askable {
 /// something different once the server has answered — hit or miss.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
-    /// Asked for on its own, or inside Precise Cues from Words on a track
-    /// whose stem is still to be rendered, where the separation carries what
-    /// follows. Words that come back are taken and cued from; a miss is
-    /// counted and nothing more.
+    /// Asked for on its own. Words that come back are taken and the cues are
+    /// left as they are; a miss is counted and nothing more.
     Nothing,
+    /// Inside Precise Cues from Words on a track whose stem is still to be
+    /// rendered: the separation carries what follows, and cues it.
+    Render,
     /// Quick Cues from Lyrics File: the track is cued once the answer is in,
     /// from the server's words where they are taken and from whatever words it
     /// already has where they are not. See docs/cue-rules.md 1.1.
@@ -1222,6 +1223,7 @@ pub fn cue_marks(cues: &[booth_cli::export::Cue]) -> Vec<CueMark> {
                 .map(|rgb| [rgb.r, rgb.g, rgb.b])
                 .unwrap_or_else(|| cue_color(cue.hot_cue)),
             loop_end_ms: loop_end(cue),
+            yours: false,
         })
         .collect()
 }

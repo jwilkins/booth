@@ -101,6 +101,7 @@ impl Wanted {
                     label: cue.label.clone(),
                     color: crate::job::cue_color(cue.letter),
                     loop_end_ms: cue.loop_end_ms,
+                    yours: true,
                 })
                 .collect(),
             tags,
@@ -962,6 +963,8 @@ pub fn settle(library: &mut Library, gap: Gap, path: &Path) -> Option<u32> {
             // eight cues again.
             if track.cues.is_empty() && !wanted.cues.is_empty() {
                 track.cues = wanted.cues.clone();
+                // Set by a list from before it was kept whose they were, too.
+                track.cues.iter_mut().for_each(|cue| cue.yours = true);
                 track.from_rekordbox.cues = true;
             }
             for tag in &wanted.tags {
@@ -1157,6 +1160,7 @@ mod tests {
                 label: "drop".into(),
                 color: [0, 0, 0],
                 loop_end_ms: None,
+                yours: false,
             }],
             tags: vec!["5\u{2605}".into()],
             was: "/v4/catalog/tracks/1/".into(),

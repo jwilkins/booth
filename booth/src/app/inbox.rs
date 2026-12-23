@@ -91,7 +91,7 @@ impl App {
             .words
             .iter()
             .filter(|w| known(&w.id))
-            .map(|w| Wondering { id: w.id, found: w.found() })
+            .map(|w| Wondering { id: w.id, found: w.found(), cueing: w.cueing })
             .collect();
         self.unlike = saved.namings.iter().filter(|r| known(&r.id)).map(|r| r.retag()).collect();
         self.later = saved.later.into_iter().filter(|(_, id)| known(id)).collect();
@@ -112,7 +112,7 @@ impl App {
             words: self
                 .wondering
                 .iter()
-                .map(|w| review::SavedWords::from_found(w.id, &w.found))
+                .map(|w| review::SavedWords::from_found(w.id, &w.found, w.cueing))
                 .collect(),
             namings: self.unlike.iter().map(review::SavedRetag::from_retag).collect(),
             later: self.later.clone(),
@@ -301,11 +301,17 @@ impl App {
                 let wondering = self.wondering.remove(at);
                 match reply {
                     Reply::No => crate::info!("#{id}: the found words were not this record"),
-                    Reply::Yes | Reply::Path => {
-                        self.pending.push(Pending::TakeFoundWords(id, Box::new(wondering.found)))
-                    }
+                    Reply::Yes | Reply::Path => self.pending.push(Pending::TakeFoundWords {
+                        id,
+                        found: Box::new(wondering.found),
+                        cueing: wondering.cueing,
+                    }),
                     Reply::Edit => {
-                        self.pending.push(Pending::TakeFoundWords(id, Box::new(wondering.found)));
+                        self.pending.push(Pending::TakeFoundWords {
+                            id,
+                            found: Box::new(wondering.found),
+                            cueing: wondering.cueing,
+                        });
                         self.pending.push(Pending::EditWords(id));
                     }
                 }
@@ -957,7 +963,13 @@ impl App {
                 };
                 let mut take = choice::Line::change(
                     "These are the words",
-                    "Return. The track takes these words.",
+                    match w.cueing {
+                        true => {
+                            "Return. The track takes these words and is cued from them. Cues \
+                             you set stay."
+                        }
+                        false => "Return. The track takes these words. Its cues stay as they are.",
+                    },
                 )
                 .diff("artist", &artist, &found.artist)
                 .diff("title", &title, &found.title)

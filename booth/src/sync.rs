@@ -1255,6 +1255,7 @@ mod tests {
             label: "drop".into(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         let plan = plan(&library, &drive);
@@ -1596,6 +1597,7 @@ mod tests {
             label: "drop".into(),
             color: [1, 2, 3],
             loop_end_ms: None,
+            yours: false,
         });
         library.get_mut(id).unwrap().phrases.push(Phrase {
             start_ms: 0,
@@ -1635,6 +1637,7 @@ mod tests {
             label: "roll".into(),
             color: [1, 2, 3],
             loop_end_ms: Some(13_875),
+            yours: false,
         });
         let written = prep(library.get(id).unwrap());
         assert_eq!(written.cues[0].kind, CueKind::Loop { end_ms: 13_875 });
@@ -1966,6 +1969,7 @@ mod tests {
             label: "drop".into(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         let plan = plan(&library, &drive);
