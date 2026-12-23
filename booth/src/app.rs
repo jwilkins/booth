@@ -677,7 +677,7 @@ fn listened(track: &Track) -> bool {
 /// Quick's button counts as done. Every pass writes down why it put each
 /// button where it did, so a track with none of that has not had one.
 fn cued_from_words(track: &Track) -> bool {
-    !track.words_decided.is_empty()
+    !track.words_decided.is_empty() && !track.words_uncued
 }
 
 /// A batch of separations that has been asked for but not yet paid for.
@@ -705,6 +705,9 @@ struct StemsAhead {
 struct Wondering {
     id: u32,
     found: booth_cli::tag::lyrics::Found,
+    /// Whether they were asked for to cue from, so that a yes cues the track
+    /// as well as taking the words.
+    cueing: bool,
 }
 
 /// A track's words, open for correcting by hand.
@@ -858,7 +861,11 @@ enum Pending {
         answer: crate::identify::GenreAnswer,
     },
     /// Take words a lyrics server offered, after somebody looked at them.
-    TakeFoundWords(u32, Box<booth_cli::tag::lyrics::Found>),
+    TakeFoundWords {
+        id: u32,
+        found: Box<booth_cli::tag::lyrics::Found>,
+        cueing: bool,
+    },
     /// Ask a lyrics server about a track, and do nothing else.
     LookUpWords(u32),
     /// Find words for a track: a lyric file beside it, else the server.
@@ -1570,6 +1577,7 @@ impl App {
                         ];
                         app.wondering.push(Wondering {
                             id: track.id,
+                            cueing: false,
                             found: booth_cli::tag::lyrics::Found {
                                 synced: booth_cli::transcribe::Transcript::default(),
                                 plain: lines.iter().map(|line| line.to_string()).collect(),
@@ -2994,6 +3002,10 @@ impl App {
         for id in &ids {
             self.remeasured.remove(id);
             self.re_enveloped.remove(id);
+            // Left over from a request that was cancelled, if it is there.
+            if let Some(track) = self.library.get_mut(*id) {
+                track.starting_over = false;
+            }
         }
         if self.selected.is_some_and(|selected| ids.contains(&selected)) {
             self.waveform = None;
@@ -3797,6 +3809,13 @@ impl App {
             }
         }
         self.analyze_tracks(&waiting);
+        // And the cues somebody set: this is the one way to start a track
+        // over. They go when the new ones land, so cancelling keeps them.
+        for id in &waiting {
+            if let Some(track) = self.library.get_mut(*id) {
+                track.starting_over = true;
+            }
+        }
     }
 
     /// Render stem kits for these tracks.
@@ -3915,7 +3934,8 @@ impl App {
         }
     }
 
-    /// Take the words in a lyric file beside a track, and cue from them.
+    /// Take the words in a lyric file beside a track. The cues are the
+    /// caller's to place.
     ///
     /// Returns whether they were taken; where they were not, it has said why.
     fn take_beside(&mut self, id: u32, file: &Path) -> bool {
@@ -4082,9 +4102,9 @@ impl App {
             // An unreadable or empty file has said so; the track is still cued,
             // from what it has, because that is what was asked for.
             if !self.take_beside(*id, file) {
-                self.auto_cue(*id);
                 missed += 1;
             }
+            self.auto_cue(*id);
         }
         for id in &unfound {
             self.auto_cue(*id);
@@ -4154,7 +4174,7 @@ impl App {
                     let then = match &stem {
                         Some(stem) => job::Then::Read(stem.clone()),
                         // The separation queued after the lookup reads it.
-                        None => job::Then::Nothing,
+                        None => job::Then::Render,
                     };
                     plan.asking.push(self.askable(track, then));
                     if stem.is_some() {
@@ -4209,7 +4229,10 @@ impl App {
             return !now.is_empty();
         }
         for (id, file) in &beside {
-            self.take_beside(*id, file);
+            // Cued from the file's times until the stem has been heard.
+            if self.take_beside(*id, file) {
+                self.auto_cue(*id);
+            }
         }
         // Before anything expensive is queued, so it is answered first: the
         // queue runs one job at a time, in order.
@@ -4247,7 +4270,7 @@ impl App {
         let taken = match verdict {
             // Taken without asking. The track was identified by its sound, or
             // what was written down agrees with what was heard — either way
-            // nothing here is a guess. Taking them cues from them.
+            // nothing here is a guess.
             Verdict::Keep => {
                 let took = self.take_found_words(id, &found);
                 if took {
@@ -4279,22 +4302,26 @@ impl App {
                     took
                 }
                 _ => {
-                    self.wondering.push(Wondering { id, found });
+                    let cueing = then != job::Then::Nothing;
+                    self.wondering.push(Wondering { id, found, cueing });
                     false
                 }
             },
             Verdict::No => false,
         };
         let instrumental = self.library.get(id).is_some_and(|track| track.instrumental);
+        // From the server's times for now, so that a recogniser that fails, or
+        // a render that takes the night, leaves a track cued meanwhile.
+        if taken && matches!(then, job::Then::Read(_) | job::Then::Render) {
+            self.auto_cue(id);
+        }
         match then {
             // Cued whatever came back: from the server's words where they were
-            // taken, which has happened above, and otherwise from the words it
-            // had. Words still being asked about re-cue it if agreed to.
+            // taken, and otherwise from the words it had. Words still being
+            // asked about re-cue it if agreed to.
             job::Then::Cue => {
-                if !taken || instrumental {
-                    self.auto_cue(id);
-                    answered.changed = true;
-                }
+                self.auto_cue(id);
+                answered.changed = true;
                 if !taken && verdict == Verdict::No {
                     answered.unfound = true;
                 }
@@ -4312,7 +4339,7 @@ impl App {
             // Asked for on its own and nothing came of it. Counted rather than
             // said one at a time, because a batch of white labels is a batch
             // of misses.
-            job::Then::Nothing => {
+            job::Then::Nothing | job::Then::Render => {
                 if verdict != Verdict::Keep {
                     answered.unanswered = true;
                 }
@@ -4321,7 +4348,11 @@ impl App {
         answered
     }
 
-    /// Take the words a lyrics server offered, and cue from them.
+    /// Take the words a lyrics server offered.
+    ///
+    /// Only the words. This used to place the cues again as well, which on a
+    /// button that says it finds lyrics threw away cues nobody had mentioned:
+    /// whoever asked for cues places them once this returns.
     ///
     /// The synced lyric where there is one, because a line with a time on it
     /// is a cue; otherwise the plain text, which is still worth having for the
@@ -4381,6 +4412,7 @@ impl App {
         // Timed against another pressing, so not placed against this one
         // until the recogniser has heard where they are sung.
         track.lyrics_aligned = !synced;
+        track.words_uncued = true;
 
         crate::info!(
             "#{id} took {} from a lyrics server{}",
@@ -4391,8 +4423,6 @@ impl App {
                 _ => "",
             }
         );
-        self.auto_cue(id);
-        self.prep_changed(id);
         true
     }
 
@@ -4728,9 +4758,20 @@ impl App {
                 .map(|track| (track.duration_secs * 1000.0) as u32)
                 .filter(|end| *end > 0)
         });
-        let (assembled, reasons) = cues::assemble_with_reasons(start, end, &beats, candidates);
+        let (assembled, mut reasons) = cues::assemble_with_reasons(start, end, &beats, candidates);
         let placed = crate::job::cue_marks(&assembled);
-        let hot = placed.iter().filter(|cue| cue.letter != 0).count();
+        // The reasons are one to a button, so a button that gives way to one
+        // of somebody's own takes its reason with it.
+        let placed = {
+            let buttons: Vec<_> = placed.iter().filter(|cue| cue.letter != 0).cloned().collect();
+            let kept = crate::library::beside_yours(&before, placed, start);
+            let mut at = buttons.iter();
+            reasons.retain(|_| {
+                at.next().is_some_and(|button| kept.iter().any(|cue| !cue.yours && cue == button))
+            });
+            kept
+        };
+        let hot = placed.iter().filter(|cue| cue.letter != 0 && !cue.yours).count();
         let mut decided = the_cue_points(&placed, &reasons, &beats, &words);
         decided.extend(what_the_words_decided(&words, &before, &placed, &beats, &sounds, &chosen));
         crate::info!("cueing #{id} {name} from {}", plural(lines, "line"));
@@ -4744,6 +4785,7 @@ impl App {
             // went, so the account of why a track's cues are where they are
             // lasted until the next thing was logged.
             track.words_decided = decided;
+            track.words_uncued = false;
             // And what repeats in them, read the way the cues were. Kept from
             // before a lyric file's lines were read as lines, it would say one
             // thing in the panel under the cue analysis that says another,
@@ -7138,8 +7180,11 @@ fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) {
     if !kept.phrases {
         track.phrases = analyzed.phrases.clone();
     }
-    if !kept.cues {
+    if std::mem::take(&mut track.starting_over) {
         track.cues = analyzed.cues.clone();
+    } else if !kept.cues {
+        let start = analyzed.cues.iter().find(|cue| cue.letter == 0).map_or(0, |cue| cue.time_ms);
+        track.cues = crate::library::beside_yours(&track.cues, analyzed.cues.clone(), start);
     }
     track.loudness_lufs = analyzed.loudness_lufs;
     track.peak_dbtp = analyzed.peak_dbtp;
@@ -8270,11 +8315,11 @@ impl App {
                 .on_hover_text(match (again, chosen) {
                     (true, true) => {
                         "Grid, key, phrases and cues for the selected tracks again, \
-                         replacing what they have"
+                         replacing what they have, cues you set included"
                     }
                     (true, false) => {
                         "Grid, key, phrases and cues for everything showing again, \
-                         replacing what they have"
+                         replacing what they have, cues you set included"
                     }
                     (false, true) => {
                         "Grid, key, phrases and cues for the selected tracks that have none \
@@ -8359,13 +8404,13 @@ impl App {
                 .on_hover_text(match again {
                     true => {
                         "Quick Cues from Lyrics File, again: re-cue every track from a lyric \
-                         file's times, replacing the hot cues each has"
+                         file's times, replacing the cues Booth placed. Cues you set stay"
                     }
                     false => {
                         "Quick Cues from Lyrics File: cue the hook, the drops and the lines from \
                          the times a lyric file gives them \u{2014} one beside the track, or a \
-                         lyrics server's. Seconds a track; nothing is rendered or listened to. \
-                         Hold shift to re-cue tracks already cued"
+                         lyrics server's. Seconds a track. Replaces the cues Booth placed; \
+                         cues you set stay. Hold shift to re-cue tracks already cued"
                     }
                 })
                 .on_disabled_hover_text(match again {
@@ -8386,13 +8431,15 @@ impl App {
                 .on_hover_text(match again {
                     true => {
                         "Precise Cues from Words, again: listen to every track's vocal stem, \
-                         instrumentals included, and re-cue from when each word is sung"
+                         instrumentals included, and re-cue from when each word is sung. Cues \
+                         you set stay"
                     }
                     false => {
                         "Precise Cues from Words: listen to the vocal stem for when every word \
                          is sung, keep a lyric file's words where there is one, and cue from \
                          that \u{2014} rendering the stems first where there are none. Minutes \
-                         a track. Hold shift to listen again to tracks already listened to"
+                         a track. Cues you set stay. Hold shift to listen again to tracks \
+                         already listened to"
                     }
                 })
                 .on_disabled_hover_text(match again {
@@ -8420,9 +8467,9 @@ impl App {
             if ui
                 .add_enabled(idle && askable > 0, egui::Button::new(format!("Lyrics {askable}")))
                 .on_hover_text(
-                    "Ask a lyrics server for the words of these, under their artist and \
-                     title. No stems and no recogniser — what comes back is taken where \
-                     it is certain and put to you where it is not.",
+                    "Ask a lyrics server for the words of these, by artist and title. Words \
+                     it is sure of are taken and kept as an .lrc beside the file; anything \
+                     less waits in To review. Cues stay as they are.",
                 )
                 .on_disabled_hover_text(
                     "A lyrics server is asked by artist and title, and nothing showing has \
@@ -9047,7 +9094,8 @@ impl App {
             if offer(
                 ui,
                 if track.analyzed { "Re-analyse" } else { "Analyse" },
-                "Beats, key, phrases, cues and the waveform, measured again from the file.",
+                "Beats, key, phrases, cues and the waveform, measured from the file. Cues you \
+                 set stay.",
             ) {
                 self.pending.push(Pending::Analyze(track.id));
             }
@@ -9110,9 +9158,9 @@ impl App {
                     .clicked(),
                 (None, true) => button
                     .on_hover_text(
-                        "Ask a lyrics server for this track's words, under its artist and \
-                         title. No stem and no recogniser — seconds rather than minutes. \
-                         Words it is sure of are taken; anything less is put to you first.",
+                        "Ask a lyrics server for this track's words, by artist and title. \
+                         Words it is sure of are taken and kept as an .lrc beside the file; \
+                         anything less waits in To review. The cues stay as they are.",
                     )
                     .clicked(),
             };
@@ -9490,9 +9538,13 @@ impl App {
                     )
                     .on_hover_text(match cue {
                         Some(cue) => format!(
-                            "{} — {}{}{}",
+                            "{} — {}{}{}{}",
                             time_text(cue.time_ms),
                             if cue.label.is_empty() { "no name" } else { &cue.label },
+                            match cue.yours {
+                                true => "\nyours: Quick and Precise cues leave it alone",
+                                false => "",
+                            },
                             // Said only when there is more than one, so that a
                             // button acting on one of several says so rather
                             // than looking like it is the only one.
@@ -10100,8 +10152,8 @@ impl App {
                     })
                     .on_hover_text(
                         "Look for a lyric file next to the track — an .lrc or a .txt of the \
-                         same name — and failing that ask a lyrics server. Neither needs a \
-                         stem or a recogniser.",
+                         same name — and failing that ask a lyrics server, keeping what it \
+                         finds as an .lrc there. The cues stay as they are.",
                     )
                     .clicked()
                 {
@@ -10603,8 +10655,11 @@ impl App {
                 Pending::Identify(id) => self.identify_tracks(&[id], true),
                 Pending::Separate(id) => self.separate_tracks(&[id]),
                 Pending::SeparateMany { tracks, for_cues } => self.separate_for(&tracks, for_cues),
-                Pending::TakeFoundWords(id, found) => {
+                Pending::TakeFoundWords { id, found, cueing } => {
                     if self.take_found_words(id, &found) {
+                        if cueing {
+                            self.auto_cue(id);
+                        }
                         touched = true;
                         self.save_words_beside(id);
                     }
@@ -10897,6 +10952,9 @@ impl App {
                         if let Some(cue) =
                             which.find(&track.cues).and_then(|at| track.cues.get_mut(at))
                         {
+                            // The box says so on losing the pointer as well,
+                            // whether or not anything was typed in it.
+                            cue.yours |= cue.label != label;
                             cue.label = label;
                         }
                     }
@@ -10909,6 +10967,7 @@ impl App {
                             which.find(&track.cues).and_then(|at| track.cues.get_mut(at))
                         {
                             cue.color = color;
+                            cue.yours = true;
                         }
                     }
                     self.prep_changed(id);
@@ -11271,6 +11330,8 @@ impl App {
         let Some(cue) = track.cues.get(at) else { return };
         let renamed = renamed_for_the_words(cue, snapped, &track.lyrics, &track.sounds);
         let Some(cue) = track.cues.get_mut(at) else { return };
+        // Picked up and put down where it was is not a cue anybody moved.
+        cue.yours |= cue.time_ms != snapped;
         cue.move_to(snapped);
         if let Some(label) = renamed {
             crate::debug!("cue moved onto other words: {:?} -> {label:?}", cue.label);
@@ -11304,6 +11365,7 @@ impl App {
             return false;
         };
         cue.letter = into;
+        cue.yours = true;
         if into != 0 {
             cue.color = crate::job::cue_color(into);
         }
@@ -11372,6 +11434,7 @@ impl App {
             return false;
         };
         cue.loop_end_ms = end;
+        cue.yours = true;
         self.prep_changed(id);
         true
     }
@@ -11390,6 +11453,7 @@ impl App {
             Some(cue) => {
                 cue.time_ms = snapped;
                 cue.loop_end_ms = None;
+                cue.yours = true;
             }
             None => track.cues.push(crate::library::CueMark {
                 letter,
@@ -11397,6 +11461,7 @@ impl App {
                 label: String::new(),
                 color: [color.r(), color.g(), color.b()],
                 loop_end_ms: None,
+                yours: true,
             }),
         }
         track.cues.sort_by_key(|cue| (cue.letter, cue.time_ms));
@@ -15355,7 +15420,10 @@ impl App {
                             )
                             .fill(theme::amber()),
                         )
-                        .on_hover_text("Keeps these words and cues the track from them again.")
+                        .on_hover_text(
+                            "Keeps these words and cues the track from them again. Cues you \
+                             set stay.",
+                        )
                         .clicked()
                     {
                         save = true;
@@ -17163,12 +17231,18 @@ fn the_cue_points(
     use crate::library::BEATS_PER_BAR;
     use booth_cli::analysis::cues::Slot;
 
+    // One to each button this program placed, in order; somebody's own have
+    // none, and say so.
+    let mut reasons = reasons.iter();
     // A loop says so, "outro loop": G and H are on sections a DJ would
     // otherwise expect to jump to, not hold.
     let hot: Vec<(&crate::library::CueMark, String)> = placed
         .iter()
         .filter(|cue| cue.letter != 0)
-        .zip(reasons.iter().map(|reason| reason.label()))
+        .map(|cue| match cue.yours {
+            true => (cue, "yours"),
+            false => (cue, reasons.next().map_or("cue", |reason| reason.label())),
+        })
         .map(|(cue, kind)| match cue.loop_end_ms {
             Some(_) => (cue, format!("{kind} loop")),
             None => (cue, kind.to_string()),
@@ -18093,7 +18167,12 @@ mod tests {
         /// A window on an empty collection, writing to a scratch directory so a
         /// save cannot land on the collection of whoever runs the tests.
         fn app(name: &str) -> App {
-            let dir = std::env::temp_dir().join(format!("booth-ui-{name}-{}", std::process::id()));
+            // Counted, because tests run side by side and a name used by two
+            // of them had one deleting the folder the other was writing in.
+            static WINDOWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let nth = WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("booth-ui-{name}-{}-{nth}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             App::assemble(
@@ -19810,6 +19889,7 @@ mod tests {
                     label: label.to_string(),
                     color: [0; 3],
                     loop_end_ms: None,
+                    yours: false,
                 }
             }
 
@@ -19954,6 +20034,7 @@ mod tests {
                     label: "drop".into(),
                     color: [1, 2, 3],
                     loop_end_ms: None,
+                    yours: false,
                 }];
                 for (part, slot) in [("vocals", 0), ("drums", 1), ("melody", 2)] {
                     let path = dir.join(format!("Sirens-{part}.mp3"));
@@ -20155,6 +20236,7 @@ mod tests {
                     label: label.to_string(),
                     color: [0; 3],
                     loop_end_ms: None,
+                    yours: false,
                 }
             }
 
@@ -20471,6 +20553,7 @@ mod tests {
                     label: String::new(),
                     color: [0; 3],
                     loop_end_ms: None,
+                    yours: false,
                 }];
                 track.phrases = vec![
                     Phrase { start_ms: 0, end_ms: 32_000, kind: "intro".into() },
@@ -21186,6 +21269,7 @@ mod tests {
                             label: "Start".into(),
                             color: [0, 0, 0],
                             loop_end_ms: None,
+                            yours: false,
                         },
                         crate::library::CueMark {
                             letter: 0,
@@ -21193,6 +21277,7 @@ mod tests {
                             label: "Drop 1".into(),
                             color: [0, 0, 0],
                             loop_end_ms: None,
+                            yours: false,
                         },
                     ];
                 }
@@ -21223,6 +21308,7 @@ mod tests {
                     label: label.into(),
                     color: [0; 3],
                     loop_end_ms: None,
+                    yours: false,
                 });
                 track.cues.sort_by_key(|cue| (cue.letter, cue.time_ms));
                 let at = track
@@ -21532,6 +21618,131 @@ mod tests {
                         Vec::new(),
                     );
                     assert_eq!(app.library.get(id).unwrap().sounds, vec![(40_100, 42_000)]);
+                }
+
+                /// A sung track with a hot loop on H and a memory cue set by hand,
+                /// and one cue on A of the sort this program places.
+                fn with_cues_of_its_own(name: &str) -> (App, u32) {
+                    let (mut app, id) = sung(name, &[]);
+                    let cue = |letter, time_ms, label: &str, loop_end_ms, yours| CueMark {
+                        letter,
+                        time_ms,
+                        label: label.into(),
+                        color: [1, 2, 3],
+                        loop_end_ms,
+                        yours,
+                    };
+                    app.library.get_mut(id).unwrap().cues = vec![
+                        cue(0, 55_000, "my mark", None, true),
+                        cue(1, 20_000, "placed", None, false),
+                        cue(8, 77_000, "my loop", Some(81_000), true),
+                    ];
+                    (app, id)
+                }
+
+                #[test]
+                fn finding_words_leaves_every_cue_where_it_was() {
+                    // By a lyric file beside the track, and by a server's
+                    // answer to a lookup asked for on its own.
+                    let (mut app, id) = with_cues_of_its_own("find-keeps-cues");
+                    let before = app.library.get(id).unwrap().cues.clone();
+                    let path = app.library.get(id).unwrap().path.clone();
+                    std::fs::write(path.with_extension("lrc"), "[00:40.10]hold me closer now\n")
+                        .unwrap();
+                    assert!(app.find_words(id));
+                    let track = app.library.get(id).unwrap();
+                    assert_eq!(track.lyrics.len(), 1, "the words were not taken");
+                    assert_eq!(track.cues, before);
+
+                    let (mut app, id) = with_cues_of_its_own("lookup-keeps-cues");
+                    let offered = found(&[(40_000, "hold me closer now")]);
+                    app.answered(
+                        id,
+                        offered,
+                        booth_cli::tag::lyrics::Verdict::Keep,
+                        job::Then::Nothing,
+                    );
+                    let track = app.library.get(id).unwrap();
+                    assert_eq!(track.lyrics.len(), 1, "the words were not taken");
+                    assert_eq!(track.cues, before);
+                }
+
+                #[test]
+                fn quick_cues_keep_the_cues_somebody_set_and_replace_the_ones_booth_placed() {
+                    let (mut app, id) = with_cues_of_its_own("quick-keeps-yours");
+                    let before = app.library.get(id).unwrap().cues.clone();
+                    app.quick_cue_tracks(&[id]);
+                    let track = app.library.get(id).unwrap();
+                    for cue in before.iter().filter(|cue| cue.yours) {
+                        assert!(track.cues.contains(cue), "lost {cue:?}: {:?}", track.cues);
+                    }
+                    assert_eq!(track.cues.iter().filter(|cue| cue.letter == 8).count(), 1);
+                    assert!(!track.cues.iter().any(|cue| cue.label == "placed"));
+                    assert!(track.cues.iter().any(|cue| cue.letter != 0 && !cue.yours));
+                    // The account gives each button its own reason still, with
+                    // one of them left out of the middle.
+                    let said = |name: &str| {
+                        track.words_decided.iter().find(|line| line.starts_with(name)).unwrap()
+                    };
+                    assert!(said("H:").contains("yours"), "{:?}", track.words_decided);
+                    assert!(said("D:").contains("drop"), "{:?}", track.words_decided);
+                    assert!(said("G:").contains("loop"), "{:?}", track.words_decided);
+                }
+
+                #[test]
+                fn a_first_analysis_keeps_a_cue_somebody_set_and_starting_over_does_not() {
+                    let (mut app, id) = with_cues_of_its_own("analysis-keeps-yours");
+                    let heard = job::Analyzed {
+                        cues: vec![CueMark {
+                            letter: 8,
+                            time_ms: 5_000,
+                            label: "heard".into(),
+                            color: [9, 9, 9],
+                            loop_end_ms: None,
+                            yours: false,
+                        }],
+                        ..Default::default()
+                    };
+                    take_analysis(app.library.get_mut(id).unwrap(), &heard);
+                    let labels = |app: &App| -> Vec<String> {
+                        app.library.get(id).unwrap().cues.iter().map(|c| c.label.clone()).collect()
+                    };
+                    assert_eq!(labels(&app), ["my mark", "my loop"]);
+
+                    app.rebuild();
+                    app.analyze_showing();
+                    assert!(
+                        app.library.get(id).unwrap().cues.iter().all(|cue| cue.yours),
+                        "asking for it gave them up before anything replaced them"
+                    );
+                    take_analysis(app.library.get_mut(id).unwrap(), &heard);
+                    assert_eq!(labels(&app), ["heard"]);
+                }
+
+                #[test]
+                fn touching_a_cue_makes_it_yours_and_only_looking_at_it_does_not() {
+                    let (mut app, id) = with_cues_of_its_own("touching");
+                    let a = |app: &App| {
+                        let track = app.library.get(id).unwrap();
+                        let at = track.cues.iter().position(|cue| cue.letter == 1).unwrap();
+                        (WhichCue::of(at, &track.cues[at]), track.cues[at].yours)
+                    };
+                    let (which, _) = a(&app);
+                    app.pending.push(Pending::RenameCue { id, which, label: "placed".into() });
+                    app.apply_pending(&egui::Context::default());
+                    assert!(!a(&app).1, "the name box losing the pointer claimed it");
+                    app.pending.push(Pending::RenameCue { id, which, label: "mine now".into() });
+                    app.apply_pending(&egui::Context::default());
+                    assert!(a(&app).1);
+                }
+
+                #[test]
+                fn words_found_after_cueing_put_the_track_back_in_the_quick_count() {
+                    let (mut app, id) = sung("uncued-words", &[]);
+                    app.auto_cue(id);
+                    assert!(cued_from_words(app.library.get(id).unwrap()));
+                    app.take_found_words(id, &found(&[(40_000, "hold me closer now")]));
+                    assert!(!cued_from_words(app.library.get(id).unwrap()));
                 }
 
                 #[test]
@@ -21879,7 +22090,7 @@ mod tests {
                     // is heard on the stem, and the separation queued behind
                     // the lookup is what reads it.
                     assert_eq!(plan.rendering, [id]);
-                    assert_eq!(plan.asking[0].then, job::Then::Nothing);
+                    assert_eq!(plan.asking[0].then, job::Then::Render);
                 }
 
                 #[test]
@@ -22232,6 +22443,7 @@ mod tests {
                             label: String::new(),
                             color: [0x98, 0xA4, 0xAE],
                             loop_end_ms: None,
+                            yours: false,
                         },
                         crate::library::CueMark {
                             letter: 2,
@@ -22239,6 +22451,7 @@ mod tests {
                             label: "Vocal".into(),
                             color: crate::job::cue_color(2),
                             loop_end_ms: None,
+                            yours: false,
                         },
                     ];
                     track.lyrics = vec![crate::library::Lyric {
@@ -22330,6 +22543,7 @@ mod tests {
                             label: String::new(),
                             color: [0x98, 0xA4, 0xAE],
                             loop_end_ms: None,
+                            yours: false,
                         })
                         .collect();
                     app.rebuild();
@@ -23194,7 +23408,7 @@ mod tests {
                 fn the_inbox_shows_found_words_beside_how_much_agrees_and_takes_them() {
                     let (mut app, id) = sung("wondering", &[(40_000, "hold me closer now")]);
                     let offered = found(&[(1_000, "hold me closer now"), (9_000, "all night")]);
-                    app.wondering.push(Wondering { id, found: offered });
+                    app.wondering.push(Wondering { id, found: offered, cueing: true });
                     app.reviewing = true;
 
                     let mut harness = Harness::builder()
@@ -23213,7 +23427,7 @@ mod tests {
                     assert!(
                         matches!(
                             harness.state().pending.first(),
-                            Some(Pending::TakeFoundWords(..))
+                            Some(Pending::TakeFoundWords { .. })
                         ),
                         "agreeing to them should take them"
                     );
@@ -25363,6 +25577,7 @@ mod tests {
                     label: "in".into(),
                     color: [1, 2, 3],
                     loop_end_ms: None,
+                    yours: false,
                 }];
             }
             app.library.add_playlist("Saturday", "").unwrap();
@@ -26839,6 +27054,7 @@ mod tests {
             label: String::new(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         let beats = beat_times(&track);
@@ -26866,6 +27082,7 @@ mod tests {
             label: String::new(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         let beats = beat_times(&track);
@@ -26914,6 +27131,7 @@ mod tests {
             label: String::new(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         let off_the_cue = beat_times(&track);
@@ -27031,6 +27249,7 @@ mod tests {
             label: String::new(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         // Anything before the first beat is the first beat, not a negative one.
@@ -27059,6 +27278,7 @@ mod tests {
             label: String::new(),
             color: [0, 0, 0],
             loop_end_ms: None,
+            yours: false,
         });
 
         let period = 60_000.0 / 128.0;
@@ -27126,6 +27346,7 @@ mod tests {
                         label: String::new(),
                         color: [200, 40, 40],
                         loop_end_ms: None,
+                        yours: false,
                     })
                     .collect();
                 library.tracks.push(track);

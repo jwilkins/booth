@@ -151,10 +151,14 @@ pub struct SavedWords {
     pub artist: String,
     pub title: String,
     pub duration_secs: f64,
+    /// Whether a yes cues the track too. An inbox from before this was kept
+    /// says no, which is the answer that takes nothing away.
+    #[serde(default)]
+    pub cueing: bool,
 }
 
 impl SavedWords {
-    pub fn from_found(id: u32, found: &booth_cli::tag::lyrics::Found) -> Self {
+    pub fn from_found(id: u32, found: &booth_cli::tag::lyrics::Found, cueing: bool) -> Self {
         SavedWords {
             id,
             synced: crate::library::lyrics_from(&found.synced),
@@ -163,6 +167,7 @@ impl SavedWords {
             artist: found.artist.clone(),
             title: found.title.clone(),
             duration_secs: found.duration_secs,
+            cueing,
         }
     }
 
@@ -506,7 +511,7 @@ mod tests {
             title: "Roll With The Punches".into(),
             duration_secs: 372.0,
         };
-        let back = SavedWords::from_found(3, &found).found();
+        let back = SavedWords::from_found(3, &found, true).found();
         assert_eq!(back.synced.lines, found.synced.lines);
         assert_eq!(back.plain, found.plain);
         assert_eq!(back.duration_secs, found.duration_secs);

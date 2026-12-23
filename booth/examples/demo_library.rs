@@ -194,6 +194,7 @@ fn fill_in(
             },
             color: booth::job::cue_color(0),
             loop_end_ms: None,
+            yours: false,
         });
     }
     track.cues.push(CueMark {
@@ -202,6 +203,7 @@ fn fill_in(
         label: "End".into(),
         color: booth::job::cue_color(0),
         loop_end_ms: None,
+        yours: false,
     });
 
     for (from, _, _) in ARRANGEMENT.iter().filter(|(_, _, kind)| *kind == "drop") {
@@ -214,6 +216,7 @@ fn fill_in(
             label: format!("Drop {letter}"),
             color: [shade.r(), shade.g(), shade.b()],
             loop_end_ms: None,
+            yours: false,
         });
     }
     track.cues.sort_by_key(|cue| (cue.letter, cue.time_ms));

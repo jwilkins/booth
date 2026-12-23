@@ -634,12 +634,12 @@ impl Action {
             Action::QuickCue => {
                 "Cue the hook, the drops and the lines from the times a lyric file gives them: \
                  one beside the track, or a lyrics server's. Seconds; nothing is rendered or \
-                 listened to, and the hot cues it has are replaced."
+                 listened to. Replaces the cues Booth placed; cues you set stay."
             }
             Action::PreciseCue => {
                 "Listen to the vocal stem for when every word is sung, keep a lyric file's words \
                  where there is one, and cue from that. Minutes; renders the stems first where \
-                 there are none, and replaces the hot cues it has. An instrumental is listened \
+                 there are none. Replaces the cues Booth placed; cues you set stay. An instrumental is listened \
                  to again only with shift held."
             }
             Action::CopyIn => {

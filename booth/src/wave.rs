@@ -2095,7 +2095,14 @@ mod tests {
     }
 
     fn marked(letter: u8, time_ms: u32, label: &str) -> CueMark {
-        CueMark { letter, time_ms, label: label.into(), color: [200, 60, 60], loop_end_ms: None }
+        CueMark {
+            letter,
+            time_ms,
+            label: label.into(),
+            color: [200, 60, 60],
+            loop_end_ms: None,
+            yours: false,
+        }
     }
 
     #[test]
@@ -2526,7 +2533,14 @@ mod tests {
         const TOTAL: f64 = 240.0;
 
         fn cue(letter: u8, time_ms: u32) -> CueMark {
-            CueMark { letter, time_ms, label: String::new(), color: [1, 2, 3], loop_end_ms: None }
+            CueMark {
+                letter,
+                time_ms,
+                label: String::new(),
+                color: [1, 2, 3],
+                loop_end_ms: None,
+                yours: false,
+            }
         }
 
         fn panel() -> Rect {
