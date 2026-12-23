@@ -71,6 +71,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
          collection check that was ticked and typed into",
     ),
     (
+        "booth/src/app/update_tags.rs",
+        "to_retag.push(",
+        1,
+        "a track picked as \"Write to the file\" on the Update tags sheet, which shows each value \
+         it would write over what, once Apply is pressed",
+    ),
+    (
         "booth/src/app.rs",
         "self.write_tags(",
         3,

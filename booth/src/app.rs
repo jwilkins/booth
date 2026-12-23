@@ -32,6 +32,7 @@ mod inbox;
 mod performance;
 mod tags;
 mod tasks;
+mod update_tags;
 
 /// What the log window is showing.
 ///
@@ -562,6 +563,15 @@ pub struct App {
     tag_reader: crate::filetags::Reader,
     /// What has been typed into the selected file's own tags. See `tags.rs`.
     file_tags: Option<tags::TagEdit>,
+    /// The **Update tags** sheet, and how many times it has been opened. See
+    /// `update_tags.rs`.
+    tag_update: Option<update_tags::TagUpdate>,
+    tag_update_run: u64,
+    /// Looks at the files of the rows on screen for tags changed elsewhere.
+    /// See `said.rs`.
+    watcher: crate::said::Watcher,
+    /// Since when something about the files has been learned and not saved.
+    learned: Option<std::time::Instant>,
     /// Writes the collection off the painting thread. See `saving.rs`.
     saver: crate::saving::Saver,
     /// Whether something asked for the collection to be saved this frame.
@@ -852,6 +862,10 @@ enum Pending {
     /// The list needs rebuilding in a new order.
     Resort,
     WriteTags(u32),
+    /// Lay these tracks beside their files. See `update_tags.rs`.
+    UpdateTags(Vec<u32>),
+    /// The same for everything in the folder this track is in.
+    UpdateFolderTags(u32),
     /// An answer to a genre question: the file's word or the model's.
     AnswerGenre {
         id: u32,
@@ -1408,6 +1422,10 @@ impl App {
                 false => crate::filetags::Reader::new(),
             },
             file_tags: None,
+            tag_update: None,
+            tag_update_run: 0,
+            watcher: crate::said::Watcher::new(),
+            learned: None,
             saver: crate::saving::Saver::new(library_path),
             save_wanted: false,
         };
@@ -1584,6 +1602,9 @@ impl App {
                         app.review_path = std::env::temp_dir().join("booth-shot-review.json");
                     }
                 }
+                // The demo's files are WAVs, which hold no tags, so what they
+                // would have said is made up here.
+                "update-tags" => app.show_tag_update(),
                 // The inbox with something of each kind in it, at the spread
                 // of confidences a real batch comes back with: a picture of
                 // three matches at 99% is a picture of nothing to decide.
@@ -2559,6 +2580,10 @@ impl App {
             _ => Vec::new(),
         };
         let verifies = matches!(job, Job::Verify { .. });
+        let reads_tags = match &job {
+            Job::ReadTags { run, .. } => Some(*run),
+            _ => None,
+        };
         let threads = self.config.workers.threads(job.queue());
         self.working.push(tasks::Working {
             runner: Runner::start_with(job, self.wake.clone(), threads),
@@ -2571,6 +2596,7 @@ impl App {
             began_with: (self.review_count(), self.applied.len(), self.confirmed),
             separating,
             verifies,
+            reads_tags,
         });
     }
 
@@ -4887,6 +4913,10 @@ impl App {
                 Update::TagsWritten { id, path, result } => {
                     self.file_tags_written(id, &path, result)
                 }
+                Update::Reread { id, said } => self.wrote_file(id, *said),
+                Update::TagsRead { run, id, path, said } => {
+                    self.tags_read(run, id, path, said.map(|said| *said))
+                }
                 Update::Imported(record) => {
                     let id = self.library.add(&record.path);
                     if let Some(track) = self.library.get_mut(id) {
@@ -5360,6 +5390,9 @@ impl App {
             // asked for since is waiting for the stems worker, not abandoned.
             for id in &work.separating {
                 self.separating.remove(id);
+            }
+            if let Some(run) = work.reads_tags {
+                self.tags_all_read(run);
             }
             if let (true, Some(checked)) = (work.verifies, &mut self.checked) {
                 checked.running = false;
@@ -6620,6 +6653,7 @@ impl App {
         self.wake_from(ctx);
         theme::help_delay(ctx, self.config.help_delay_ms);
         self.collect();
+        self.take_reread();
         self.collect_fetched();
         self.collect_picked();
         if let Some(what) = self.want_pick.take() {
@@ -6757,6 +6791,9 @@ impl App {
         }
         if self.checked.is_some() {
             self.verify_sheet(ctx);
+        }
+        if self.tag_update.is_some() {
+            self.update_tags_sheet(ctx);
         }
         if self.performance {
             self.performance_window(ctx);
@@ -7292,6 +7329,7 @@ impl App {
         self.saver.wake_with(self.wake.clone());
         self.probe.wake_with(self.wake.clone());
         self.tag_reader.wake_with(self.wake.clone());
+        self.watcher.wake_with(self.wake.clone());
         self.wake_installed = true;
     }
 
@@ -7309,6 +7347,9 @@ impl App {
     /// screen in — so the answer matches what is actually in front of the eye
     /// rather than the order the fields happen to be declared in.
     fn close_top_sheet(&mut self) -> bool {
+        if self.tag_update.take().is_some() {
+            return true;
+        }
         if self.checked.take().is_some() {
             return true;
         }
@@ -8720,6 +8761,10 @@ impl App {
         let mut hit = None;
         for line in &self.rows[showing] {
             let Some(track) = line.track(&self.library) else { continue };
+            // A stem's file is its record's, which has a row of its own.
+            if !line.indented() {
+                self.watcher.shown(track);
+            }
             // Marked rows read as chosen; the focused one is what the
             // inspector is showing, and is marked too.
             let selected = self.marked.contains(&line.id) || Some(line.id) == self.selected;
@@ -8777,6 +8822,13 @@ impl App {
                     rows::Action::Analyze => Pending::Analyze(id),
                     rows::Action::GuessGenre => Pending::GuessGenre(id),
                     rows::Action::Identify => Pending::Identify(id),
+                    // The whole selection when the row is in one, as a drag
+                    // from it carries.
+                    rows::Action::UpdateTags => match self.marked.contains(&id) {
+                        true if chosen.len() > 1 => Pending::UpdateTags(chosen.clone()),
+                        _ => Pending::UpdateTags(vec![id]),
+                    },
+                    rows::Action::UpdateFolderTags => Pending::UpdateFolderTags(id),
                     rows::Action::Separate => Pending::Separate(id),
                     rows::Action::QuickCue => Pending::QuickCue(id),
                     rows::Action::PreciseCue => {
@@ -10595,6 +10647,11 @@ impl App {
                     self.naming = Some(naming);
                 }
                 Pending::Adopt(id) => self.adopt(&[id]),
+                Pending::UpdateTags(ids) => {
+                    let what = if ids.len() > 1 { "selected" } else { "you picked" };
+                    self.update_tags(&ids, what.to_string());
+                }
+                Pending::UpdateFolderTags(id) => self.update_folder_tags(id),
                 Pending::FitWave => self.zoom = wave::Zoom::default(),
                 Pending::Convert(ids) => self.convert_tracks(&ids),
                 Pending::Level(ids) => self.level_tracks(&ids),

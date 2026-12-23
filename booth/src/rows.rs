@@ -560,6 +560,10 @@ pub enum Action {
     /// Hear the genre again, and nothing else.
     GuessGenre,
     Identify,
+    /// Lay the track, or the selection it is part of, beside its file's tags.
+    UpdateTags,
+    /// The same for everything in the folder it is in.
+    UpdateFolderTags,
     Separate,
     /// Cue from the times a lyric file gives each line. docs/cue-rules.md 1.1.
     QuickCue,
@@ -598,6 +602,8 @@ impl Action {
             Action::GuessGenre => "Guess genre",
             Action::Identify if track.identified => "Look up again",
             Action::Identify => "Look up tags",
+            Action::UpdateTags => "Update tags\u{2026}",
+            Action::UpdateFolderTags => "Update tags in this folder\u{2026}",
             Action::Separate if !track.stems.is_empty() => "Render stems again",
             Action::Separate => "Render stems",
             Action::QuickCue => QUICK_CUES,
@@ -641,6 +647,12 @@ impl Action {
                  where there is one, and cue from that. Minutes; renders the stems first where \
                  there are none, and replaces the hot cues it has. An instrumental is listened \
                  to again only with shift held."
+            }
+            Action::UpdateTags => {
+                "Read the tags in the file again and show where it and the collection differ."
+            }
+            Action::UpdateFolderTags => {
+                "The same for every track in the collection that is in this folder or under it."
             }
             Action::CopyIn => {
                 "Copy the file into the library folder, so a drive being unplugged does not lose it."
@@ -887,6 +899,8 @@ pub fn row(
             Action::Analyze,
             Action::GuessGenre,
             Action::Identify,
+            Action::UpdateTags,
+            Action::UpdateFolderTags,
             Action::Separate,
             Action::QuickCue,
             Action::PreciseCue,
@@ -965,8 +979,17 @@ fn context_menu(
             // Only the one that reaches past the playlist is coloured as a
             // warning: taking a track out of a list is a click away from being
             // undone, and losing it from the collection is not.
-            let label = egui::RichText::new(item.label(track, menu))
-                .color(if item == Action::Forget { theme::alert() } else { theme::text() });
+            // Said on the item, because the heading names only the row that
+            // was clicked.
+            let says = match (item, menu.dragging.len()) {
+                (Action::UpdateTags, n) if n > 1 => format!("Update tags of {n} tracks\u{2026}"),
+                _ => item.label(track, menu).to_string(),
+            };
+            let label = egui::RichText::new(says).color(if item == Action::Forget {
+                theme::alert()
+            } else {
+                theme::text()
+            });
             if ui.button(label).on_hover_text(item.about()).clicked() {
                 chosen = Some(item);
                 ui.close();

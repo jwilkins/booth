@@ -480,6 +480,36 @@ Lookups are paced to what the two services ask for (three a second, and one a
 second respectively). That pacing is theirs and is not adjustable: getting
 somebody's address blocked would be real harm.
 
+### Update tags
+
+Files get retagged in other programs, and names get tidied up here. **Update
+tags** reads the files again and lays the two beside each other wherever they
+differ, with an answer to pick for each track: **Use the file's**, **Write to
+the file**, or **Leave both**. Nothing changes on either side until **Apply**,
+which says how many tracks and how many files it is about to change.
+
+Right-click a row for **Update tags…**, which takes the
+whole selection when the row is part of one, or for **Update tags in this
+folder…**, which takes every track in the collection that is in that folder or
+under it.
+
+It covers the artist, title, album, remixer, year and genre. A blank on one
+side never blanks the other. **All of them** has a button for each answer; the
+one that writes to files leaves out any track whose names look wrong for its
+file, which are marked in amber and picked one at a time.
+
+### Files retagged while Booth was not looking
+
+A track is also read back when its row comes onto the screen, and what the file
+has changed since is taken without asking. The rest is not: a name typed in
+Booth usually goes only into a file that had none, so a file that says something
+else is often just a file that was never told. What each file said is kept with
+its track, and only a tag that differs from *that* is news.
+
+The first time a track is seen this way there is nothing to compare with, so
+blanks are filled and nothing is replaced. **Update tags** shows the rest.
+Every name taken is written to the log with what it was before.
+
 ## Keeping a local copy
 
 A file played from a download folder, a network share or someone else's stick is
