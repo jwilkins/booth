@@ -20556,11 +20556,13 @@ mod tests {
             }
 
             /// Where A went, for a track called `title` whose only line
-            /// that comes round is `hook`, sung at `airings`.
-            fn a_on(title: &str, hook: &str, airings: &[u32]) -> Option<u32> {
+            /// that comes round is `hook`, sung at `airings`. `name` is the test's
+            /// own, because tests run side by side and a scratch folder two of
+            /// them share is deleted by one while the other writes to it.
+            fn a_on(name: &str, title: &str, hook: &str, airings: &[u32]) -> Option<u32> {
                 let mut lyrics: Vec<(u32, &str)> = airings.iter().map(|&at| (at, hook)).collect();
                 lyrics.push((80_000, "copper kettles whistle at dawn"));
-                let (mut app, id) = sung("opens-on-it", &lyrics);
+                let (mut app, id) = sung(name, &lyrics);
                 app.library.get_mut(id).unwrap().title = title.into();
                 app.auto_cue(id);
                 let cues = &app.library.get(id).unwrap().cues;
@@ -20573,8 +20575,8 @@ mod tests {
                 // sings the title and appears nowhere else. Sung again twelve
                 // seconds in, it goes there, title or not.
                 let hook = "hold me closer now";
-                assert_eq!(a_on("Something Else", hook, &[0, 12_000]), Some(12_000));
-                assert_eq!(a_on("Hold Me Closer", hook, &[0, 12_000]), Some(12_000));
+                assert_eq!(a_on("sung-again", "Something Else", hook, &[0, 12_000]), Some(12_000));
+                assert_eq!(a_on("sung-again", "Hold Me Closer", hook, &[0, 12_000]), Some(12_000));
             }
 
             #[test]
@@ -20582,11 +20584,11 @@ mod tests {
                 // Repeated inside the one line, which counts as coming round
                 // and is one place: the start.
                 let hook = "hold me closer, hold me closer, hold me closer";
-                assert_eq!(a_on("Hold Me Closer", hook, &[0]), Some(0));
+                assert_eq!(a_on("sung-once", "Hold Me Closer", hook, &[0]), Some(0));
                 // Not the title: no button on Start, and with no other line
                 // to take A, the stretch with nothing sung from 8 s stands in
                 // on it (rule 6.6).
-                assert_eq!(a_on("Something Else", hook, &[0]), Some(8_000));
+                assert_eq!(a_on("sung-once", "Something Else", hook, &[0]), Some(8_000));
             }
 
             #[test]
