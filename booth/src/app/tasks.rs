@@ -52,6 +52,8 @@ pub(super) struct Working {
     /// Whether it is a check of the collection, whose report is sorted when
     /// it ends.
     pub verifies: bool,
+    /// Which opening of **Update tags** it is reading files for, if it is.
+    pub reads_tags: Option<u64>,
 }
 
 impl Working {

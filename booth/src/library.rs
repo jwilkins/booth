@@ -1028,6 +1028,11 @@ pub struct Track {
     /// somebody's answer, and a file name is a guess.
     #[serde(default)]
     pub from_tags: bool,
+    /// What the file's own tags said when they were last read, which is how a
+    /// file retagged since is told from one the collection disagrees with on
+    /// purpose. See `said.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_said: Option<Box<crate::said::Said>>,
     /// Whether a fingerprint lookup has been tried, so a track with no match is
     /// not looked up again on every pass.
     #[serde(default)]
@@ -1209,6 +1214,7 @@ impl Track {
             parent: None,
             analyzed: false,
             from_tags: false,
+            file_said: None,
             identified: false,
             identified_surely: None,
             protected: false,
