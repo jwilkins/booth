@@ -10,6 +10,10 @@ numbered so that a change can name the one it changes.
 The numbers in the rules (two bars, half a second, eight bars) are collected at
 the end, under [Numbers](#numbers), with the name each one has in the code.
 
+Sections 6 to 9 are Booth's own ruleset for the hot cues, which is the default.
+Another can be chosen in Settings, or written there: section 13. Everything
+else here holds whichever is chosen.
+
 ## 1. Two ways to cue from the words
 
 1.1 **Quick Cues from Lyrics File** cues from words somebody wrote down, at the
@@ -486,6 +490,63 @@ new one is for.
 ## 12. Open questions
 
 None at the moment. 12.1 was settled as 11.19.
+
+## 13. Other rulesets
+
+*(asked: "the user should be able to choose from several hot cue selection
+algorithms. the existing one is the default. the settings page should explain
+the rules for each and allow the user to add a ruleset in plain english")*
+
+13.1 **A ruleset decides the hot cues and nothing else.** The memory cues of
+section 2 are the same under all of them. Sections 3 to 5 still say what a
+drop, a break, a line and a stretch are, and 10 where a cue on a line goes.
+Sections 6 to 9 are Booth's own ruleset, and don't apply under another one.
+
+13.2 **Choosing one moves nothing.** It is what the next analysis, Quick or
+Precise goes by. Somebody's own cues stay under any of them (1.7): a button a
+ruleset would put on a letter that is theirs, or on a moment that is, gives way.
+
+13.3 The ones that come with Booth, besides its own:
+
+1. **Phrases, from both ends** *(asked)*: "Put one hot cue at the start of each
+   song phrase, starting after any intro and ending before any outro. A should
+   go to the first, H to the last, and work inwards from both sides. A and H
+   are 2 bar loops." So A, B, C from the front and H, G, F from the back. With
+   fewer than eight phrases the middle buttons are empty, and with more it is
+   the phrases in the middle of the record that have none.
+2. **Phrases, in order**: the same phrases from A on, with no loops. The ninth
+   and later have none.
+
+13.4 **A phrase** is what 8.5.3 says it is. **The intro and the outro**, where a
+rule leaves them out, are the ones the record opens and ends on; one named in
+the middle is a phrase like any other (11.22).
+
+13.5 **A ruleset is kept as its English**, and read each time it is used. The
+reading is a vocabulary in `analysis::ruleset`, on this computer, and not a
+language model: a model takes looser English, but it needs a download or an
+account, and can read one sentence two ways on two days.
+
+13.6 **What isn't understood is said, and left out.** Settings shows each
+ruleset as it was read, every word that wasn't, and where it would put the
+buttons on the selected track. The rest of the ruleset still applies. One that
+puts a cue nowhere can't be saved.
+
+13.7 How the English is carried out:
+
+1. Rules naming a button come first, in the order they are written. The others
+   share out the buttons left.
+2. "The drop" and "the break" are the main ones (section 5). "The hook" is its
+   best airing (10.4). Any other single thing is the first of its kind.
+3. A button whose place the record hasn't got stays empty, unless the rule has
+   a second choice: "otherwise", "or", "if there isn't one".
+4. Moments go on buttons earliest first, unless the rules say from both ends,
+   or spread evenly.
+5. One moment is one button, except that a jump and a loop may share one.
+   Rule 9.2, two bars apart, is not applied: a ruleset that asks for two cues
+   close together gets them.
+6. A loop with no length given is two bars (`cues::LOOP_BARS`). One that would
+   run past the last beat is a plain cue.
+7. Vocals are the lines of the words, so a track with no words read has none.
 
 ## Numbers
 
