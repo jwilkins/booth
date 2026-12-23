@@ -410,6 +410,10 @@ pub struct Waveform<'a> {
     /// up: to see whether a line is on a kick or four milliseconds ahead of it,
     /// the line has to cross the kick.
     pub aligning: bool,
+    /// The loop the deck is in, start and end in milliseconds, if it is in
+    /// one on this track. A beat loop from the 4 and 8 buttons is on no cue,
+    /// so without this it would be a loop nobody could see.
+    pub looping: Option<(u32, u32)>,
 }
 
 impl Waveform<'_> {
@@ -614,6 +618,7 @@ pub fn show(ui: &mut Ui, wave: &Waveform<'_>) -> Shown {
     beat_ticks(&painter, rect, wave);
     beat_marks(&painter, rect, wave);
     let held = dragged_cue(ui, &response, rect, wave);
+    running_loop(&painter, rect, wave);
     cue_flags(&painter, rect, wave, held);
 
     if let Some(position) = wave.position {
@@ -983,6 +988,36 @@ const MARKED: Color32 = Color32::from_rgb(0x4F, 0xD1, 0xC5);
 /// identical flags along the top with the buttons lost among them. Opposite
 /// edges separate them at a glance and give each the full height of the panel
 /// to be read against.
+/// The loop the deck is in: a wash over the whole height, edged at each end,
+/// in the colour the transport's loop button lights with.
+fn running_loop(painter: &egui::Painter, rect: Rect, wave: &Waveform<'_>) {
+    let Some((start_ms, end_ms)) = wave.looping else { return };
+    if wave.duration_secs <= 0.0 || end_ms <= start_ms {
+        return;
+    }
+    let total_ms = wave.duration_secs * 1000.0;
+    let x = |ms: u32| {
+        let across = wave.zoom.across((ms as f64 / total_ms).clamp(0.0, 1.0));
+        rect.left() + rect.width() * across.clamp(0.0, 1.0)
+    };
+    let (left, right) = (x(start_ms), x(end_ms).max(x(start_ms) + 1.0));
+    if right <= rect.left() || left >= rect.right() {
+        return;
+    }
+    let color = theme::amber();
+    painter.rect_filled(
+        Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(right, rect.bottom())),
+        0.0,
+        color.gamma_multiply(0.18),
+    );
+    for edge in [left, right] {
+        painter.line_segment(
+            [egui::pos2(edge, rect.top()), egui::pos2(edge, rect.bottom())],
+            Stroke::new(1.0_f32, color),
+        );
+    }
+}
+
 fn cue_flags(painter: &egui::Painter, rect: Rect, wave: &Waveform<'_>, held: Option<usize>) {
     if wave.duration_secs <= 0.0 {
         return;
@@ -1658,6 +1693,7 @@ mod tests {
             marks: &[],
             words: &[],
             aligning: false,
+            looping: None,
         }
     }
 
@@ -1857,6 +1893,7 @@ mod tests {
                 marks: &[],
                 words: &[],
                 aligning: false,
+                looping: None,
             };
             let shown = show(ui, &wave);
             settled.set(shown.zoom);
@@ -1947,6 +1984,7 @@ mod tests {
                 marks: &[],
                 words: &[],
                 aligning: true,
+                looping: None,
             };
             // Kept rather than overwritten: `Harness::run` steps frames until
             // the window settles, and the quiet frame after a click reports
@@ -1998,6 +2036,7 @@ mod tests {
                 marks: &[],
                 words: &[],
                 aligning: false,
+                looping: None,
             };
             reported.set(show(ui, &nothing).zoom);
         });
@@ -2095,7 +2134,14 @@ mod tests {
     }
 
     fn marked(letter: u8, time_ms: u32, label: &str) -> CueMark {
-        CueMark { letter, time_ms, label: label.into(), color: [200, 60, 60], loop_end_ms: None }
+        CueMark {
+            letter,
+            time_ms,
+            label: label.into(),
+            color: [200, 60, 60],
+            loop_end_ms: None,
+            yours: false,
+        }
     }
 
     #[test]
@@ -2526,7 +2572,14 @@ mod tests {
         const TOTAL: f64 = 240.0;
 
         fn cue(letter: u8, time_ms: u32) -> CueMark {
-            CueMark { letter, time_ms, label: String::new(), color: [1, 2, 3], loop_end_ms: None }
+            CueMark {
+                letter,
+                time_ms,
+                label: String::new(),
+                color: [1, 2, 3],
+                loop_end_ms: None,
+                yours: false,
+            }
         }
 
         fn panel() -> Rect {
@@ -2547,6 +2600,7 @@ mod tests {
                 marks: &[],
                 words: &[],
                 aligning: false,
+                looping: None,
             }
         }
 

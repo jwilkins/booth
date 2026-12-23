@@ -68,6 +68,23 @@ haven't been cued from their words by either command; **Precise cues** counts
 the ones the recogniser hasn't been over. With shift, each counts every track
 showing.
 
+1.6 **Finding words is not cueing.** The buttons that only look for lyrics take
+the words and leave every cue as it is. The track then counts as not cued from
+its words (1.5), so Quick cues offers it. *(asked: 11.23)*
+
+1.7 **Somebody's own cues stay.** A cue placed, moved, named, coloured or
+looped by hand, saved on a player, or brought from rekordbox is theirs, and
+neither command moves, renames or replaces it, with shift or without.
+
+1. A new button gives way where its letter is theirs, or where one of theirs
+   is within half a second of it. It isn't given another letter.
+2. A new marker gives way to a memory cue of theirs within half a second.
+3. A first analysis, and Re-analyse on one track, keep them too.
+   **Re-analyse** over a list, with shift, is the way to start a track over:
+   it replaces them, and says so.
+
+*(asked: 11.23)*
+
 ## 2. What a track gets
 
 2.1 A memory cue called **Start** on the first downbeat. This is where a player
@@ -462,6 +479,14 @@ outro earlier in the record, or a second outro before the last, is a phrase
 like any other. A one-bar tail after an outro leaves the outro last, and so
 passed over too.
 
+11.23 *(asked: "the cue thing should be fixed")* **What may cueing replace?**
+Only what Booth placed. Before this, looking for lyrics re-cued the track, and
+any cueing threw away every cue on it, with no undo. Asking each time was the
+other way; it lost because a batch would ask a hundred times and the answer is
+nearly always the same. A button of theirs less than two bars from a new one
+doesn't move the new one (9.2), because theirs says nothing about what the
+new one is for.
+
 ## 12. Open questions
 
 None at the moment. 12.1 was settled as 11.19.
@@ -478,8 +503,8 @@ drop, a break, a line and a stretch are, and 10 where a cue on a line goes.
 Sections 6 to 9 are Booth's own ruleset, and don't apply under another one.
 
 13.2 **Choosing one moves nothing.** It is what the next analysis, Quick or
-Precise goes by. Cues brought in from rekordbox are kept through an analysis,
-as they always were.
+Precise goes by. Somebody's own cues stay under any of them (1.7): a button a
+ruleset would put on a letter that is theirs, or on a moment that is, gives way.
 
 13.3 The ones that come with Booth, besides its own:
 

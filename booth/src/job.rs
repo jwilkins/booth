@@ -64,6 +64,9 @@ pub enum Job {
     /// Write the changes somebody made to one file's tags in the inspector,
     /// and nothing else: see `booth_cli::tag::every::write`.
     WriteTags { id: u32, path: PathBuf, changes: Vec<booth_cli::tag::every::Change> },
+    /// Read what these files' tags say, for **Update tags** to lay beside the
+    /// collection. `run` is which opening of the sheet asked.
+    ReadTags { run: u64, tracks: Vec<(u32, PathBuf)> },
     /// Re-encode files a player will not open into ones it will.
     Convert(Vec<Convertible>),
     /// Bring tracks to the loudness target, however the settings say to.
@@ -376,6 +379,7 @@ impl Job {
             | Job::Identify { .. }
             | Job::Retag(_)
             | Job::WriteTags { .. }
+            | Job::ReadTags { .. }
             | Job::Import { .. }
             | Job::Rekordbox { .. }
             | Job::Audit { .. }
@@ -416,6 +420,7 @@ impl Job {
                 read(&mut claims, drums.values());
             }
             Job::GuessGenre { tracks, .. }
+            | Job::ReadTags { tracks, .. }
             | Job::Hash(tracks)
             | Job::Identify { tracks, .. }
             | Job::Regrid(tracks, _) => read(&mut claims, tracks.iter().map(|(_, p)| p)),
@@ -488,6 +493,7 @@ impl Job {
             Job::StoreLookup { .. } => "asking the iTunes Store",
             Job::Retag(_) => "tagging",
             Job::WriteTags { .. } => "writing tags",
+            Job::ReadTags { .. } => "reading tags",
             Job::Decode { .. } => "loading",
             Job::StemEnvelopes { .. } => "measuring stems",
             Job::Identify { .. } => "identifying",
@@ -583,11 +589,12 @@ pub struct Askable {
 /// something different once the server has answered — hit or miss.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
-    /// Asked for on its own, or inside Precise Cues from Words on a track
-    /// whose stem is still to be rendered, where the separation carries what
-    /// follows. Words that come back are taken and cued from; a miss is
-    /// counted and nothing more.
+    /// Asked for on its own. Words that come back are taken and the cues are
+    /// left as they are; a miss is counted and nothing more.
     Nothing,
+    /// Inside Precise Cues from Words on a track whose stem is still to be
+    /// rendered: the separation carries what follows, and cues it.
+    Render,
     /// Quick Cues from Lyrics File: the track is cued once the answer is in,
     /// from the server's words where they are taken and from whatever words it
     /// already has where they are not. See docs/cue-rules.md 1.1.
@@ -677,6 +684,18 @@ pub enum Update {
         id: u32,
         path: PathBuf,
         result: Result<Vec<(booth_cli::tag::Field, Option<String>)>, String>,
+    },
+    /// One file of a [`Job::ReadTags`], or nothing when it would not be read.
+    TagsRead {
+        run: u64,
+        id: u32,
+        path: PathBuf,
+        said: Option<Box<crate::said::Said>>,
+    },
+    /// What a file says now that Booth has written its tags.
+    Reread {
+        id: u32,
+        said: Box<crate::said::Said>,
     },
     /// The files of a [`Job::LookForFiles`] that are not there.
     Absent {
@@ -929,6 +948,10 @@ pub fn read_record(id: u32, path: &Path, hashes: bool) -> Track {
         && booth_cli::audio::mp4::is_protected(path);
 
     let metadata = booth_cli::tag::read_metadata(path).unwrap_or_default();
+    if let Ok(stamp) = crate::said::Stamp::of(path) {
+        let said = crate::said::Said::from_metadata(path, stamp, &metadata);
+        track.file_said = Some(Box::new(said));
+    }
     let tagged_title = metadata.title.filter(|t| !t.trim().is_empty());
     let tagged_artist = metadata.artist.filter(|a| !a.trim().is_empty());
     // Both, not either: a file with an artist and no title has not been tagged
@@ -1222,6 +1245,7 @@ pub fn cue_marks(cues: &[booth_cli::export::Cue]) -> Vec<CueMark> {
                 .map(|rgb| [rgb.r, rgb.g, rgb.b])
                 .unwrap_or_else(|| cue_color(cue.hot_cue)),
             loop_end_ms: loop_end(cue),
+            yours: false,
         })
         .collect()
 }
@@ -1773,8 +1797,13 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         Job::Retag(tracks) => retag(&tracks, reporter),
         Job::WriteTags { id, path, changes } => {
             let result = write_file_tags(&path, &changes).map_err(|e| format!("{e:#}"));
+            say_what_it_says(id, &path, reporter);
             let _ = reporter.tx.send(Update::TagsWritten { id, path, result });
             (reporter.wake)();
+            Ok(())
+        }
+        Job::ReadTags { run, tracks } => {
+            read_tags(run, &tracks, reporter);
             Ok(())
         }
         Job::Identify { tracks, key } => identify(&tracks, &key, reporter),
@@ -2035,6 +2064,39 @@ fn verify_all(
         }
     }
     Ok(())
+}
+
+/// Tell the window what a file Booth has written now says, so that its own
+/// writing is not later taken for somebody else's.
+fn say_what_it_says(id: u32, path: &Path, reporter: &Channel) {
+    match crate::said::Said::read(path) {
+        Ok(said) => {
+            let _ = reporter.tx.send(Update::Reread { id, said: Box::new(said) });
+        }
+        Err(e) => crate::warn!("reading {} back: {e:#}", path.display()),
+    }
+}
+
+fn read_tags(run: u64, tracks: &[(u32, PathBuf)], reporter: &Channel) {
+    use rayon::prelude::*;
+
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    tracks.par_iter().for_each(|(id, path)| {
+        if reporter.cancelled() {
+            return;
+        }
+        let said = match crate::said::Said::read(path) {
+            Ok(said) => Some(Box::new(said)),
+            Err(e) => {
+                crate::warn!("reading the tags of {}: {e:#}", path.display());
+                None
+            }
+        };
+        let _ = reporter.tx.send(Update::TagsRead { run, id: *id, path: path.clone(), said });
+        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = reporter.tx.send(Update::Progress { done, total: tracks.len() });
+        (reporter.wake)();
+    });
 }
 
 /// Hash tracks that have none, so they can be compared with the rest.
@@ -2547,6 +2609,7 @@ fn retag(tracks: &[Retag], reporter: &Channel) -> anyhow::Result<()> {
         };
         match booth_cli::tag::write_tags(&track.path, &metadata, track.on_existing, None) {
             Ok(outcome) => {
+                say_what_it_says(track.id, &track.path, reporter);
                 let fields: Vec<&str> = outcome.written.iter().map(|field| field.label()).collect();
                 let _ = reporter.tx.send(Update::Line(format!(
                     "{}: {}",

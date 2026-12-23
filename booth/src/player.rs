@@ -79,6 +79,16 @@ impl Span {
     }
 }
 
+/// Where a position past a loop's end lands once it is brought back into the
+/// loop by whole loops: the same distance into the loop as it was into the
+/// pass it had run on to.
+pub fn wrap_into(span: Span, at: f64) -> f64 {
+    match span.len() > 0.0 && at >= span.end {
+        true => span.start + (at - span.start) % span.len(),
+        false => at,
+    }
+}
+
 /// Fill an output buffer from a sound, and say where playback got to.
 ///
 /// `position` and the return value are in source frames, fractional because the
@@ -310,6 +320,23 @@ impl Player {
     /// played as a jump, so that a cue that only looks like a loop is not a
     /// button that silently does something else. Returns whether it took.
     pub fn enter_loop(&self, start_secs: f64, end_secs: f64) -> bool {
+        if !self.hold_loop(start_secs, end_secs) {
+            return false;
+        }
+        self.seek_secs(start_secs);
+        true
+    }
+
+    /// Loop a stretch from wherever playback is, without jumping to its
+    /// start: what a beat-loop button does, and what changing a running
+    /// loop's length does.
+    ///
+    /// Playback before the stretch runs into it and is caught. Playback past
+    /// its end, as when a loop is halved while in its second half, is brought
+    /// back by whole loops, so it carries on at the same place in the bar
+    /// rather than at the start of the loop, which would put it off the beat.
+    /// Refused, as [`Player::enter_loop`] is, for an end not after the start.
+    pub fn hold_loop(&self, start_secs: f64, end_secs: f64) -> bool {
         let rate = self.sound_rate as f64;
         let span = Span {
             start: (start_secs.max(0.0) * rate).min(self.frames()),
@@ -321,7 +348,12 @@ impl Player {
         self.region.set(Some(span));
         self.engaged.set(true);
         let _ = self.commands.send(Command::Loop(Some(span)));
-        self.seek_secs(start_secs);
+        let at = self.shared.position();
+        if at >= span.end {
+            let back = wrap_into(span, at);
+            self.shared.set_position(back);
+            let _ = self.commands.send(Command::Seek(back));
+        }
         true
     }
 
@@ -598,6 +630,16 @@ mod tests {
         let end = fill(&mut out, 1, &sound, 2.0, 1.0, 1.0, looping);
         assert_eq!(out, vec![2.0, 3.0, 2.0, 3.0, 2.0, 3.0]);
         assert!(end < 4.0, "a looping track must not be reported as ended");
+    }
+
+    #[test]
+    fn halving_a_loop_while_in_its_second_half_keeps_the_place_in_the_bar() {
+        // Eight frames of loop from 100, halved to four while at 106: two
+        // frames into the second half is two frames into the new loop.
+        let halved = Span { start: 100.0, end: 104.0 };
+        assert_eq!(wrap_into(halved, 106.0), 102.0);
+        assert_eq!(wrap_into(halved, 103.0), 103.0, "already inside, left alone");
+        assert_eq!(wrap_into(halved, 113.5), 101.5, "more than one loop over");
     }
 
     #[test]

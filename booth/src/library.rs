@@ -544,6 +544,7 @@ pub fn take_prep(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis
     }
     take_grid(track, found);
 
+    let had = std::mem::take(&mut track.cues);
     track.cues = found
         .cues
         .iter()
@@ -557,8 +558,18 @@ pub fn take_prep(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis
                 .unwrap_or_else(|| crate::job::cue_color(cue.hot_cue)),
             // A loop the player saved stays one: see [`CueMark::loop_end_ms`].
             loop_end_ms: crate::job::loop_end(cue),
+            yours: true,
         })
         .collect();
+    // Only what the player changed is somebody's: the rest are this
+    // program's own cues, home from the drive it wrote them to.
+    for cue in &mut track.cues {
+        if let Some(same) = had.iter().find(|old| {
+            (old.letter, old.time_ms, old.loop_end_ms) == (cue.letter, cue.time_ms, cue.loop_end_ms)
+        }) {
+            cue.yours = same.yours;
+        }
+    }
     track.cues.sort_by_key(|cue| (cue.letter, cue.time_ms));
 
     take_phrases(track, found);
@@ -698,6 +709,52 @@ pub struct CueMark {
     /// wrote it back to the stick that way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_end_ms: Option<u32>,
+    /// Whether somebody put it there, rather than this program: placed, moved,
+    /// named or coloured here, saved on a player, or brought across from
+    /// rekordbox. Cueing works round these — see [`beside_yours`] — because
+    /// there is no undo, and a cue set by ear is work nothing can measure
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yours: bool,
+}
+
+/// How near two cues have to be to be one place: rule 9.1 of
+/// `docs/cue-rules.md`.
+const ONE_PLACE_MS: u32 = booth_cli::analysis::cues::TOGETHER_MS;
+
+/// The cues a pass over a track placed, with the ones that are somebody's own
+/// in `before` left exactly as they were.
+///
+/// A placed hot cue gives way where its letter is taken, or where one of
+/// theirs is already at that moment; a placed marker, where one of theirs is.
+/// The rest go in round them, which is what makes cueing a track with one cue
+/// set by hand still worth doing.
+///
+/// The marker at `start_ms` is kept first, whoever put it there: the first
+/// memory cue is the one the bars are counted from.
+pub fn beside_yours(before: &[CueMark], placed: Vec<CueMark>, start_ms: u32) -> Vec<CueMark> {
+    let yours: Vec<&CueMark> = before.iter().filter(|cue| cue.yours).collect();
+    if yours.is_empty() {
+        return placed;
+    }
+    let gives_way = |cue: &CueMark| {
+        yours.iter().any(|mine| {
+            let together = mine.time_ms.abs_diff(cue.time_ms) < ONE_PLACE_MS;
+            match cue.letter {
+                0 => mine.letter == 0 && together,
+                letter => mine.letter == letter || (mine.letter != 0 && together),
+            }
+        })
+    };
+    let mut cues: Vec<CueMark> = placed.into_iter().filter(|cue| !gives_way(cue)).collect();
+    cues.extend(yours.into_iter().cloned());
+    // Stable, so the buttons this placed keep the order they came in, which
+    // is the order their reasons are in.
+    cues.sort_by_key(|cue| match cue.letter {
+        0 => (0, cue.time_ms.abs_diff(start_ms) >= ONE_PLACE_MS, cue.time_ms),
+        _ => (1, cue.yours, 0),
+    });
+    cues
 }
 
 impl CueMark {
@@ -907,6 +964,16 @@ pub struct Track {
     /// shortened copy on a stick is not a record of anything.
     #[serde(default)]
     pub words_decided: Vec<String>,
+    /// Whether the words changed since the cues were last placed from them.
+    /// Finding words leaves the cues alone, so without this a track cued
+    /// before its words were found would count as cued from them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub words_uncued: bool,
+    /// Whether the analysis on its way was asked to replace everything, the
+    /// cues somebody set included. Not saved: a request lost with the queue
+    /// must not be granted to some later analysis.
+    #[serde(skip)]
+    pub starting_over: bool,
     /// Where the vocal stem is making a sound, split wherever the voice stops
     /// for a breath: (from, to) in milliseconds on the record's clock — see
     /// `booth_cli::transcribe::align::sounds`.
@@ -961,6 +1028,11 @@ pub struct Track {
     /// somebody's answer, and a file name is a guess.
     #[serde(default)]
     pub from_tags: bool,
+    /// What the file's own tags said when they were last read, which is how a
+    /// file retagged since is told from one the collection disagrees with on
+    /// purpose. See `said.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_said: Option<Box<crate::said::Said>>,
     /// Whether a fingerprint lookup has been tried, so a track with no match is
     /// not looked up again on every pass.
     #[serde(default)]
@@ -1118,6 +1190,8 @@ impl Track {
             downbeat_ms: None,
             beat_marks: Vec::new(),
             words_decided: Vec::new(),
+            words_uncued: false,
+            starting_over: false,
             sounds: Vec::new(),
             phrases: Vec::new(),
             cues: Vec::new(),
@@ -1140,6 +1214,7 @@ impl Track {
             parent: None,
             analyzed: false,
             from_tags: false,
+            file_said: None,
             identified: false,
             identified_surely: None,
             protected: false,
@@ -1218,6 +1293,7 @@ impl Track {
                     label: cue.label.clone(),
                     color: crate::job::cue_color(cue.letter),
                     loop_end_ms: cue.loop_end_ms,
+                    yours: true,
                 })
                 .collect();
             track.from_rekordbox.cues = true;
@@ -2156,7 +2232,10 @@ impl Library {
         // Cues are placed by hand against the audio, and the audio is the same
         // in both, so the copy's marks are as good as the kept one's. Two
         // different sets is a real question — one of them is somebody's work.
-        if kept.cues != copy.cues && !copy.cues.is_empty() {
+        let unowned = |cues: &[CueMark]| -> Vec<CueMark> {
+            cues.iter().map(|cue| CueMark { yours: false, ..cue.clone() }).collect()
+        };
+        if unowned(&kept.cues) != unowned(&copy.cues) && !copy.cues.is_empty() {
             let describe = |cues: &[CueMark]| plural(cues.len(), "cue");
             match kept.cues.is_empty() {
                 true => merge.adds.push((Field::Cues, describe(&copy.cues))),
@@ -2432,6 +2511,7 @@ impl Library {
             if track.refrains.is_empty() && !track.lyrics.is_empty() {
                 track.refrains = refrains_from(&track.lyrics, track.words_from);
             }
+            claim_older_cues(track);
         }
         Ok(library)
     }
@@ -2446,6 +2526,21 @@ impl Library {
         std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&temporary, path)?;
         Ok(())
+    }
+}
+
+/// Mark the cues in a collection from before [`CueMark::yours`] that can still
+/// be told to be somebody's.
+///
+/// Two can. What rekordbox gave, on a track not cued from its words since:
+/// that replaced them, and wrote down that it had. And a hot cue with no name,
+/// because every one this program places has one. A placed cue that was only
+/// dragged or renamed reads the same as one that was not, and stays this
+/// program's.
+fn claim_older_cues(track: &mut Track) {
+    let imported = track.from_rekordbox.cues && track.words_decided.is_empty();
+    for cue in &mut track.cues {
+        cue.yours |= imported || (cue.letter != 0 && cue.label.trim().is_empty());
     }
 }
 
@@ -2708,6 +2803,36 @@ mod tests {
 
     fn edges(phrases: &[Phrase]) -> Vec<(u32, u32, String)> {
         phrases.iter().map(|p| (p.start_ms, p.end_ms, p.kind.clone())).collect()
+    }
+
+    #[test]
+    fn an_older_collections_cues_are_claimed_where_they_can_only_be_somebodys() {
+        let cue = |letter, label: &str| CueMark {
+            letter,
+            time_ms: 1_000,
+            label: label.into(),
+            color: [1, 2, 3],
+            loop_end_ms: None,
+            yours: false,
+        };
+        let claimed = |track: &mut Track| -> Vec<bool> {
+            claim_older_cues(track);
+            track.cues.iter().map(|cue| cue.yours).collect()
+        };
+        let mut track = Track::placeholder(1);
+        track.cues = vec![cue(0, ""), cue(1, "Drop"), cue(2, "")];
+        assert_eq!(claimed(&mut track), [false, false, true], "only the one with no name");
+
+        let mut track = Track::placeholder(1);
+        track.from_rekordbox.cues = true;
+        track.cues = vec![cue(0, "Start"), cue(1, "Drop")];
+        assert_eq!(claimed(&mut track), [true, true], "all that rekordbox gave");
+
+        let mut track = Track::placeholder(1);
+        track.from_rekordbox.cues = true;
+        track.words_decided = vec!["cued since".into()];
+        track.cues = vec![cue(0, "Start"), cue(1, "Drop")];
+        assert_eq!(claimed(&mut track), [false, false], "rekordbox's were replaced");
     }
 
     #[test]
@@ -3154,6 +3279,7 @@ mod tests {
             label: "mine".into(),
             color: [1, 2, 3],
             loop_end_ms: None,
+            yours: false,
         }];
 
         track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, None);
@@ -3354,6 +3480,7 @@ mod tests {
                 label: String::new(),
                 color: [1, 2, 3],
                 loop_end_ms: None,
+                yours: false,
             }];
         }
         library.add_playlist("Saturday peak", "").unwrap();
@@ -4341,6 +4468,7 @@ mod what_the_deck_did {
             label: "drop".into(),
             color: [1, 2, 3],
             loop_end_ms: None,
+            yours: false,
         }];
         track
     }
@@ -4370,6 +4498,7 @@ mod what_the_deck_did {
             label: String::new(),
             color: [0; 3],
             loop_end_ms: Some(13_875),
+            yours: false,
         };
         cue.move_to(20_000);
         assert_eq!((cue.time_ms, cue.loop_end_ms), (20_000, Some(21_875)));

@@ -28,9 +28,9 @@ pub(super) struct RulesetForm {
 /// What a ruleset does to the selected track, worked out when either changes
 /// rather than every frame.
 pub(super) struct RulesetPreview {
-    /// The text, the track, and enough of the track to notice it was analysed
-    /// or had its words read while Settings was open.
-    of: (String, u32, usize, usize, usize),
+    /// The text, the track, and enough of the track to notice it was analysed,
+    /// had its words read or was given a cue by hand while Settings was open.
+    of: (String, u32, usize, usize, usize, Vec<CueMark>),
     said: String,
 }
 
@@ -60,11 +60,16 @@ fn reading(ui: &mut Ui, read: &ruleset::Reading) {
 }
 
 /// A track's cues under `rules`: the markers it would have anyway, and the
-/// buttons they give it.
-fn cues_under(rules: &Rules, work: &CueWork, assembled: &[CueMark]) -> Vec<CueMark> {
+/// buttons they give it, round the ones in `before` that are somebody's own.
+fn cues_under(
+    rules: &Rules,
+    work: &CueWork,
+    before: &[CueMark],
+    assembled: &[CueMark],
+) -> Vec<CueMark> {
     let mut cues: Vec<CueMark> = assembled.iter().filter(|cue| cue.letter == 0).cloned().collect();
     cues.extend(job::cue_marks(&rules.place(work.start, &work.beats, &work.candidates)));
-    cues
+    crate::library::beside_yours(before, cues, work.start)
 }
 
 /// The account of a track's buttons under a ruleset, for the cue analysis:
@@ -87,7 +92,7 @@ fn account(name: &str, rules: &Rules, cues: &[CueMark], grid: &[u32]) -> Vec<Str
             "{}:  {}{bar} - {}",
             cue.name(),
             crate::config::clock(cue.time_ms),
-            cue.label
+            if cue.yours { "yours" } else { cue.label.as_str() }
         ));
     }
     said.extend(rules.said().into_iter().map(|rule| format!("rule: {rule}")));
@@ -101,11 +106,12 @@ impl App {
     pub(super) fn by_the_ruleset(
         &self,
         work: &CueWork,
+        before: &[CueMark],
         assembled: &[CueMark],
     ) -> Option<(Vec<CueMark>, Vec<String>)> {
         let chosen = self.config.cue_rules.in_force()?;
         let rules = ruleset::read(&chosen.text).rules;
-        let cues = cues_under(&rules, work, assembled);
+        let cues = cues_under(&rules, work, before, assembled);
         let said = account(&chosen.name, &rules, &cues, &work.beats);
         Some((cues, said))
     }
@@ -118,13 +124,11 @@ impl App {
     /// Quick Cues would pass over every track that had one.
     pub(super) fn recue_analyzed(&mut self, id: u32, bands: &[u8]) {
         let Some(chosen) = self.config.cue_rules.in_force() else { return };
-        let Some(track) = self.library.get(id).filter(|track| !track.from_rekordbox.cues) else {
-            return;
-        };
+        let Some(track) = self.library.get(id) else { return };
         let rules = ruleset::read(&chosen.text).rules;
         let drums = drum_picture(track);
         let work = cue_work(track, Some(bands), drums.as_deref());
-        let cues = cues_under(&rules, &work, &track.cues);
+        let cues = cues_under(&rules, &work, &track.cues, &track.cues);
         if let Some(track) = self.library.get_mut(id) {
             track.cues = cues;
         }
@@ -133,13 +137,22 @@ impl App {
     /// Where a ruleset would put the buttons on the selected track.
     fn ruleset_preview(&mut self, text: &str) -> Option<String> {
         let track = self.library.get(self.selected?)?;
-        let of = (text.to_string(), track.id, track.beats, track.phrases.len(), track.lyrics.len());
+        let yours = track.cues.iter().filter(|cue| cue.yours).cloned().collect();
+        let of = (
+            text.to_string(),
+            track.id,
+            track.beats,
+            track.phrases.len(),
+            track.lyrics.len(),
+            yours,
+        );
         if let Some(have) = self.ruleset_previews.iter().find(|have| have.of == of) {
             return Some(have.said.clone());
         }
         let bands = crate::library::cached_waveform(track.id, &track.sources());
         let work = cue_work(track, bands.as_deref(), drum_picture(track).as_deref());
-        let mut cues = cues_under(&ruleset::read(text).rules, &work, &[]);
+        let mut cues = cues_under(&ruleset::read(text).rules, &work, &track.cues, &[]);
+        cues.retain(|cue| cue.letter != 0);
         cues.sort_by_key(|cue| cue.letter);
         let title = track.display_title();
         let said = match cues.is_empty() {
@@ -174,8 +187,8 @@ impl App {
             ui,
             "How the eight hot cues are chosen. Changing this moves nothing by itself: it is \
              what the next analysis, Quick cues or Precise cues goes by, and those replace the \
-             hot cues a track has. Shift-click Quick cues to go over tracks already cued. The \
-             memory cues are the same whichever is chosen.",
+             cues Booth placed. Cues you set stay. Shift-click Quick cues to go over tracks \
+             already cued. The memory cues are the same whichever is chosen.",
         );
         ui.add_space(4.0);
 
