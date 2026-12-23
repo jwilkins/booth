@@ -961,6 +961,12 @@ enum Pending {
     /// The player's reloop/exit button: leave the loop playing, or go back
     /// into the one last left.
     ReloopOrExit,
+    /// The 4 and 8 buttons: start a loop that many beats long where the deck
+    /// is, or, in a loop, halve it (4) or double it (8).
+    BeatLoop {
+        id: u32,
+        press: u8,
+    },
     /// Make a hot cue a loop of so many bars from where it is, or, with
     /// `None`, a plain cue again.
     SetLoop {
@@ -8917,6 +8923,12 @@ impl App {
             },
             words: &track.lyrics,
             aligning: self.editing_grid,
+            looping: self
+                .player
+                .as_ref()
+                .filter(|player| player.loaded() == Some(track.id))
+                .and_then(|player| player.looping())
+                .map(|(start, end)| ((start * 1000.0) as u32, (end * 1000.0) as u32)),
         };
         // Drawn before anything below touches the collection: `waveform`
         // borrows the cached picture out of the window's own state, and that
@@ -9387,6 +9399,46 @@ impl App {
                 .clicked();
             if clicked {
                 self.pending.push(Pending::ReloopOrExit);
+            }
+        }
+
+        // 4 and 8: a beat loop where the deck is, and once in one, half and
+        // twice its length. Two buttons rather than four (start, start,
+        // halve, double) because a DJ reaching for a loop wants the length
+        // to be one press away whether a loop is running or not.
+        let running = player.looping().filter(|_| loaded);
+        for press in [4u8, 8] {
+            let help = match running {
+                Some((start, end)) => {
+                    let now = beats_long(end - start, track.bpm);
+                    let then = match press {
+                        4 => beats_long((end - start) / 2.0, track.bpm),
+                        _ => beats_long((end - start) * 2.0, track.bpm),
+                    };
+                    format!(
+                        "{} the loop: {now} to {then}",
+                        if press == 4 { "Halve" } else { "Double" }
+                    )
+                }
+                None => format!(
+                    "Loop {press} beats from the nearest beat. In a loop, 4 halves it and 8 \
+                     doubles it."
+                ),
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(press.to_string())
+                            .font(theme::mono(10.5))
+                            .color(theme::text()),
+                    )
+                    .fill(theme::booth_2())
+                    .min_size(egui::vec2(22.0, 18.0)),
+                )
+                .on_hover_text(help)
+                .clicked()
+            {
+                self.pending.push(Pending::BeatLoop { id: track.id, press });
             }
         }
 
@@ -10935,6 +10987,7 @@ impl App {
                 }
                 Pending::LoopDeck { id, time_ms, end_ms } => self.press_loop(id, time_ms, end_ms),
                 Pending::ReloopOrExit => self.reloop_or_exit(),
+                Pending::BeatLoop { id, press } => self.press_beat_loop(id, press),
                 Pending::SetLoop { id, which, bars } => {
                     touched |= self.set_loop(id, which, bars);
                 }
@@ -11387,6 +11440,42 @@ impl App {
         }
     }
 
+    /// 4 or 8 pressed. See [`beat_loop`] for what each does.
+    fn press_beat_loop(&mut self, id: u32, press: u8) {
+        let Some(track) = self.library.get(id) else { return };
+        let beats = beat_times(track);
+        let duration_secs = track.duration_secs;
+        let Some(player) = &self.player else { return };
+        let loaded = player.loaded() == Some(id);
+        let (at, looping) = match loaded {
+            true => (player.position_secs(), player.looping()),
+            // Not on the deck yet: the playhead is where it will start, and a
+            // loop already pressed for it is the one to halve or double.
+            false => (
+                self.playhead_ms.unwrap_or(0) as f64 / 1000.0,
+                self.armed_loop
+                    .filter(|(armed, ..)| *armed == id)
+                    .map(|(_, start, end)| (start as f64 / 1000.0, end as f64 / 1000.0)),
+            ),
+        };
+        let (start, end) = match beat_loop(&beats, at, looping, press as usize, duration_secs) {
+            Ok(span) => span,
+            Err(why) => {
+                self.note(why, theme::amber());
+                return;
+            }
+        };
+        match loaded {
+            true => {
+                player.hold_loop(start, end);
+            }
+            false => {
+                self.armed_loop =
+                    Some((id, (start * 1000.0).round() as u32, (end * 1000.0).round() as u32));
+            }
+        }
+    }
+
     fn reloop_or_exit(&mut self) {
         let Some(player) = &self.player else { return };
         if self.selected.is_none() || player.loaded() != self.selected {
@@ -11422,7 +11511,12 @@ impl App {
         let start = track.cues[at].time_ms;
         let end = match bars {
             None => None,
-            Some(bars) => match loop_end_on_grid(&beats, start, bars as usize, duration_ms) {
+            Some(bars) => match loop_end_on_grid(
+                &beats,
+                start,
+                bars as usize * crate::library::BEATS_PER_BAR,
+                duration_ms,
+            ) {
                 Some(end) => Some(end),
                 None => {
                     self.note("a loop needs a beat grid to count its bars on", theme::amber());
@@ -17845,7 +17939,7 @@ pub(crate) fn time_text(ms: u32) -> String {
     format!("{}:{:02}.{:02}", total / 60, total % 60, (ms % 1000) / 10)
 }
 
-/// Where a loop of `bars` bars from `start_ms` ends, on a grid of beat times.
+/// Where a loop `long` beats long from `start_ms` ends, on a grid of beat times.
 ///
 /// As long as that many bars are from the beat nearest the start, and added
 /// to the start itself: a cue a few milliseconds off its beat still gets a
@@ -17854,13 +17948,12 @@ pub(crate) fn time_text(ms: u32) -> String {
 /// the grid goes on at its last spacing. Cut at the end of the track, since a
 /// player cannot loop sound that is not there; `None` when there is no grid,
 /// or the loop would have nothing in it.
-fn loop_end_on_grid(beats: &[u32], start_ms: u32, bars: usize, duration_ms: u32) -> Option<u32> {
-    use crate::library::BEATS_PER_BAR;
-    if beats.len() < 2 || bars == 0 {
+fn loop_end_on_grid(beats: &[u32], start_ms: u32, long: usize, duration_ms: u32) -> Option<u32> {
+    if beats.len() < 2 || long == 0 {
         return None;
     }
     let from = (0..beats.len()).min_by_key(|at| beats[*at].abs_diff(start_ms))?;
-    let to = from + bars * BEATS_PER_BAR;
+    let to = from + long;
     let beat_end = match beats.get(to) {
         Some(end) => *end as u64,
         None => {
@@ -17872,6 +17965,73 @@ fn loop_end_on_grid(beats: &[u32], start_ms: u32, bars: usize, duration_ms: u32)
     let length = beat_end.saturating_sub(beats[from] as u64);
     let end = (start_ms as u64 + length).min(duration_ms as u64) as u32;
     (end > start_ms).then_some(end)
+}
+
+/// A loop's length said in beats, the way a player shows it: "4 beats",
+/// "1/2 beat". In seconds where the tempo is not known.
+fn beats_long(secs: f64, bpm: f64) -> String {
+    if bpm <= 0.0 {
+        return format!("{secs:.2}s");
+    }
+    let beats = secs * bpm / 60.0;
+    if beats >= 0.99 {
+        let whole = beats.round();
+        return match whole as u32 {
+            1 => "1 beat".to_string(),
+            n => format!("{n} beats"),
+        };
+    }
+    format!("1/{} beat", (1.0 / beats).round() as u32)
+}
+
+/// What pressing 4 or 8 does, as the loop it leaves the deck in, in seconds.
+///
+/// Out of a loop, either starts one that many beats long at the beat nearest
+/// the deck: the nearest rather than the last one passed, as a player with
+/// quantize on does, so a press a hair early is not a loop a whole beat back.
+/// The deck is not moved, so a loop starting just ahead of it is run into.
+///
+/// In a loop, 4 halves it and 8 doubles it, from the same start. That is in
+/// seconds rather than counted again on the grid, so that halving and then
+/// doubling is the loop it was, and a loop pressed from a hot cue keeps the
+/// length it was saved with whatever the grid says now. Halving stops at a
+/// sixteenth of a beat, below which a loop is a buzz rather than a beat; and
+/// doubling is refused rather than cut short when it would run off the end of
+/// the track, because a loop that silently stopped doubling at the end would
+/// be one the next press could not halve back.
+fn beat_loop(
+    beats: &[u32],
+    at_secs: f64,
+    looping: Option<(f64, f64)>,
+    press: usize,
+    duration_secs: f64,
+) -> Result<(f64, f64), &'static str> {
+    if let Some((start, end)) = looping {
+        let length = end - start;
+        let beat_secs = match beat_in(beats, (start * 1000.0) as u32) {
+            Some(at) if at + 1 < beats.len() => (beats[at + 1] - beats[at]) as f64 / 1000.0,
+            _ => 0.5,
+        };
+        return match press {
+            4 if length / 2.0 < beat_secs / 16.0 - 1e-9 => {
+                Err("that is as short as a loop goes: a sixteenth of a beat")
+            }
+            4 => Ok((start, start + length / 2.0)),
+            _ if start + length * 2.0 > duration_secs + 1e-9 => {
+                Err("twice the loop would run past the end of the track")
+            }
+            _ => Ok((start, start + length * 2.0)),
+        };
+    }
+    if beats.len() < 2 {
+        return Err("a beat loop needs a beat grid to count its beats on");
+    }
+    let duration_ms = (duration_secs * 1000.0) as u32;
+    let start = snap_to(beats, (at_secs * 1000.0).round() as u32, 1);
+    match loop_end_on_grid(beats, start, press, duration_ms) {
+        Some(end) if end - start >= 10 => Ok((start as f64 / 1000.0, end as f64 / 1000.0)),
+        _ => Err("too close to the end of the track for a loop"),
+    }
 }
 
 /// The nearest beat to a time, counting only every `every`th one.
@@ -27187,23 +27347,93 @@ mod tests {
         // Beats 500 ms apart for two bars, then 400: a loop of one bar from
         // the second bar is 1,600 ms, not the 2,000 the first bar was.
         let beats = [0, 500, 1_000, 1_500, 2_000, 2_400, 2_800, 3_200, 3_600, 4_000];
-        assert_eq!(loop_end_on_grid(&beats, 2_000, 1, 60_000), Some(3_600));
+        assert_eq!(loop_end_on_grid(&beats, 2_000, 4, 60_000), Some(3_600));
         // Off its beat by a little, a loop keeps its length in whole bars.
-        assert_eq!(loop_end_on_grid(&beats, 2_010, 1, 60_000), Some(3_610));
+        assert_eq!(loop_end_on_grid(&beats, 2_010, 4, 60_000), Some(3_610));
     }
 
     #[test]
     fn a_loop_past_the_last_beat_carries_the_grid_on_and_stops_at_the_end() {
         let beats = [0, 500, 1_000, 1_500];
-        assert_eq!(loop_end_on_grid(&beats, 1_000, 1, 60_000), Some(3_000));
-        assert_eq!(loop_end_on_grid(&beats, 1_000, 2, 2_200), Some(2_200));
-        assert_eq!(loop_end_on_grid(&beats, 2_200, 1, 2_200), None, "a loop with nothing in it");
+        assert_eq!(loop_end_on_grid(&beats, 1_000, 4, 60_000), Some(3_000));
+        assert_eq!(loop_end_on_grid(&beats, 1_000, 8, 2_200), Some(2_200));
+        assert_eq!(loop_end_on_grid(&beats, 2_200, 4, 2_200), None, "a loop with nothing in it");
+    }
+
+    /// A beat every half second, a hundred of them: 120 bpm for 50 seconds.
+    fn half_second_beats() -> Vec<u32> {
+        (0..100).map(|beat| beat * 500).collect()
+    }
+
+    #[test]
+    fn out_of_a_loop_4_and_8_loop_that_many_beats_from_the_nearest_beat() {
+        let beats = half_second_beats();
+        assert_eq!(beat_loop(&beats, 1.2, None, 4, 60.0), Ok((1.0, 3.0)));
+        // Nearest rather than last passed: a press just before a beat is a
+        // loop from that beat, not from the one before it.
+        assert_eq!(beat_loop(&beats, 1.4, None, 8, 60.0), Ok((1.5, 5.5)));
+    }
+
+    #[test]
+    fn in_a_loop_4_halves_it_and_8_doubles_it_from_the_same_start() {
+        let beats = half_second_beats();
+        let four = Some((10.0, 12.0));
+        assert_eq!(beat_loop(&beats, 11.0, four, 4, 60.0), Ok((10.0, 11.0)));
+        assert_eq!(beat_loop(&beats, 11.0, four, 8, 60.0), Ok((10.0, 14.0)));
+    }
+
+    #[test]
+    fn halving_then_doubling_is_the_loop_it_was() {
+        // Kept in seconds rather than counted again in whole milliseconds,
+        // which after a few halvings at 128 bpm would not come back.
+        let beats: Vec<u32> = (0..400).map(|beat| (beat as f64 * 468.75).round() as u32).collect();
+        let mut span = (30.0, 30.0 + 4.0 * 0.468_75);
+        for _ in 0..5 {
+            span = beat_loop(&beats, span.0, Some(span), 4, 180.0).unwrap();
+        }
+        for _ in 0..5 {
+            span = beat_loop(&beats, span.0, Some(span), 8, 180.0).unwrap();
+        }
+        assert_eq!(span, (30.0, 30.0 + 4.0 * 0.468_75));
+    }
+
+    #[test]
+    fn halving_stops_at_a_sixteenth_of_a_beat() {
+        let beats = half_second_beats();
+        let sixteenth = Some((10.0, 10.0 + 0.5 / 16.0));
+        assert!(beat_loop(&beats, 10.0, sixteenth, 4, 60.0).is_err());
+        let eighth = Some((10.0, 10.0 + 0.5 / 8.0));
+        assert_eq!(beat_loop(&beats, 10.0, eighth, 4, 60.0), Ok((10.0, 10.0 + 0.5 / 16.0)));
+    }
+
+    #[test]
+    fn doubling_past_the_end_of_the_track_is_refused_rather_than_cut_short() {
+        let beats = half_second_beats();
+        assert!(beat_loop(&beats, 45.0, Some((44.0, 48.0)), 8, 50.0).is_err());
+        assert_eq!(beat_loop(&beats, 45.0, Some((44.0, 48.0)), 4, 50.0), Ok((44.0, 46.0)));
+    }
+
+    #[test]
+    fn a_beat_loop_needs_a_grid_but_halving_a_running_loop_does_not() {
+        assert!(beat_loop(&[], 10.0, None, 4, 60.0).is_err());
+        // A loop a player saved on a track with no grid can still be halved.
+        assert_eq!(beat_loop(&[], 10.0, Some((10.0, 12.0)), 4, 60.0), Ok((10.0, 11.0)));
+    }
+
+    #[test]
+    fn a_loop_length_is_said_in_beats() {
+        assert_eq!(beats_long(2.0, 120.0), "4 beats");
+        assert_eq!(beats_long(0.5, 120.0), "1 beat");
+        assert_eq!(beats_long(0.25, 120.0), "1/2 beat");
+        assert_eq!(beats_long(0.5 / 16.0, 120.0), "1/16 beat");
+        assert_eq!(beats_long(1.5, 0.0), "1.50s");
     }
 
     #[test]
     fn a_loop_needs_a_grid_to_count_bars_on() {
-        assert_eq!(loop_end_on_grid(&[], 1_000, 2, 60_000), None);
-        assert_eq!(loop_end_on_grid(&[1_000], 1_000, 2, 60_000), None);
+        assert_eq!(loop_end_on_grid(&[], 1_000, 8, 60_000), None);
+        assert_eq!(loop_end_on_grid(&[0, 500, 1_000], 0, 0, 60_000), None, "a loop of no beats");
+        assert_eq!(loop_end_on_grid(&[1_000], 1_000, 8, 60_000), None);
     }
 
     #[test]
