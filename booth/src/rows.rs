@@ -6,6 +6,8 @@
 //! rather than a number because it is a rank and should not look like a
 //! measurement.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, Color32, Rect, Sense, Ui, Vec2};
 
 use crate::library::Track;
@@ -695,12 +697,14 @@ pub enum Branch {
     Stem,
 }
 
-/// What the menu needs to know that the row itself cannot see.
+/// What the row and its menu need to know that the track does not say.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Menu<'a> {
     /// Whether the file already sits under the library folder, which decides
     /// whether copying it in is offered at all.
     pub in_library: bool,
+    /// Whether the file the row plays from is not there.
+    pub gone: bool,
     /// Whether anything is playing this track now.
     pub playing: bool,
     /// Whether a playlist is what is being shown, which is the only place
@@ -871,18 +875,19 @@ pub fn row(
                     );
                 }
             }
-            // The whole path, trimmed from the front when it will not fit, so
-            // that the file name is always the part that survives.
+            // The whole path from its beginning, which is the part that says
+            // which drive or folder it came from.
             Column::Location => {
-                let font = theme::mono(10.0);
-                let location = fit_tail(&painter, &font, &location_of(track), width - 8.0);
-                painter.text(
-                    egui::pos2(x, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    location,
-                    font,
-                    theme::dim(),
+                let color = if menu.gone { theme::alert() } else { theme::dim() };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    location_of(track),
+                    theme::mono(10.0),
+                    color,
                 );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width - 8.0);
+                let galley = painter.layout_job(job);
+                let top = rect.center().y - galley.size().y / 2.0;
+                painter.galley(egui::pos2(x, top), galley, color);
             }
         }
         left += full;
@@ -1077,66 +1082,30 @@ fn wheel(key: &str) -> u32 {
     number * 4 + side
 }
 
+/// The file a row plays from.
+///
+/// For a companion, the stem it is made of rather than its parent's file: a
+/// row that names somebody else's path is worse than one that names none.
+pub fn file_of(track: &Track) -> PathBuf {
+    track.sources().into_iter().next().unwrap_or_else(|| track.path.clone())
+}
+
 /// Where a track's file is, folder and file name both.
 ///
 /// Home is `~`, because most of a path under it is the same for every track and
-/// says nothing. When the column is too narrow for the rest, it is the *front*
-/// that goes — see [`fit_tail`] — because the end is the part that identifies
-/// the file.
+/// says nothing. When the column is too narrow for the rest, it is the *end*
+/// that goes: the start says which drive or whose folder a file came from,
+/// which is what is wanted of one that is missing, and the title is in a
+/// column of its own. The whole path is in the row's hover text.
 pub fn location_of(track: &Track) -> String {
-    // For a companion, the stem it is made of rather than its parent's file:
-    // a row that names somebody else's path is worse than one that names none.
-    // An instrumental is two files, and the first of them is enough to say
-    // which folder to look in, which is what the column is read for.
-    let shown = match track.sources().first() {
-        Some(path) => path.display().to_string(),
-        None => track.path.display().to_string(),
-    };
-    match std::env::var_os("HOME").map(|home| home.to_string_lossy().into_owned()) {
-        Some(home) if !home.is_empty() && shown.starts_with(&home) => {
-            format!("~{}", &shown[home.len()..])
-        }
-        _ => shown,
+    let file = file_of(track);
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    // By folder and not by letter, so that `/Users/jo` does not turn
+    // `/Users/jonas/Music` into `~nas/Music`.
+    match home.as_ref().and_then(|home| file.strip_prefix(home).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => file.display().to_string(),
     }
-}
-
-/// Trim a string from the front until it fits, marking where it was cut.
-///
-/// The opposite of the usual truncation, and deliberately: a path clipped at
-/// the end is every path in the same folder looking identical, which is the one
-/// thing this column exists not to do.
-fn fit_tail(painter: &egui::Painter, font: &egui::FontId, text: &str, width: f32) -> String {
-    let measure = |value: &str| {
-        painter.layout_no_wrap(value.to_string(), font.clone(), Color32::WHITE).size().x
-    };
-    if measure(text) <= width {
-        return text.to_string();
-    }
-
-    // Cut on path separators where possible, so what is left still reads as a
-    // path rather than as a word chopped in half.
-    let mut best: Option<String> = None;
-    for (at, _) in text.match_indices('/') {
-        let candidate = format!("…{}", &text[at..]);
-        if measure(&candidate) <= width {
-            best = Some(candidate);
-            break;
-        }
-    }
-    if let Some(fitted) = best {
-        return fitted;
-    }
-
-    // No separator left that fits: fall back to characters, so a very narrow
-    // column still shows the end of the file name rather than nothing.
-    let mut start = 0;
-    for (at, _) in text.char_indices() {
-        start = at;
-        if measure(&format!("…{}", &text[at..])) <= width {
-            break;
-        }
-    }
-    format!("…{}", &text[start..])
 }
 
 fn text(
@@ -1564,6 +1533,10 @@ mod tests {
 
         track.path = "/mnt/usb/Batu/Marius.flac".into();
         assert_eq!(location_of(&track), "/mnt/usb/Batu/Marius.flac");
+
+        // Somebody else's home that begins with the same letters is not ours.
+        track.path = PathBuf::from(format!("{home}elsewhere/Marius.flac"));
+        assert_eq!(location_of(&track), format!("{home}elsewhere/Marius.flac"));
     }
 
     #[test]
