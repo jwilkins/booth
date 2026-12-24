@@ -545,6 +545,11 @@ pub struct App {
     /// start and end in milliseconds. Played once the track lands, so that
     /// pressing a loop and then space is a loop, as it is on a loaded track.
     armed_loop: Option<(u32, u32, u32)>,
+    /// The hot cue the loop on the deck was pressed from or saved to, as its
+    /// track and letter. Kept rather than worked out from which cue has the
+    /// same start and end, because two buttons can hold the same loop and only
+    /// the last one touched is the one being worked on.
+    loop_cue: Option<(u32, u8)>,
     /// The cue being named, and the text as typed.
     cue_entry: (Option<(u32, usize)>, String),
     /// The same, for the field in a cue's right-click menu. Its own, because
@@ -1085,6 +1090,8 @@ enum Pending {
     /// over and over until it is left.
     LoopDeck {
         id: u32,
+        /// The hot cue pressed, so that 4 and 8 can resize it with the loop.
+        letter: u8,
         time_ms: u32,
         end_ms: u32,
     },
@@ -1535,6 +1542,7 @@ impl App {
             drive_broken: Vec::new(),
             playhead_ms: None,
             armed_loop: None,
+            loop_cue: None,
             prep_height: PREP_HEIGHT_AT_FIRST,
             cue_entry: (None, String::new()),
             cue_menu: (None, String::new()),
@@ -9413,6 +9421,12 @@ impl App {
         // halve, double) because a DJ reaching for a loop wants the length
         // to be one press away whether a loop is running or not.
         let running = player.looping().filter(|_| loaded);
+        let with_cue = match self.looped_cue(track) {
+            Some(letter) => {
+                format!(", and hot cue {} with it", char::from(b'A' + (letter - 1).min(7)))
+            }
+            None => String::new(),
+        };
         for press in [4u8, 8] {
             let help = match running {
                 Some((start, end)) => {
@@ -9422,7 +9436,7 @@ impl App {
                         _ => beats_long((end - start) * 2.0, track.bpm),
                     };
                     format!(
-                        "{} the loop: {now} to {then}",
+                        "{} the loop{with_cue}: {now} to {then}",
                         if press == 4 { "Halve" } else { "Double" }
                     )
                 }
@@ -9546,6 +9560,7 @@ impl App {
             );
 
             let at = self.playhead_ms;
+            let looping = self.active_loop(track.id).is_some();
             let under = self.playhead_cue(track).map(|(at, _)| at);
             let memory = track.cues.iter().filter(|cue| cue.letter == 0).count();
             for letter in 0..=8u8 {
@@ -9626,6 +9641,9 @@ impl App {
                                     .to_string(),
                             }
                         ),
+                        None if letter != 0 && looping => {
+                            "click to save the loop here as a hot loop".to_string()
+                        }
                         None => "click to put a cue at the playhead".to_string(),
                     });
 
@@ -9868,7 +9886,12 @@ impl App {
                             self.playhead_ms = Some(cue.time_ms);
                             self.pending.push(match cue.loop_end_ms {
                                 Some(end_ms) if letter != 0 && end_ms > cue.time_ms => {
-                                    Pending::LoopDeck { id: track.id, time_ms: cue.time_ms, end_ms }
+                                    Pending::LoopDeck {
+                                        id: track.id,
+                                        letter,
+                                        time_ms: cue.time_ms,
+                                        end_ms,
+                                    }
                                 }
                                 _ => Pending::SeekDeck { id: track.id, time_ms: cue.time_ms },
                             });
@@ -10984,9 +11007,13 @@ impl App {
                     // was waiting for the track to land.
                     self.armed_loop = None;
                 }
-                Pending::LoopDeck { id, time_ms, end_ms } => self.press_loop(id, time_ms, end_ms),
+                Pending::LoopDeck { id, letter, time_ms, end_ms } => {
+                    self.press_loop(id, letter, time_ms, end_ms);
+                }
                 Pending::ReloopOrExit => self.reloop_or_exit(),
-                Pending::BeatLoop { id, press } => self.press_beat_loop(id, press),
+                Pending::BeatLoop { id, press } => {
+                    touched |= self.press_beat_loop(id, press);
+                }
                 Pending::SetLoop { id, which, bars } => {
                     touched |= self.set_loop(id, which, bars);
                 }
@@ -11429,8 +11456,9 @@ impl App {
     /// A hot loop pressed. On the deck if the track is on it; otherwise held
     /// for when it lands, the way a plain hot cue moves the playhead that the
     /// track then starts from.
-    fn press_loop(&mut self, id: u32, time_ms: u32, end_ms: u32) {
+    fn press_loop(&mut self, id: u32, letter: u8, time_ms: u32, end_ms: u32) {
         let Some(player) = &self.player else { return };
+        self.loop_cue = Some((id, letter));
         if player.loaded() == Some(id) {
             self.armed_loop = None;
             player.enter_loop(time_ms as f64 / 1000.0, end_ms as f64 / 1000.0);
@@ -11439,40 +11467,87 @@ impl App {
         }
     }
 
-    /// 4 or 8 pressed. See [`beat_loop`] for what each does.
-    fn press_beat_loop(&mut self, id: u32, press: u8) {
-        let Some(track) = self.library.get(id) else { return };
+    /// The loop this track is in, in seconds: the one playing if the track is
+    /// on the deck, or the one waiting for it to land if it is not.
+    fn active_loop(&self, id: u32) -> Option<(f64, f64)> {
+        match self.player.as_ref().filter(|player| player.loaded() == Some(id)) {
+            Some(player) => player.looping(),
+            None => self
+                .armed_loop
+                .filter(|(armed, ..)| *armed == id)
+                .map(|(_, start, end)| (start as f64 / 1000.0, end as f64 / 1000.0)),
+        }
+    }
+
+    /// The hot cue the active loop belongs to, by its letter.
+    ///
+    /// Only while the cue still holds that loop. One that has since been
+    /// dragged, given another length from its menu, or cleared and set again
+    /// is no longer what is playing, and resizing it from here would undo what
+    /// was just done to it.
+    fn looped_cue(&self, track: &Track) -> Option<u8> {
+        let (of, letter) = self.loop_cue.filter(|(of, _)| *of == track.id)?;
+        let (start, end) = loop_ms(self.active_loop(of)?);
+        track
+            .cues
+            .iter()
+            .find(|cue| cue.letter == letter)
+            // A millisecond of room: the deck keeps its loop in fractions of
+            // one, and the cue does not.
+            .filter(|cue| {
+                cue.time_ms.abs_diff(start) <= 1
+                    && cue.loop_end_ms.is_some_and(|held| held.abs_diff(end) <= 1)
+            })
+            .map(|cue| cue.letter)
+    }
+
+    /// 4 or 8 pressed. See [`beat_loop`] for what each does to the loop. A hot
+    /// cue the loop belongs to is resized with it, and the answer is whether
+    /// one was, so that the collection is saved.
+    fn press_beat_loop(&mut self, id: u32, press: u8) -> bool {
+        let Some(track) = self.library.get(id) else { return false };
         let beats = beat_times(track);
         let duration_secs = track.duration_secs;
-        let Some(player) = &self.player else { return };
-        let loaded = player.loaded() == Some(id);
-        let (at, looping) = match loaded {
-            true => (player.position_secs(), player.looping()),
-            // Not on the deck yet: the playhead is where it will start, and a
-            // loop already pressed for it is the one to halve or double.
-            false => (
-                self.playhead_ms.unwrap_or(0) as f64 / 1000.0,
-                self.armed_loop
-                    .filter(|(armed, ..)| *armed == id)
-                    .map(|(_, start, end)| (start as f64 / 1000.0, end as f64 / 1000.0)),
-            ),
+        let looping = self.active_loop(id);
+        // Asked before the loop changes, while the cue still matches it.
+        let saved = self.looped_cue(track);
+        let on_deck = self.player.as_ref().filter(|player| player.loaded() == Some(id));
+        let at = match on_deck {
+            Some(player) => player.position_secs(),
+            // Not on the deck yet: the playhead is where it will start.
+            None => self.playhead_ms.unwrap_or(0) as f64 / 1000.0,
         };
         let (start, end) = match beat_loop(&beats, at, looping, press as usize, duration_secs) {
             Ok(span) => span,
             Err(why) => {
                 self.note(why, theme::amber());
-                return;
+                return false;
             }
         };
-        match loaded {
-            true => {
+        let (start_ms, end_ms) = loop_ms((start, end));
+        match on_deck {
+            Some(player) => {
                 player.hold_loop(start, end);
             }
-            false => {
-                self.armed_loop =
-                    Some((id, (start * 1000.0).round() as u32, (end * 1000.0).round() as u32));
-            }
+            None => self.armed_loop = Some((id, start_ms, end_ms)),
         }
+        if looping.is_none() {
+            // A new loop, whatever cue the last one came from.
+            self.loop_cue = None;
+        }
+
+        let Some(letter) = saved else { return false };
+        let Some(cue) = self
+            .library
+            .get_mut(id)
+            .and_then(|track| track.cues.iter_mut().find(|cue| cue.letter == letter))
+        else {
+            return false;
+        };
+        cue.loop_end_ms = Some(end_ms);
+        cue.yours = true;
+        self.prep_changed(id);
+        true
     }
 
     fn reloop_or_exit(&mut self) {
@@ -11532,20 +11607,35 @@ impl App {
         true
     }
 
+    /// Put a cue at a moment, or, for a hot cue set while a loop is active,
+    /// save that loop on it, as a player does.
+    ///
+    /// The loop is saved from its own start and not from the playhead, which
+    /// is somewhere in the middle of it, and is not snapped again: it is
+    /// already where it was asked for, and what is saved should be what is
+    /// being heard. A memory cue stays a plain cue, because the bars are
+    /// counted from it.
     fn place_cue(&mut self, id: u32, letter: u8, time_ms: u32) {
         let Some(track) = self.library.get(id) else { return };
         let beats = beat_times(track);
-        let snapped = snap_to(&beats, time_ms, if letter == 0 { 4 } else { 1 });
+        let looped = self.active_loop(id).filter(|_| letter != 0).map(loop_ms);
+        let (snapped, loop_end_ms) = match looped {
+            Some((start, end)) => (start, Some(end)),
+            None => (snap_to(&beats, time_ms, if letter == 0 { 4 } else { 1 }), None),
+        };
+        if looped.is_some() {
+            self.loop_cue = Some((id, letter));
+        }
         let color =
             theme::CUE_COLORS[(letter.saturating_sub(1) as usize) % theme::CUE_COLORS.len()];
 
         let Some(track) = self.library.get_mut(id) else { return };
         match track.cues.iter_mut().find(|cue| cue.letter == letter) {
-            // Set afresh somewhere else, a hot cue is a cue, as it is when a
-            // deck's button is pressed in a new place.
+            // Set afresh, a hot cue is what is being set now, and not still
+            // the loop it was somewhere else.
             Some(cue) => {
                 cue.time_ms = snapped;
-                cue.loop_end_ms = None;
+                cue.loop_end_ms = loop_end_ms;
                 cue.yours = true;
             }
             None => track.cues.push(crate::library::CueMark {
@@ -11553,7 +11643,7 @@ impl App {
                 time_ms: snapped,
                 label: String::new(),
                 color: [color.r(), color.g(), color.b()],
-                loop_end_ms: None,
+                loop_end_ms,
                 yours: true,
             }),
         }
@@ -18114,6 +18204,11 @@ fn beats_long(secs: f64, bpm: f64) -> String {
     format!("1/{} beat", (1.0 / beats).round() as u32)
 }
 
+/// A loop in seconds, as the whole milliseconds a cue is kept in.
+fn loop_ms((start, end): (f64, f64)) -> (u32, u32) {
+    ((start * 1000.0).round() as u32, (end * 1000.0).round() as u32)
+}
+
 /// What pressing 4 or 8 does, as the loop it leaves the deck in, in seconds.
 ///
 /// Out of a loop, either starts one that many beats long at the beat nearest
@@ -22981,6 +23076,99 @@ mod tests {
                     let ctx = egui::Context::default();
                     app.apply_pending(&ctx);
                     assert_eq!(app.armed_loop, None);
+                }
+
+                /// B's and C's start and end, where they have been set.
+                fn loops(app: &App, id: u32) -> [Option<(u32, Option<u32>)>; 2] {
+                    let cues = &app.library.get(id).unwrap().cues;
+                    [2, 3].map(|letter| {
+                        let cue = cues.iter().find(|cue| cue.letter == letter)?;
+                        Some((cue.time_ms, cue.loop_end_ms))
+                    })
+                }
+
+                fn does(app: &mut App, want: Pending) {
+                    app.pending.push(want);
+                    app.apply_pending(&egui::Context::default());
+                }
+
+                // These run on the loop waiting for its track to land, which
+                // is the half of a loop there is without a sound card.
+
+                #[test]
+                fn a_hot_cue_set_in_a_loop_saves_the_loop_from_its_start() {
+                    let (mut app, id) = cued("loop-saved");
+                    app.armed_loop = Some((id, 30_000, 31_875));
+                    does(&mut app, Pending::PlaceCue { id, letter: 3, time_ms: 31_000 });
+                    assert_eq!(loops(&app, id)[1], Some((30_000, Some(31_875))));
+                }
+
+                #[test]
+                fn a_hot_cue_set_out_of_a_loop_or_in_another_tracks_is_a_plain_cue() {
+                    let (mut app, id) = cued("loop-not-saved");
+                    does(&mut app, Pending::PlaceCue { id, letter: 3, time_ms: 30_000 });
+                    assert_eq!(loops(&app, id)[1], Some((30_000, None)));
+                    app.armed_loop = Some((id + 1, 40_000, 41_875));
+                    does(&mut app, Pending::PlaceCue { id, letter: 3, time_ms: 30_000 });
+                    assert_eq!(loops(&app, id)[1], Some((30_000, None)));
+                }
+
+                #[test]
+                fn a_memory_cue_set_in_a_loop_stays_a_plain_cue() {
+                    let (mut app, id) = cued("loop-memory");
+                    app.library.get_mut(id).unwrap().cues.clear();
+                    app.armed_loop = Some((id, 30_000, 31_875));
+                    does(&mut app, Pending::PlaceCue { id, letter: 0, time_ms: 30_000 });
+                    assert_eq!(app.library.get(id).unwrap().cues[0].loop_end_ms, None);
+                }
+
+                #[test]
+                fn in_a_hot_loop_4_halves_the_cue_and_8_doubles_it() {
+                    let (mut app, id) = cued("loop-resized");
+                    app.armed_loop = Some((id, 30_000, 31_875));
+                    does(&mut app, Pending::PlaceCue { id, letter: 3, time_ms: 30_000 });
+                    does(&mut app, Pending::BeatLoop { id, press: 4 });
+                    assert_eq!(loops(&app, id)[1], Some((30_000, Some(30_938))));
+                    does(&mut app, Pending::BeatLoop { id, press: 8 });
+                    does(&mut app, Pending::BeatLoop { id, press: 8 });
+                    let (_, end) = loops(&app, id)[1].unwrap();
+                    assert!(end.unwrap().abs_diff(33_750) <= 2, "twice the loop was {end:?}");
+                }
+
+                #[test]
+                fn two_cues_on_one_loop_are_resized_one_at_a_time() {
+                    // How a set of lengths is made: save it, save it again on
+                    // the next button, halve that one.
+                    let (mut app, id) = cued("loop-pair");
+                    app.library.get_mut(id).unwrap().cues.retain(|cue| cue.letter != 2);
+                    app.armed_loop = Some((id, 30_000, 31_875));
+                    does(&mut app, Pending::PlaceCue { id, letter: 2, time_ms: 30_000 });
+                    does(&mut app, Pending::PlaceCue { id, letter: 3, time_ms: 30_000 });
+                    does(&mut app, Pending::BeatLoop { id, press: 4 });
+                    assert_eq!(
+                        loops(&app, id),
+                        [Some((30_000, Some(31_875))), Some((30_000, Some(30_938)))]
+                    );
+                }
+
+                #[test]
+                fn a_loop_that_is_no_longer_the_cues_leaves_the_cue_alone() {
+                    let (mut app, id) = cued("loop-parted");
+                    app.armed_loop = Some((id, 30_000, 31_875));
+                    does(&mut app, Pending::PlaceCue { id, letter: 3, time_ms: 30_000 });
+                    // Given another length from its menu while the old one runs.
+                    let which = which_cue(&app, id, 3);
+                    app.set_loop(id, which, Some(4));
+                    let four_bars = loops(&app, id)[1];
+                    does(&mut app, Pending::BeatLoop { id, press: 4 });
+                    assert_eq!(loops(&app, id)[1], four_bars);
+
+                    // And a new loop is not the cue's, though it starts there.
+                    app.armed_loop = None;
+                    app.playhead_ms = Some(30_000);
+                    does(&mut app, Pending::BeatLoop { id, press: 4 });
+                    does(&mut app, Pending::BeatLoop { id, press: 4 });
+                    assert_eq!(loops(&app, id)[1], four_bars);
                 }
 
                 /// Three memory cues, so that "the one with letter 0" is a
