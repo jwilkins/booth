@@ -577,6 +577,27 @@ pub struct Config {
     /// `None`, the default, asks every time, in Missing tracks.
     #[serde(default)]
     pub relink_auto: Option<f32>,
+    /// The confidence under which a match is not shown for review. `None`,
+    /// the default for all four of these, shows everything.
+    ///
+    /// Hides and never drops: what is under it stays in the inbox's file, is
+    /// counted where it would have been listed, and comes back when this is
+    /// lowered. One for each kind because their numbers do not compare: a
+    /// genre's 0.3 is a fair guess where a match's 30% is noise.
+    #[serde(default)]
+    pub match_min: Option<f32>,
+    /// The model activation under which a genre is not shown for review.
+    #[serde(default)]
+    pub genre_min: Option<f32>,
+    /// The share of heard lines under which found words are not shown for
+    /// review. Words with nothing heard to compare them with have no share,
+    /// and are always shown.
+    #[serde(default)]
+    pub words_min: Option<f32>,
+    /// How sure a file found for a missing track has to be to be shown in
+    /// Missing tracks.
+    #[serde(default)]
+    pub relink_min: Option<f32>,
     /// How much of what the collection knows reaches the files themselves.
     pub write_tags: WriteTags,
     /// The SQLCipher key rekordbox's own libraries are encrypted with.
@@ -1083,6 +1104,10 @@ impl Default for Config {
             genre_auto: None,
             words_auto: None,
             relink_auto: None,
+            match_min: None,
+            genre_min: None,
+            words_min: None,
+            relink_min: None,
             write_tags: WriteTags::default(),
             rekordbox_key: String::new(),
             onelibrary_key: String::new(),
@@ -1210,6 +1235,7 @@ impl Config {
         // The slider cannot leave the range, and a hand-edited file can.
         config.volume_level =
             config.volume_level.clamp(*VOLUME_LEVELS.start(), *VOLUME_LEVELS.end());
+        config.approve_only_what_is_shown();
         // One window each. A hand-edited file naming the same section twice
         // would have it drawn twice in one frame under one window id, which is
         // a state egui has no good answer for.
@@ -1222,6 +1248,26 @@ impl Config {
             }
         });
         config
+    }
+
+    /// Raise any automatic approval that sits under its kind's minimum to it.
+    ///
+    /// Something too unsure to be shown to a person is too unsure to be done
+    /// without telling them, and the two are set by separate sliders that
+    /// could otherwise be left the wrong way round.
+    pub fn approve_only_what_is_shown(&mut self) {
+        if let Some(min) = self.match_min {
+            self.autotag_score = self.autotag_score.max(f64::from(min));
+        }
+        for (auto, min) in [
+            (&mut self.genre_auto, self.genre_min),
+            (&mut self.words_auto, self.words_min),
+            (&mut self.relink_auto, self.relink_min),
+        ] {
+            if let (Some(auto), Some(min)) = (auto, min) {
+                *auto = auto.max(min);
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -1495,6 +1541,23 @@ mod tests {
         let config = Config::default();
         assert!(config.autotag_score > 1.0);
         assert!(config.identify, "a fingerprint is most of what fills a bare file in");
+    }
+
+    #[test]
+    fn a_settings_file_that_approves_what_it_would_not_show_is_read_as_approving_less() {
+        let dir = scratch("approve-hidden");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"autotag_score": 0.6, "match_min": 0.8, "genre_auto": 0.5, "genre_min": 0.3,
+                "relink_min": 0.7}"#,
+        )
+        .unwrap();
+        let config = Config::load(&path);
+        assert_eq!(config.autotag_score, f64::from(0.8_f32));
+        assert_eq!(config.genre_auto, Some(0.5), "already over what is shown");
+        assert_eq!(config.relink_auto, None, "a minimum turns no automation on");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

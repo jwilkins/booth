@@ -162,8 +162,17 @@ impl App {
         }
     }
 
-    /// Everything waiting, in the order the inbox lists it.
+    /// Everything waiting that is sure enough to show, in the order the inbox
+    /// lists it.
     pub(super) fn review_entries(&self) -> Vec<Entry> {
+        let mut entries = self.every_entry();
+        entries.retain(|entry| self.shows(entry.kind, entry.confidence));
+        review::order(&mut entries, &self.later);
+        entries
+    }
+
+    /// Everything waiting, shown or not, in no particular order.
+    fn every_entry(&self) -> Vec<Entry> {
         let mut entries: Vec<Entry> = Vec::new();
         entries.extend(self.questions.iter().map(|q| Entry {
             kind: Kind::Match,
@@ -190,16 +199,96 @@ impl App {
             id: *id,
             confidence: None,
         }));
-        review::order(&mut entries, &self.later);
         entries
     }
 
+    /// How many questions the inbox shows. What a minimum hides is not
+    /// counted: the number is of things wanting an answer, and hiding one is
+    /// saying it does not.
     pub(super) fn review_count(&self) -> usize {
+        self.waiting_in_all() - self.hidden_count()
+    }
+
+    fn waiting_in_all(&self) -> usize {
         self.questions.len()
             + self.genre_questions.len()
             + self.wondering.len()
             + self.unlike.len()
             + self.renames.len()
+    }
+
+    /// How many questions are under the minimum for their kind.
+    pub(super) fn hidden_count(&self) -> usize {
+        Kind::ALL.into_iter().map(|kind| self.hidden_of(kind)).sum()
+    }
+
+    /// How many of one kind are under its minimum. Asked on every frame, so
+    /// with no minimum nothing is looked at.
+    fn hidden_of(&self, kind: Kind) -> usize {
+        if self.minimum(kind).is_none() {
+            return 0;
+        }
+        let under = |confidence: Option<f32>| !self.shows(kind, confidence);
+        match kind {
+            Kind::Match => {
+                self.questions.iter().filter(|q| under(Some(q.candidate.score as f32))).count()
+            }
+            Kind::Genre => {
+                self.genre_questions.iter().filter(|q| under(Some(q.confidence))).count()
+            }
+            Kind::Words => {
+                self.wondering.iter().filter(|w| under(self.words_agree(w.id, &w.found))).count()
+            }
+            // Finds are kept, and counted, in Missing tracks.
+            Kind::Naming | Kind::Rename | Kind::Relink => 0,
+        }
+    }
+
+    /// The confidence a kind has to have to be shown for review, if one is
+    /// set.
+    pub(super) fn minimum(&self, kind: Kind) -> Option<f32> {
+        match kind {
+            Kind::Match => self.config.match_min,
+            Kind::Genre => self.config.genre_min,
+            Kind::Words => self.config.words_min,
+            Kind::Relink => self.config.relink_min,
+            Kind::Naming | Kind::Rename => None,
+        }
+    }
+
+    /// Whether something this sure is shown for review.
+    ///
+    /// No confidence at all is shown whatever the minimum: nothing was there
+    /// to measure it by, which is not the same as measuring badly.
+    pub(super) fn shows(&self, kind: Kind, confidence: Option<f32>) -> bool {
+        match (self.minimum(kind), confidence) {
+            (Some(min), Some(confidence)) => confidence >= min,
+            _ => true,
+        }
+    }
+
+    /// Set or clear a kind's minimum, without saving.
+    ///
+    /// To a hundredth, which is what is shown: a slider left at 0.7532 would
+    /// say 75% and hide a 75% match.
+    pub(super) fn put_minimum(&mut self, kind: Kind, min: Option<f32>) {
+        let min = min.map(hundredth).filter(|min| *min > 0.0);
+        match kind {
+            Kind::Match => self.config.match_min = min,
+            Kind::Genre => self.config.genre_min = min,
+            Kind::Words => self.config.words_min = min,
+            Kind::Relink => self.config.relink_min = min,
+            Kind::Naming | Kind::Rename => return,
+        }
+        self.config.approve_only_what_is_shown();
+    }
+
+    /// Set or clear a kind's minimum, and keep it.
+    pub(super) fn set_minimum(&mut self, kind: Kind, min: Option<f32>) {
+        self.put_minimum(kind, min);
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.note(format!("could not save the settings: {e:#}"), theme::alert());
+        }
     }
 
     /// How much of what was heard off a track turns up in words found for it:
@@ -212,8 +301,28 @@ impl App {
         id: u32,
         found: &booth_cli::tag::lyrics::Found,
     ) -> Option<f32> {
+        use std::hash::{Hash, Hasher};
         let track = self.library.get(id)?;
-        booth_cli::tag::lyrics::how_much_agrees(found, &crate::library::transcript(&track.lyrics))
+        // Kept, because it is every line against every line and the count
+        // beside To review asks on every frame. Known by what was heard, which
+        // an edit or a transcription changes; a found lyric never changes.
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        track.lyrics.len().hash(&mut hash);
+        for line in &track.lyrics {
+            line.text.hash(&mut hash);
+        }
+        (&found.artist, &found.title, found.plain.len(), found.synced.lines.len()).hash(&mut hash);
+        found.duration_secs.to_bits().hash(&mut hash);
+        let key = hash.finish();
+        if let Some((_, share)) = self.words_agreed.borrow().get(&id).filter(|(k, _)| *k == key) {
+            return *share;
+        }
+        let share = booth_cli::tag::lyrics::how_much_agrees(
+            found,
+            &crate::library::transcript(&track.lyrics),
+        );
+        self.words_agreed.borrow_mut().insert(id, (key, share));
+        share
     }
 
     /// The threshold set for a kind, if one is: what lets an answer through
@@ -242,6 +351,7 @@ impl App {
             Kind::Relink => self.config.relink_auto = threshold,
             Kind::Naming | Kind::Rename => return,
         }
+        self.config.approve_only_what_is_shown();
         if let Err(e) = self.config.save(&self.config_path) {
             self.note(format!("could not save the settings: {e:#}"), theme::alert());
         }
@@ -411,6 +521,10 @@ impl App {
             );
             ui.add_space(8.0);
             let mut said = format!("{} waiting", entries.len());
+            let hidden = self.hidden_count();
+            if hidden > 0 {
+                said.push_str(&format!(", {hidden} hidden"));
+            }
             if answered > 0 {
                 said.push_str(&format!(", {answered} answered today"));
             }
@@ -436,6 +550,9 @@ impl App {
         ui.add_space(6.0);
 
         if entries.is_empty() {
+            for kind in Kind::ALL {
+                self.hidden_line(ui, kind);
+            }
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Nothing is waiting for you.").color(theme::text()));
@@ -464,6 +581,7 @@ impl App {
                 let group: Vec<Entry> =
                     entries.iter().copied().filter(|e| e.kind == kind).collect();
                 if group.is_empty() {
+                    self.hidden_line(ui, kind);
                     continue;
                 }
                 self.review_group_head(ui, kind, &group);
@@ -497,7 +615,9 @@ impl App {
 
         let scores: Vec<f32> = group.iter().filter_map(|e| e.confidence).collect();
         if kind.scored() && !scores.is_empty() {
-            let first = self.automation(kind).unwrap_or(FIRST_CUT).min(1.0);
+            // "Always ask" is a threshold past 1, which is no place to start:
+            // everything would sit below it, one click from hidden.
+            let first = self.automation(kind).filter(|t| *t <= 1.0).unwrap_or(FIRST_CUT);
             let mut cut = *self.review_cuts.entry(kind).or_insert(first);
             ui.horizontal(|ui| {
                 confidence_strip(ui, &review::histogram(scores.iter().copied()), cut);
@@ -525,6 +645,26 @@ impl App {
                     for entry in group.iter().filter(|e| e.confidence.is_some_and(|c| c >= cut)) {
                         self.reply(entry.kind, entry.id, Reply::Yes);
                     }
+                }
+                let least = hundredth(cut);
+                let hiding = scores.iter().filter(|score| **score < least).count();
+                if ui
+                    .add_enabled(
+                        hiding > 0,
+                        egui::Button::new(format!(
+                            "Hide the {hiding} below {}",
+                            confidence_text(kind, least)
+                        )),
+                    )
+                    .on_hover_text(
+                        "Stops showing these, and new ones as unsure. Nothing is answered or \
+                         thrown away, and Show them brings them back. Automatic approval never \
+                         goes below this.",
+                    )
+                    .on_disabled_hover_text("Nothing here is below the slider.")
+                    .clicked()
+                {
+                    self.set_minimum(kind, Some(least));
                 }
             });
             self.review_cuts.insert(kind, cut);
@@ -571,7 +711,43 @@ impl App {
                     .size(theme::SMALL),
             );
         }
+        self.hidden_line(ui, kind);
         ui.add_space(2.0);
+    }
+
+    /// How many of a kind its minimum is hiding, with the way to see them.
+    ///
+    /// Said wherever they would have been listed, a kind with nothing else to
+    /// show included: a lookup whose results are all out of sight should not
+    /// read as a lookup that found nothing.
+    fn hidden_line(&mut self, ui: &mut Ui, kind: Kind) {
+        let hidden = self.hidden_of(kind);
+        if self.hidden_note(ui, kind, hidden) {
+            self.set_minimum(kind, None);
+        }
+    }
+
+    /// The line itself, for the inbox and for Missing tracks. Says whether
+    /// **Show them** was pressed.
+    pub(super) fn hidden_note(&self, ui: &mut Ui, kind: Kind, hidden: usize) -> bool {
+        let Some(min) = self.minimum(kind).filter(|_| hidden > 0) else { return false };
+        let mut show = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{}: {hidden} below {} hidden.",
+                    kind.plural(),
+                    confidence_text(kind, min)
+                ))
+                .color(theme::dim())
+                .size(theme::SMALL),
+            );
+            show = ui
+                .button("Show them")
+                .on_hover_text("Shows everything here again, however unsure.")
+                .clicked();
+        });
+        show
     }
 
     /// One question: a line when closed, and when open, how the track is now
@@ -1139,6 +1315,11 @@ pub(super) fn confidence_text(kind: Kind, confidence: f32) -> String {
     }
 }
 
+/// To the hundredth a confidence is shown to.
+fn hundredth(confidence: f32) -> f32 {
+    (confidence * 100.0).round() / 100.0
+}
+
 /// Ten bars, one per tenth, with the cut drawn across them: where a batch's
 /// confidences sit, and how much of it a bulk accept takes.
 fn confidence_strip(ui: &mut Ui, buckets: &[usize; 10], cut: f32) {
@@ -1182,7 +1363,9 @@ impl App {
                 // Below the floor a match is not even asked about.
                 Kind::Match => crate::identify::FLOOR as f32,
                 _ => 0.0,
-            };
+            }
+            // Nor is anything approved that would not be shown.
+            .max(self.minimum(kind).unwrap_or(0.0));
             let mut at = set.unwrap_or(FIRST_CUT).max(floor);
             ui.horizontal(|ui| {
                 let tick = ui.checkbox(&mut on, kind.plural()).on_hover_text(
@@ -1223,6 +1406,59 @@ impl App {
             });
         }
         changed
+    }
+
+    /// A slider for each kind that has a confidence, for how sure one has to
+    /// be to be shown for review at all. Returns whether anything changed,
+    /// for the caller to save.
+    pub(super) fn minimum_settings(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        for kind in Kind::ALL.into_iter().filter(|k| k.scored()) {
+            changed |= self.minimum_slider(ui, kind, kind.plural());
+        }
+        changed
+    }
+
+    /// One kind's minimum, all the way left being none. Returns whether it
+    /// moved, for the caller to save.
+    pub(super) fn minimum_slider(&mut self, ui: &mut Ui, kind: Kind, name: &str) -> bool {
+        // Below the floor a match is never offered, so a minimum down there
+        // would say it was hiding what was never going to be shown.
+        let floor = match kind {
+            Kind::Match => crate::identify::FLOOR as f32,
+            _ => 0.0,
+        };
+        let mut min = self.minimum(kind).unwrap_or(floor).max(floor);
+        let mut moved = false;
+        ui.horizontal(|ui| {
+            let caption = ui.label(name);
+            moved = ui
+                .add(
+                    egui::Slider::new(&mut min, floor..=1.0)
+                        .show_value(false)
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(
+                    "How sure one has to be to be shown for review. What is under it is hidden, \
+                     not thrown away.",
+                )
+                .changed();
+            let set = hundredth(min) > floor;
+            ui.label(
+                RichText::new(match set {
+                    true => format!("at {} or above", confidence_text(kind, min)),
+                    false => "show all".to_string(),
+                })
+                .font(theme::mono(theme::SMALL))
+                .color(if set { theme::text() } else { theme::dim() }),
+            );
+            if moved {
+                self.put_minimum(kind, set.then_some(min));
+                self.review_cuts.remove(&kind);
+            }
+        });
+        moved
     }
 
     /// The inbox with room kept for the prep editor under it, the way the
@@ -1387,6 +1623,119 @@ mod tests {
             })
             .collect();
         assert_eq!(answered, ids[..2]);
+    }
+
+    #[test]
+    fn a_question_under_the_minimum_is_hidden_counted_and_brought_back_by_show_them() {
+        let mut app = window("minimum");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.8);
+        ask_match(&mut app, b, 0.55);
+        app.reviewing = true;
+        app.review_cuts.insert(Kind::Match, 0.7);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut App| app.review_pane(ui), app);
+        harness.run();
+        harness.get_by_label("Hide the 1 below 70%").click();
+        harness.run();
+        harness.run();
+        harness.get_by_label("Matches: 1 below 70% hidden.");
+        let app = harness.state();
+        assert_eq!(app.review_entries().iter().map(|e| e.id).collect::<Vec<_>>(), [a]);
+        assert_eq!((app.review_count(), app.hidden_count()), (1, 1));
+        assert_eq!(Config::load(&app.config_path).match_min, Some(0.7), "kept for next time");
+        assert_eq!(app.review_saved().matches.len(), 2, "hidden, and still written down");
+
+        harness.get_by_label("Show them").click();
+        harness.run();
+        assert_eq!(harness.state().review_count(), 2);
+    }
+
+    #[test]
+    fn out_of_the_box_the_slider_for_matches_starts_below_certain_and_hides_nothing() {
+        let mut app = window("first-cut");
+        let (a, b) = (track(&mut app, "a"), track(&mut app, "b"));
+        ask_match(&mut app, a, 0.95);
+        ask_match(&mut app, b, 0.55);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut App| app.review_pane(ui), app);
+        harness.run();
+        harness.get_by_label("Hide the 1 below 90%");
+        harness.get_by_label("Accept the 1 at 90% or above");
+        assert_eq!(harness.state().review_count(), 2);
+    }
+
+    #[test]
+    fn with_everything_hidden_the_inbox_says_so_rather_than_only_that_nothing_waits() {
+        let mut app = window("all-hidden");
+        let a = track(&mut app, "a");
+        ask_match(&mut app, a, 0.55);
+        app.config.match_min = Some(0.9);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut App| app.review_pane(ui), app);
+        harness.run();
+        harness.get_by_label("Matches: 1 below 90% hidden.");
+    }
+
+    #[test]
+    fn words_with_nothing_heard_to_compare_them_with_are_shown_whatever_the_minimum() {
+        let mut app = window("words-minimum");
+        let (unheard, unlike) = (track(&mut app, "a"), track(&mut app, "b"));
+        app.library.get_mut(unlike).unwrap().lyrics = vec![crate::library::Lyric {
+            start_ms: 0,
+            end_ms: 1000,
+            text: "a different song altogether".into(),
+        }];
+        for id in [unheard, unlike] {
+            let found = booth_cli::tag::lyrics::Found {
+                synced: Default::default(),
+                plain: vec!["walking through the city at night".into()],
+                instrumental: false,
+                artist: "Batu".into(),
+                title: "Marrow".into(),
+                duration_secs: 300.0,
+            };
+            app.wondering.push(Wondering { id, found, cueing: false });
+        }
+        app.config.words_min = Some(0.5);
+        assert_eq!(app.review_entries().iter().map(|e| e.id).collect::<Vec<_>>(), [unheard]);
+
+        // And hearing it again is noticed, where a kept number would not be.
+        app.library.get_mut(unlike).unwrap().lyrics[0].text =
+            "walking through the city at night".into();
+        assert_eq!(app.review_count(), 2);
+    }
+
+    #[test]
+    fn a_hidden_question_gives_way_to_a_surer_answer_about_the_same_track() {
+        let mut app = window("hidden-gives-way");
+        let a = track(&mut app, "a");
+        app.config.genre_min = Some(0.4);
+        app.hear_genre(a, "House", 0.2, "Techno");
+        assert_eq!((app.review_count(), app.hidden_count()), (0, 1));
+        app.hear_genre(a, "Dub Techno", 0.6, "Techno");
+        assert_eq!((app.review_count(), app.hidden_count()), (1, 0));
+        assert_eq!(app.genre_questions[0].heard, "Dub Techno");
+
+        app.config.match_min = Some(0.7);
+        ask_match(&mut app, a, 0.55);
+        certain(&mut app, a);
+        assert_eq!(app.questions.iter().map(|q| q.candidate.score).collect::<Vec<_>>(), [1.0]);
+    }
+
+    #[test]
+    fn raising_the_minimum_raises_an_approval_below_it_and_turns_none_on() {
+        let mut app = window("minimum-approval");
+        app.config.genre_auto = Some(0.3);
+        app.set_minimum(Kind::Genre, Some(0.5));
+        app.set_minimum(Kind::Words, Some(0.5));
+        assert_eq!(app.config.genre_auto, Some(0.5));
+        assert_eq!(app.config.words_auto, None);
+        app.set_automation(Kind::Genre, Some(0.2));
+        assert_eq!(app.config.genre_auto, Some(0.5), "approved without being fit to show");
     }
 
     /// A file in the window's own scratch folder, called `name`, and a track
