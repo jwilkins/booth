@@ -247,6 +247,8 @@ fn what(word: &str) -> Option<(What, bool)> {
         "drops" | "choruses" => (What::Section(Kind::Chorus), true),
         "break" | "breakdown" => (What::Section(Kind::Down), false),
         "breaks" | "breakdowns" => (What::Section(Kind::Down), true),
+        "verse" => (What::Section(Kind::Verse), false),
+        "verses" => (What::Section(Kind::Verse), true),
         "hook" => (What::Hook, false),
         "hooks" => (What::Hook, true),
         // "Where the vocals come in" is one place, plural or not.
@@ -1154,6 +1156,7 @@ impl Place {
             What::Section(Kind::Down) => ("break", "breaks"),
             What::Section(Kind::Chorus) => ("drop", "drops"),
             What::Section(Kind::Outro) => ("outro", "outros"),
+            What::Section(Kind::Verse) => ("verse", "verses"),
             What::Hook => ("time the hook is sung", "times the hook is sung"),
             What::Sung => ("sung line", "sung lines"),
             What::Instrumental => ("instrumental stretch", "instrumental stretches"),
