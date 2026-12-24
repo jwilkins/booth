@@ -390,6 +390,11 @@ nearest the deck. In a loop, 4 halves it and 8 doubles it, whichever button
 started it. The loop that is running is shaded on the waveform. Starting one
 needs a grid; halving and doubling do not.
 
+**A hot cue set while a loop is running saves the loop**, from the loop's start
+rather than the playhead. While a hot loop plays, 4 and 8 change the length
+saved on its cue as well as the loop on the deck, and there is no undo: the
+other button puts it back.
+
 **A cue is taken hold of by the end it hangs from**: a hot cue from the top
 third of the waveform, a memory cue from the bottom third, and in the middle
 either, the hot cue first. The lines run nearly the full height, so a
@@ -2070,7 +2075,12 @@ what would bring it back:
 **Search this computer** walks Music, Downloads, the library folder and every
 drive plugged in. A file with the same name and size as the one that was read
 is a sure find, and **Use the sure finds** takes them all at once; a file whose
-name has the artist and the title is a lead, offered one at a time.
+name has the artist and the title is a lead, offered one at a time. The artist
+and title are matched in another spelling too, with a typo or an accent out,
+but a dub is never taken for the vocal nor Part 1 for Part 2. A file as long as
+the track, to within a second and a half, is a surer find, and so is one whose
+size is out by no more than new tags or a cover would explain. One of another
+length says so and loses nothing for it.
 
 **Show finds** sets how sure a find has to be to be listed. The rest are
 counted on the line under it, and **Show them** lists them again.
