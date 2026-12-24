@@ -1965,6 +1965,7 @@ fn weigh_found(
         queue,
         candidates,
         &|path| booth_cli::tag::read_metadata(path).ok(),
+        &booth_cli::audio::decode::header_secs,
         &|path| booth_cli::hash::audio_sha256(path).ok(),
         &|| reporter.cancelled(),
     );

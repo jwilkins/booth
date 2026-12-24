@@ -127,6 +127,38 @@ pub fn decode_file(path: &Path) -> Result<Audio> {
     Audio::new(sample_rate, planes)
 }
 
+/// How long a file says it is, from its headers and without decoding it, or
+/// `None` where they do not say.
+///
+/// For comparing with a length already known, across more files than there is
+/// time to decode: a millisecond or two each. Measured on 372.6 s of noise
+/// from ffmpeg as WAV, FLAC, AIFF, Ogg, Opus, ALAC, AAC and MP3, it is within
+/// 0.04 s of the truth, but for a VBR MP3 with no Xing header, which has to be
+/// guessed at and came out 27 s short.
+pub fn header_secs(path: &Path) -> Option<f64> {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if super::ffmpeg::needed_for(extension) {
+        return None;
+    }
+    let stream = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(extension);
+    let format = symphonia::default::get_probe()
+        .probe(&hint, stream, Default::default(), Default::default())
+        .ok()?;
+    let track = format.default_track(TrackType::Audio)?;
+    let secs = match (track.duration, track.time_base) {
+        (Some(ticks), Some(base)) => {
+            ticks.get() as f64 * f64::from(base.numer.get()) / f64::from(base.denom.get())
+        }
+        _ => {
+            let rate = track.codec_params.as_ref()?.audio()?.sample_rate?;
+            track.num_frames? as f64 / f64::from(rate)
+        }
+    };
+    (secs > 0.0).then_some(secs)
+}
+
 /// The longest a single Opus packet decodes to: 120 ms at 48 kHz.
 const OPUS_MAX_FRAMES: usize = 5_760;
 
@@ -195,4 +227,27 @@ fn decode_opus(
         bail!("{} decoded to no audio", path.display());
     }
     Audio::new(48_000, planes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::encode::{write_file, Codec, EncodeOptions};
+
+    #[test]
+    fn a_header_gives_the_length_that_decoding_does() {
+        let dir = std::env::temp_dir().join(format!("booth-header-{}", std::process::id()));
+        let tone = (0..44_100 * 5 / 2).map(|i| (i as f32 * 0.05).sin() * 0.3).collect::<Vec<_>>();
+        let audio = Audio::new(44_100, vec![tone.clone(), tone]).unwrap();
+        for (name, codec) in [("a.wav", Codec::Wav), ("a.flac", Codec::Flac), ("a.mp3", Codec::Mp3)]
+        {
+            let path = dir.join(name);
+            write_file(&path, &audio, codec, &EncodeOptions::default()).unwrap();
+            let said = header_secs(&path).unwrap();
+            let decoded = decode_file(&path).unwrap().duration_secs();
+            assert!((said - decoded).abs() < 0.1, "{name}: {said} and {decoded}");
+        }
+        assert_eq!(header_secs(&dir.join("not there.mp3")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

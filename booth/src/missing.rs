@@ -18,11 +18,12 @@
 //! the computer it was on. Searching this computer comes next, and buying it
 //! again last.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fuzzy::{self, Name};
 use crate::library::{CueMark, Library, Track};
 
 /// A record from another library with no file anywhere on this computer.
@@ -458,7 +459,7 @@ impl Candidate {
     /// A candidate weighed on what the path and the size say, before its
     /// tags or its audio have been read.
     pub fn new(entry: &Missing, file: &OnDisk, sure: bool) -> Self {
-        let (confidence, why) = weigh(&evidence(entry, file, None, None));
+        let (confidence, why) = weigh(&evidence(entry, file, None, None, None));
         Self { gap: entry.gap, path: file.path.clone(), sure, confidence, why }
     }
 
@@ -484,12 +485,29 @@ pub enum Size {
     Unknown,
 }
 
+/// How a found file's length compares with the track's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Length {
+    /// Within [`SAME_LENGTH_SECS`].
+    Same,
+    Different,
+    /// The track's was never recorded, or the file does not say.
+    Unknown,
+}
+
+/// How far apart two lengths can be and still be the same. rekordbox keeps
+/// whole seconds, which is up to one out, and an encoder pads the ends of what
+/// it writes by a few hundredths.
+const SAME_LENGTH_SECS: f64 = 1.5;
+
 /// What a found file's own tags say against the track's names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tags {
-    /// Artist and title both agree.
+    /// Artist and title both agree, letter for letter.
     Agree,
-    /// The title agrees and the artist is missing or differs.
+    /// Both are another spelling of the track's: see [`crate::fuzzy`].
+    Alike,
+    /// The title agrees, however spelt, and the artist is missing or differs.
     TitleOnly,
     /// It has a title, and it is another one.
     Disagree,
@@ -502,9 +520,10 @@ pub enum Tags {
 pub struct Evidence {
     /// The file name is the one the track's file had.
     pub same_name: bool,
-    /// The file name has the artist and the title in it.
+    /// The file name has the artist and the title in it, however spelt.
     pub words_in_name: bool,
     pub size: Size,
+    pub length: Length,
     /// Whether the encoded audio hashes the same, where both were hashed.
     pub same_audio: Option<bool>,
     pub tags: Tags,
@@ -515,12 +534,13 @@ pub struct Evidence {
 }
 
 /// Gather the evidence for `file` being `entry`'s file. `tags` is the found
-/// file's (artist, title) where they were read, and `audio` its audio hash
-/// where it was taken.
+/// file's (artist, title) where they were read, `secs` its length where that
+/// was, and `audio` its audio hash where it was taken.
 pub fn evidence(
     entry: &Missing,
     file: &OnDisk,
     tags: Option<(&str, &str)>,
+    secs: Option<f64>,
     audio: Option<&str>,
 ) -> Evidence {
     let named_by = match entry.original.is_empty() {
@@ -530,15 +550,29 @@ pub fn evidence(
     let was = Path::new(named_by);
     let lower = |p: Option<&std::ffi::OsStr>| p.map(|n| n.to_string_lossy().to_lowercase());
     let same_name = lower(was.file_name()).is_some_and(|n| Some(n) == lower(file.path.file_name()));
-    let name = simplify(&file.path.file_name().unwrap_or_default().to_string_lossy());
+    let file_name = file.path.file_name().unwrap_or_default().to_string_lossy();
+    let name = simplify(&file_name);
     let (title, artist) = (simplify(&entry.title), simplify(&entry.artist));
-    let words_in_name =
-        !title.is_empty() && !artist.is_empty() && name.contains(&title) && name.contains(&artist);
+    let (like_title, like_artist) = (Name::new(&entry.title), Name::new(&entry.artist));
+    let words_in_name = !title.is_empty() && !artist.is_empty() && {
+        let words = fuzzy::words(&file_name);
+        (name.contains(&title) || like_title.within(&words))
+            && (name.contains(&artist) || like_artist.within(&words))
+    };
     let size = match (entry.bytes, file.bytes) {
         (0, _) | (_, 0) => Size::Unknown,
         (a, b) if a == b => Size::Same,
         (a, b) if a.abs_diff(b) * 50 <= a => Size::Close,
         _ => Size::Different,
+    };
+    let length = match secs {
+        Some(secs) if secs > 0.0 && entry.duration_secs > 0.0 => {
+            match (secs - entry.duration_secs).abs() <= SAME_LENGTH_SECS {
+                true => Length::Same,
+                false => Length::Different,
+            }
+        }
+        _ => Length::Unknown,
     };
     let same_audio = audio
         .filter(|hash| !hash.is_empty() && !entry.audio_hash.is_empty())
@@ -547,8 +581,13 @@ pub fn evidence(
         Some((tag_artist, tag_title)) if !tag_title.trim().is_empty() && !title.is_empty() => {
             match (simplify(tag_title) == title, simplify(tag_artist) == artist) {
                 (true, true) if !artist.is_empty() => Tags::Agree,
-                (true, _) => Tags::TitleOnly,
-                (false, _) => Tags::Disagree,
+                (same_title, _) if same_title || like_title.same(&Name::new(tag_title)) => {
+                    match like_artist.same(&Name::new(tag_artist)) {
+                        true => Tags::Alike,
+                        false => Tags::TitleOnly,
+                    }
+                }
+                _ => Tags::Disagree,
             }
         }
         _ => Tags::Unknown,
@@ -560,7 +599,7 @@ pub fn evidence(
     let folders = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
     let same_extension =
         lower(was.extension()).is_some_and(|e| Some(e) == lower(file.path.extension()));
-    Evidence { same_name, words_in_name, size, same_audio, tags, folders, same_extension }
+    Evidence { same_name, words_in_name, size, length, same_audio, tags, folders, same_extension }
 }
 
 /// How likely the evidence makes it that a file is the track's, 0 to 1, and
@@ -572,7 +611,8 @@ pub fn evidence(
 /// reasoned, not measured, and are set so that the cases the old rule called
 /// sure (name and size) land above 99%, a file whose audio hashes the same
 /// lands above 99% whatever it is called and whatever its tags now say, and a
-/// name with the right words in it and nothing else stays under one in four.
+/// name with the right words in it and nothing else stays about one in three.
+/// The points for the length and for a name spelt another way are Jonathan's.
 pub fn weigh(e: &Evidence) -> (f32, String) {
     let mut odds: f32 = -2.0;
     let mut why: Vec<&str> = Vec::new();
@@ -595,7 +635,7 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
         odds += 2.5;
         why.push("the same name");
     } else if e.words_in_name {
-        odds += 0.5;
+        odds += 1.0;
         why.push("artist and title in the name");
     }
     match e.size {
@@ -610,10 +650,24 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
         }
         Size::Unknown => {}
     }
+    match e.length {
+        Length::Same => {
+            odds += 1.0;
+            why.push("the same length");
+        }
+        // Said and not held against it: a header can be wrong about this, and
+        // the size and the audio already speak for another file.
+        Length::Different => why.push("another length"),
+        Length::Unknown => {}
+    }
     match e.tags {
         Tags::Agree => {
             odds += 2.0;
             why.push("its tags agree");
+        }
+        Tags::Alike => {
+            odds += 1.0;
+            why.push("its tags nearly agree");
         }
         Tags::TitleOnly => {
             odds += 0.8;
@@ -649,14 +703,17 @@ pub struct Seen {
     pub bytes: u64,
     /// Its own tags, where they could be read.
     pub tags: Option<booth_cli::tag::Metadata>,
+    /// Its length, where the track has one to compare and the file says.
+    pub secs: Option<f64>,
     /// Its audio hash, where it was worth taking.
     pub audio_hash: Option<String>,
     pub evidence: Option<Evidence>,
 }
 
 /// Weigh each candidate again with what reading it says: its tags, and its
-/// audio hash where the track has one to compare with. `read_tags` and
-/// `hash_audio` are parameters so the tests can answer without files.
+/// length and audio hash where the track has them to compare with.
+/// `read_tags`, `read_secs` and `hash_audio` are parameters so the tests can
+/// answer without files.
 ///
 /// Returns what was read, one per candidate weighed and in the same order:
 /// fewer than the candidates if `stop` cut it short.
@@ -668,6 +725,7 @@ pub fn refine(
     queue: &[Missing],
     candidates: &mut [Candidate],
     read_tags: &dyn Fn(&Path) -> Option<booth_cli::tag::Metadata>,
+    read_secs: &dyn Fn(&Path) -> Option<f64>,
     hash_audio: &dyn Fn(&Path) -> Option<String>,
     stop: &dyn Fn() -> bool,
 ) -> Vec<Seen> {
@@ -683,6 +741,7 @@ pub fn refine(
         let bytes = std::fs::metadata(&candidate.path).map(|m| m.len()).unwrap_or(0);
         let file = OnDisk { path: candidate.path.clone(), bytes };
         let tags = read_tags(&candidate.path);
+        let secs = (entry.duration_secs > 0.0).then(|| read_secs(&candidate.path)).flatten();
         let audio = match !entry.audio_hash.is_empty() && !candidate.sure {
             true => hash_audio(&candidate.path),
             false => None,
@@ -690,11 +749,11 @@ pub fn refine(
         let tags_ref = tags.as_ref().map(|t| {
             (t.artist.as_deref().unwrap_or_default(), t.title.as_deref().unwrap_or_default())
         });
-        let found = evidence(entry, &file, tags_ref, audio.as_deref());
+        let found = evidence(entry, &file, tags_ref, secs, audio.as_deref());
         let (confidence, why) = weigh(&found);
         candidate.confidence = confidence;
         candidate.why = why;
-        seen.push(Seen { bytes, tags, audio_hash: audio, evidence: Some(found) });
+        seen.push(Seen { bytes, tags, secs, audio_hash: audio, evidence: Some(found) });
     }
     seen
 }
@@ -717,9 +776,12 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
     };
     let mut known =
         vec![format!("artist {}", opt(&entry.artist)), format!("title {}", opt(&entry.title))];
+    let length = |secs: f64| {
+        let secs = secs.round() as u64;
+        format!("length {}:{:02}", secs / 60, secs % 60)
+    };
     if entry.duration_secs > 0.0 {
-        let secs = entry.duration_secs.round() as u64;
-        known.push(format!("length {}:{:02}", secs / 60, secs % 60));
+        known.push(length(entry.duration_secs));
     }
     known.push(format!("was {}", entry.was));
     if !entry.original.is_empty() {
@@ -735,6 +797,7 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
     }
 
     let mut found = vec![format!("size {}", sized(seen.bytes))];
+    found.extend(seen.secs.map(length));
     match &seen.tags {
         None => found.push("tags unread".to_string()),
         Some(tags) => {
@@ -771,11 +834,12 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
     let weighed = match &seen.evidence {
         None => "not weighed".to_string(),
         Some(e) => format!(
-            "same name {}, artist and title in name {}, size {:?}, same audio {}, tags {:?}, \
-             folders in common {}, same format {}",
+            "same name {}, artist and title in name {}, size {:?}, length {:?}, \
+             same audio {}, tags {:?}, folders in common {}, same format {}",
             yes(e.same_name),
             yes(e.words_in_name),
             e.size,
+            e.length,
             e.same_audio.map_or("unknown", yes),
             e.tags,
             e.folders,
@@ -875,6 +939,7 @@ pub fn match_up(queue: &[Missing], files: &[OnDisk]) -> Vec<Candidate> {
         simplified.push((simplify(&file.path.to_string_lossy()), file));
     }
 
+    let mut spelt = Spelt::new(files);
     let mut found = Vec::new();
     for entry in queue {
         // A cloud copy carries the name of the file it was uploaded from;
@@ -910,9 +975,81 @@ pub fn match_up(queue: &[Missing], files: &[OnDisk]) -> Vec<Candidate> {
             .map(|(_, file)| *file);
         if let Some(file) = hit {
             found.push(Candidate::new(entry, file, false));
+            continue;
         }
+        // Nothing has the names letter for letter, so whatever has them in
+        // another spelling, the likeliest of those there are.
+        let mut best: Option<Candidate> = None;
+        for at in spelt.files_with(&[Name::new(&entry.title), Name::new(&entry.artist)]) {
+            let candidate = Candidate::new(entry, &files[at], false);
+            if best.as_ref().is_none_or(|b| candidate.confidence > b.confidence) {
+                best = Some(candidate);
+            }
+        }
+        found.extend(best);
     }
     found
+}
+
+/// A word, and the files it is in by their place in the list.
+type Posting = (String, Vec<usize>);
+
+/// Which files have which words in their paths, for finding a name in any
+/// spelling. Kept by word because a collection's tens of thousands of files
+/// share a much smaller vocabulary, and comparing every missing track's words
+/// with every file's own would take minutes.
+struct Spelt {
+    /// Every word with the files it is in, by its first letter and how many
+    /// letters it has: [`fuzzy::alike`] never lets the one differ, nor the
+    /// other by more than [`fuzzy::MOST_SLACK`].
+    words: HashMap<(char, usize), Vec<Posting>>,
+    /// The files with each word already asked about, in any spelling.
+    asked: HashMap<String, BTreeSet<usize>>,
+}
+
+impl Spelt {
+    fn new(files: &[OnDisk]) -> Self {
+        let mut by_word: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, file) in files.iter().enumerate() {
+            for word in fuzzy::words(&file.path.to_string_lossy()) {
+                by_word.entry(word).or_default().push(at);
+            }
+        }
+        let mut words: HashMap<_, Vec<_>> = HashMap::new();
+        for (word, at) in by_word {
+            if let Some(first) = word.chars().next() {
+                words.entry((first, word.chars().count())).or_default().push((word, at));
+            }
+        }
+        Self { words, asked: HashMap::new() }
+    }
+
+    /// The files whose paths have every word of `names`, in order.
+    fn files_with(&mut self, names: &[Name]) -> BTreeSet<usize> {
+        let mut all: Option<BTreeSet<usize>> = None;
+        for word in names.iter().flat_map(Name::needed) {
+            let words = &self.words;
+            let having = self.asked.entry(word.clone()).or_insert_with(|| {
+                let first = word.chars().next().unwrap_or_default();
+                let long = word.chars().count();
+                (long.saturating_sub(fuzzy::MOST_SLACK)..=long + fuzzy::MOST_SLACK)
+                    .filter_map(|long| words.get(&(first, long)))
+                    .flatten()
+                    .filter(|(other, _)| fuzzy::alike(word, other))
+                    .flat_map(|(_, at)| at.iter().copied())
+                    .collect()
+            });
+            let left = match all {
+                None => having.clone(),
+                Some(all) => all.intersection(having).copied().collect(),
+            };
+            if left.is_empty() {
+                return left;
+            }
+            all = Some(left);
+        }
+        all.unwrap_or_default()
+    }
 }
 
 /// Put a file in a hole: point a track at where its file is now, or bring a
@@ -1297,7 +1434,7 @@ mod tests {
         tags: Option<(&str, &str)>,
         audio: Option<&str>,
     ) -> f32 {
-        weigh(&evidence(entry, &OnDisk { path: path.into(), bytes }, tags, audio)).0
+        weigh(&evidence(entry, &OnDisk { path: path.into(), bytes }, tags, None, audio)).0
     }
 
     #[test]
@@ -1349,6 +1486,53 @@ mod tests {
     }
 
     #[test]
+    fn the_same_length_adds_a_point_and_another_length_takes_none_away() {
+        let mut entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 1000, "");
+        entry.duration_secs = 372.0;
+        let file = OnDisk { path: "/x/Sirens.flac".into(), bytes: 1010 };
+        let odds = |entry: &Missing, secs| {
+            let sure = weigh(&evidence(entry, &file, None, secs, None)).0;
+            (sure / (1.0 - sure)).ln()
+        };
+        let unknown = odds(&entry, None);
+        // rekordbox cuts 372.98 to 372, and an encoder pads the end.
+        assert!((odds(&entry, Some(373.05)) - unknown - 1.0).abs() < 0.001);
+        assert!((odds(&entry, Some(380.0)) - unknown).abs() < 0.001);
+        entry.duration_secs = 0.0;
+        assert!((odds(&entry, Some(0.5)) - unknown).abs() < 0.001, "nothing to compare with");
+    }
+
+    #[test]
+    fn tags_spelt_another_way_add_a_point_where_the_same_letters_add_two() {
+        let entry = gone("/old/03.flac", "Björk", "Hyperballad", 0, "");
+        let said = |artist, title| {
+            let file = OnDisk { path: "/x/a.flac".into(), bytes: 9 };
+            let e = evidence(&entry, &file, Some((artist, title)), None, None);
+            let sure = weigh(&e).0;
+            (e.tags, ((sure / (1.0 - sure)).ln() + 1.7).round() as i32)
+        };
+        assert_eq!(said("Björk", "Hyperballad"), (Tags::Agree, 2));
+        assert_eq!(said("Bjork", "Hyper-ballad (Original Mix)"), (Tags::Alike, 1));
+        assert_eq!(said("Somebody", "Hyperbalad"), (Tags::TitleOnly, 1));
+        assert_eq!(said("Björk", "Hyperballad (Dub)"), (Tags::Disagree, -2));
+    }
+
+    #[test]
+    fn a_misspelt_file_name_is_found_and_the_likeliest_of_several_is_offered() {
+        let queue = [gone("/old/03.flac", "Kerri Chandler", "Bar A Thym", 0, "")];
+        let files = [
+            OnDisk { path: "/x/Kerri Chandelr/Bar A Thym/01.mp3".into(), bytes: 5 },
+            OnDisk { path: "/x/Kerri Chandelr - Bar A Thym.flac".into(), bytes: 5 },
+            OnDisk { path: "/x/Kerri Chandelr - Atmosphere.flac".into(), bytes: 5 },
+        ];
+        let found = match_up(&queue, &files);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, files[1].path, "the one with both in its own name");
+        assert!(found[0].why.contains("artist and title in the name"), "{}", found[0].why);
+        assert!(match_up(&queue, &files[2..]).is_empty(), "another of theirs is not it");
+    }
+
+    #[test]
     fn refining_reads_tags_but_hashes_audio_only_where_name_and_size_left_it_open() {
         let mut queue = vec![gone("/old/a.flac", "A", "Song", 10, "hash")];
         queue.push(Missing { gap: Gap::Track(2), ..gone("/old/b.flac", "B", "Tune", 10, "hash") });
@@ -1379,6 +1563,7 @@ mod tests {
                     ..Default::default()
                 })
             },
+            &|_| None,
             &|path| {
                 hashed.borrow_mut().push(path.to_path_buf());
                 Some("hash".into())
@@ -1426,17 +1611,24 @@ mod tests {
             genre: Some(" ".into()),
             ..Default::default()
         };
-        let e = evidence(&entry, &file, Some(("Peverelist", "Sirens")), None);
+        let e = evidence(&entry, &file, Some(("Peverelist", "Sirens")), Some(371.6), None);
         let (confidence, why) = weigh(&e);
         let candidate =
             Candidate { gap: entry.gap, path: file.path.clone(), sure: true, confidence, why };
-        let seen = Seen { bytes: 1000, tags: Some(tags), audio_hash: None, evidence: Some(e) };
+        let seen = Seen {
+            bytes: 1000,
+            tags: Some(tags),
+            secs: Some(371.6),
+            audio_hash: None,
+            evidence: Some(e),
+        };
         let line = report(&entry, &candidate, &seen);
         for part in [
             "/Volumes/X/Peverelist/Sirens.flac",
             "missing track: artist \"Peverelist\", title \"Sirens\", length 6:12",
             "was /old/Peverelist/Sirens.flac",
-            "size 1000 bytes",
+            "size 1000 bytes, length 6:12",
+            "length Same",
             "album \"Jarvik\"",
             "audio not hashed",
             "size Same",

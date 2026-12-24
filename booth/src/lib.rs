@@ -20,6 +20,7 @@ pub mod backup;
 pub use booth_cli::clock;
 pub mod config;
 pub mod filetags;
+pub mod fuzzy;
 pub mod grid;
 pub mod guess;
 pub mod history;
