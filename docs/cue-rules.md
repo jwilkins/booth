@@ -106,7 +106,10 @@ waveform has End at the end of the file.
 
 1. Every section is numbered within its kind and says how many bars it runs:
    "Build 1 · 16 bars", "Drop 1 · 32 bars", "Break 1 · 16 bars",
-   "Drop 2 · 32 bars". The kinds are Intro, Build, Break, Drop and Outro.
+   "Drop 2 · 32 bars". The kinds are Intro, Build, Break, Drop and Outro, and
+   Verse on a track with rekordbox's phrases: its songs have them, and Booth's
+   own analysis never finds one. rekordbox's Chorus is a Drop here, its Up a
+   Build, and its Down and its Bridge a Break.
 2. Every spoken or sung line is labelled with its words, every time it is sung:
    "Get down, I'm getting down".
 3. The longest instrumental stretch (3.6) says how long it runs:
@@ -513,6 +516,10 @@ Sections 6 to 9 are Booth's own ruleset, and don't apply under another one.
 13.2 **Choosing one moves nothing.** It is what the next analysis, Quick or
 Precise goes by. Somebody's own cues stay under any of them (1.7): a button a
 ruleset would put on a letter that is theirs, or on a moment that is, gives way.
+**Replace hot cues**, on the selected track, is how to have the ruleset's instead:
+it swaps every hot cue on that one track, somebody's own and rekordbox's
+included, and **Put hot cues back** undoes it. An analysis that kept some says
+so. A ruleset that finds nowhere to put a cue takes none away.
 
 13.3 The ones that come with Booth, besides its own:
 

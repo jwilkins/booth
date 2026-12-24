@@ -158,16 +158,17 @@ impl StemKit {
 pub struct Phrase {
     pub start_ms: u32,
     pub end_ms: u32,
-    /// `intro`, `build`, `break`, `drop` or `outro`.
+    /// One of [`Phrase::KINDS`].
     pub kind: String,
 }
 
 impl Phrase {
     /// The names a section can have, in the order a track tends to use them.
     ///
-    /// The same five the detector produces, because the strip has to mean one
-    /// thing whether a section was measured or moved by hand.
-    pub const KINDS: [&'static str; 5] = ["intro", "build", "break", "drop", "outro"];
+    /// The five the detector produces, because the strip has to mean one thing
+    /// whether a section was measured or moved by hand, and the verses
+    /// rekordbox finds in a song.
+    pub const KINDS: [&'static str; 6] = ["intro", "verse", "build", "break", "drop", "outro"];
 
     pub fn len_ms(&self) -> u32 {
         self.end_ms.saturating_sub(self.start_ms)
@@ -618,9 +619,8 @@ fn take_phrases(track: &mut Track, found: &booth_cli::rekordbox::anlz::Analysis)
     let ends = track.duration_secs.max(0.0) * 1000.0;
     let mut phrases = Vec::with_capacity(structure.phrases.len());
     for (index, phrase) in structure.phrases.iter().enumerate() {
-        let Some(kind) = booth_cli::analysis::structure::Kind::from_id(phrase.kind) else {
-            continue;
-        };
+        let kind = booth_cli::analysis::structure::Kind::from_id(structure.mood, phrase.kind);
+        let Some(kind) = kind else { continue };
         let Some(start_ms) = found.time_of(phrase.beat) else { continue };
         // A section runs to the next one, and the last runs to wherever
         // the phrases say the track ends — or to the end of the audio when
@@ -1094,8 +1094,13 @@ pub struct Kept {
     pub key: bool,
     #[serde(default)]
     pub cues: bool,
-    #[serde(default)]
+    /// Not under the name it had. Up to 0.2.6 the phrases were read through a
+    /// mask that rekordbox's own library does not have, so what `phrases` marks
+    /// in an older collection is noise: see `forget_scrambled_phrases`.
+    #[serde(default, rename = "phrases_as_written")]
     pub phrases: bool,
+    #[serde(default, rename = "phrases", skip_serializing)]
+    pub(crate) scrambled: bool,
 }
 
 impl Kept {
@@ -2534,6 +2539,7 @@ impl Library {
                 track.refrains = refrains_from(&track.lyrics, track.words_from);
             }
             claim_older_cues(track);
+            forget_scrambled_phrases(track);
         }
         // The searches a collection starts with, under the names they had.
         // Only where neither half was touched: a search somebody renamed or
@@ -2577,6 +2583,19 @@ fn claim_older_cues(track: &mut Track) {
     let imported = track.from_rekordbox.cues && track.words_decided.is_empty();
     for cue in &mut track.cues {
         cue.yours |= imported || (cue.letter != 0 && cue.label.trim().is_empty());
+    }
+}
+
+/// Drop the phrases an import up to 0.2.6 made of rekordbox's.
+///
+/// It unmasked phrases that were never masked. Nearly every track got none out
+/// of that, and the rest one or two at random, such as a 75-bar break across
+/// two drops. None at all is the truth, and is what lets the next import or
+/// analysis put the real ones there; the mark that kept these through an
+/// analysis goes with them.
+fn forget_scrambled_phrases(track: &mut Track) {
+    if std::mem::take(&mut track.from_rekordbox.scrambled) {
+        track.phrases.clear();
     }
 }
 
@@ -3284,7 +3303,65 @@ mod tests {
         assert!(!track.beat_ms.is_empty(), "a bent grid is kept beat for beat");
         assert_eq!(track.downbeat_ms, Some(500));
         assert_eq!(track.phrases.len(), 2);
-        assert_eq!(track.from_rekordbox, Kept { grid: true, key: true, cues: true, phrases: true });
+        assert_eq!(
+            track.from_rekordbox,
+            Kept { grid: true, key: true, cues: true, phrases: true, ..Kept::default() }
+        );
+    }
+
+    #[test]
+    fn a_songs_verses_and_choruses_come_across_as_what_they_are() {
+        use booth_cli::export::{BeatGrid, Mood, Phrase as TheirPhrase, SongStructure};
+        let mut track = Track::placeholder(1);
+        let times: Vec<u32> = (0..160u32).map(|beat| beat * 500).collect();
+        let phrases = [(1, 1), (33, 2), (65, 9), (97, 5), (129, 10)]
+            .map(|(beat, kind)| TheirPhrase { beat, kind, ..Default::default() });
+        let analysis = booth_cli::rekordbox::anlz::Analysis {
+            grid: BeatGrid::from_beat_times(&times),
+            structure: Some(SongStructure {
+                phrases: phrases.to_vec(),
+                end_beat: 160,
+                mood: Mood::Mid,
+                bank: 0,
+            }),
+            ..Default::default()
+        };
+        track.fill_from(&rekordbox_track(), &Bring::EVERYTHING, Some(&analysis));
+
+        let kinds: Vec<&str> = track.phrases.iter().map(|phrase| phrase.kind.as_str()).collect();
+        assert_eq!(kinds, ["intro", "verse", "drop", "verse", "outro"]);
+        assert!(track.phrases.windows(2).all(|pair| pair[0].end_ms == pair[1].start_ms));
+    }
+
+    #[test]
+    fn phrases_scrambled_by_an_older_import_go_and_ones_read_since_stay() {
+        let dir = std::env::temp_dir().join(format!("booth-scrambled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
+        let mut library = Library::new();
+        for name in ["old", "new"] {
+            let id = library.add(Path::new(&format!("/music/{name}.flac")));
+            let track = library.get_mut(id).unwrap();
+            track.phrases =
+                vec![Phrase { start_ms: 200_000, end_ms: 330_000, kind: "break".into() }];
+            track.from_rekordbox = Kept { cues: true, phrases: true, ..Kept::default() };
+        }
+        library.save(&path).unwrap();
+        // The first as 0.2.6 wrote it.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replacen("phrases_as_written", "phrases", 1)).unwrap();
+
+        let once = Library::load(&path).unwrap();
+        once.save(&path).unwrap();
+        let twice = Library::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for library in [once, twice] {
+            let [old, new] = &library.tracks[..] else { panic!("two tracks") };
+            assert!(old.phrases.is_empty());
+            assert_eq!(old.from_rekordbox, Kept { cues: true, ..Kept::default() });
+            assert_eq!(new.phrases.len(), 1);
+            assert!(new.from_rekordbox.phrases);
+        }
     }
 
     #[test]

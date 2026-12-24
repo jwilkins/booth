@@ -351,6 +351,9 @@ pub struct App {
     ruleset_form: Option<rulesets::RulesetForm>,
     /// What the rulesets shown there do to the selected track.
     ruleset_previews: Vec<rulesets::RulesetPreview>,
+    /// The track whose hot cues were last replaced with the ruleset's, the
+    /// cues it had, and whether they were being kept as rekordbox's.
+    replaced_cues: Option<(u32, Vec<crate::library::CueMark>, bool)>,
     /// Models coming down, each batch on a thread of its own.
     fetching: Vec<Fetching>,
     /// Whether the Downloads window is open. It opens when a download starts
@@ -1051,6 +1054,10 @@ enum Pending {
         letter: u8,
         time_ms: u32,
     },
+    /// Give a track the ruleset's hot cues in place of its own, and take that
+    /// back.
+    ReplaceCues(u32),
+    PutCuesBack,
     /// Move, split, join or rename one of a track's phrase sections.
     EditPhrase {
         id: u32,
@@ -1481,6 +1488,7 @@ impl App {
             inputs: None,
             ruleset_form: None,
             ruleset_previews: Vec::new(),
+            replaced_cues: None,
             fetching: Vec::new(),
             downloads_open: false,
             downloaded: Vec::new(),
@@ -5359,6 +5367,9 @@ impl App {
                         .is_some_and(|track| take_analysis(track, &analyzed));
                     if cued {
                         self.recue_analyzed(analyzed.id, &analyzed.bands);
+                    }
+                    if self.selected == Some(analyzed.id) {
+                        self.say_the_ruleset_gave_way(analyzed.id);
                     }
                     self.hear_genre(
                         analyzed.id,
@@ -9248,6 +9259,26 @@ impl App {
             {
                 self.pending.push(Pending::Level(vec![track.id]));
             }
+            // Beside the other ways to cue it, and only where cueing it any of
+            // those ways would leave the ruleset's cues off.
+            if self.ruleset_gives_way(&track)
+                && ui
+                    .button(rulesets::REPLACE_CUES)
+                    .on_hover_text(
+                        "Swaps this track's hot cues, the ones from rekordbox and the ones you \
+                         set included, for the ones your ruleset gives it. Memory cues stay.",
+                    )
+                    .clicked()
+            {
+                self.pending.push(Pending::ReplaceCues(track.id));
+            } else if self.replaced_cues.as_ref().is_some_and(|(id, ..)| *id == track.id)
+                && ui
+                    .button(rulesets::PUT_CUES_BACK)
+                    .on_hover_text("Puts back the cues this track had before they were replaced.")
+                    .clicked()
+            {
+                self.pending.push(Pending::PutCuesBack);
+            }
             if offer(ui, rows::QUICK_CUES, rows::Action::QuickCue.about()) {
                 self.pending.push(Pending::QuickCue(track.id));
             }
@@ -10972,6 +11003,14 @@ impl App {
                         }
                         touched = true;
                     }
+                }
+                Pending::ReplaceCues(id) => {
+                    self.replace_hot_cues(id);
+                    touched = true;
+                }
+                Pending::PutCuesBack => {
+                    self.put_cues_back();
+                    touched = true;
                 }
                 Pending::EditPhrase { id, edit } => {
                     touched |= self.edit_phrase(id, edit);
@@ -21924,6 +21963,148 @@ mod tests {
                 );
                 app.recue_analyzed(id, &[]);
                 check(&app);
+            }
+
+            /// The record in the report, "See Me Coming": the bar each of
+            /// rekordbox's phrases starts on, and the eight hot cues it came
+            /// with, which were plain cues and the first of them on bar 1.
+            fn reported(name: &str) -> (App, u32) {
+                let (mut app, id) = arranged(name, &[]);
+                let bar = |bar: u32| (bar - 1) * 2_000;
+                let phrases = [
+                    (1, "intro"),
+                    (9, "drop"),
+                    (17, "break"),
+                    (25, "build"),
+                    (29, "build"),
+                    (33, "build"),
+                    (45, "build"),
+                    (49, "build"),
+                    (53, "build"),
+                    (61, "drop"),
+                    (69, "build"),
+                    (73, "drop"),
+                    (89, "drop"),
+                    (97, "drop"),
+                    (105, "break"),
+                    (113, "build"),
+                    (117, "break"),
+                    (121, "build"),
+                    (137, "break"),
+                    (145, "build"),
+                    (149, "drop"),
+                    (165, "drop"),
+                    (181, "drop"),
+                    (197, "outro"),
+                    (201, ""),
+                ];
+                let track = app.library.get_mut(id).unwrap();
+                track.duration_secs = 402.0;
+                track.beats = 201 * 4;
+                track.beat_ms = (0..201 * 4).map(|beat| beat * 500).collect();
+                track.phrases = phrases
+                    .windows(2)
+                    .map(|pair| Phrase {
+                        start_ms: bar(pair[0].0),
+                        end_ms: bar(pair[1].0),
+                        kind: pair[0].1.into(),
+                    })
+                    .collect();
+                let start =
+                    CueMark { letter: 0, time_ms: 0, label: "Start".into(), ..theirs(0, 0) };
+                track.cues = vec![start];
+                let hot = [1, 61, 69, 73, 89, 105, 137, 149];
+                track.cues.extend((1..).zip(hot).map(|(letter, at)| theirs(letter, bar(at))));
+                track.from_rekordbox.cues = true;
+                (app, id)
+            }
+
+            fn theirs(letter: u8, time_ms: u32) -> CueMark {
+                CueMark {
+                    letter,
+                    time_ms,
+                    label: String::new(),
+                    color: [1, 2, 3],
+                    loop_end_ms: None,
+                    yours: true,
+                }
+            }
+
+            #[test]
+            fn the_ruleset_can_take_over_from_rekordboxs_cues_with_loops_on_a_and_h() {
+                let (mut app, id) = reported("ruleset-over-rekordbox");
+                let before = app.library.get(id).unwrap().cues.clone();
+                assert!(!app.ruleset_gives_way(app.library.get(id).unwrap()), "none is chosen");
+                app.config.cue_rules.chosen = "Phrases, from both ends".into();
+                app.recue_analyzed(id, &[]);
+                assert_eq!(app.library.get(id).unwrap().cues, before, "not without being asked");
+                assert!(app.ruleset_gives_way(app.library.get(id).unwrap()));
+
+                app.replace_hot_cues(id);
+                let bars: Vec<(String, u32, Option<u32>)> = hot(&app, id)
+                    .into_iter()
+                    .map(|(letter, at, end)| (letter, at / 2 + 1, end.map(|end| end / 2 + 1)))
+                    .collect();
+                assert_eq!(
+                    bars,
+                    [
+                        ("A".into(), 9, Some(11)),
+                        ("B".into(), 17, None),
+                        ("C".into(), 25, None),
+                        ("D".into(), 29, None),
+                        ("E".into(), 145, None),
+                        ("F".into(), 149, None),
+                        ("G".into(), 165, None),
+                        ("H".into(), 181, Some(183)),
+                    ],
+                    "A after the intro and H before the outro, each a loop of two bars"
+                );
+                assert_eq!(markers(&app, id), [(0, "Start".to_string())]);
+                let track = app.library.get(id).unwrap();
+                assert!(!track.from_rekordbox.cues, "or the next analysis would keep them");
+                assert!(!app.ruleset_gives_way(track));
+
+                app.put_cues_back();
+                let track = app.library.get(id).unwrap();
+                assert_eq!(track.cues, before);
+                assert!(track.from_rekordbox.cues);
+            }
+
+            #[test]
+            fn the_track_panel_offers_the_swap_and_then_the_way_back() {
+                use egui_kittest::kittest::Queryable;
+                let (mut app, id) = reported("ruleset-offered");
+                app.selected = Some(id);
+                app.waveform = Some((id, vec![0; 300]));
+                app.config.cue_rules.chosen = "Phrases, from both ends".into();
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(egui::vec2(900.0, 1600.0))
+                    .build_ui_state(|ui, app: &mut App| app.prep(ui), app);
+                harness.run();
+                harness.get_by_label("Replace hot cues").click();
+                harness.run();
+                let asked = |harness: &egui_kittest::Harness<App>, what: fn(&Pending) -> bool| {
+                    harness.state().pending.iter().any(what)
+                };
+                assert!(asked(&harness, |want| matches!(want, Pending::ReplaceCues(_))));
+
+                harness.state_mut().replace_hot_cues(id);
+                harness.run();
+                assert!(harness.query_by_label("Replace hot cues").is_none());
+                harness.get_by_label("Put hot cues back").click();
+                harness.run();
+                assert!(asked(&harness, |want| matches!(want, Pending::PutCuesBack)));
+            }
+
+            #[test]
+            fn a_ruleset_with_nowhere_to_put_a_cue_takes_none_away() {
+                let (mut app, id) = reported("ruleset-nowhere");
+                app.config.cue_rules.chosen = "Phrases, from both ends".into();
+                let track = app.library.get_mut(id).unwrap();
+                track.phrases.clear();
+                let before = track.cues.clone();
+                app.replace_hot_cues(id);
+                assert_eq!(app.library.get(id).unwrap().cues, before);
             }
 
             #[test]

@@ -13,6 +13,11 @@ use crate::config::CueRuleset;
 use crate::library::CueMark;
 use booth_cli::analysis::ruleset::{self, Rules};
 
+/// The button that gives a track the ruleset's hot cues in place of its own,
+/// and the one that takes that back.
+pub(super) const REPLACE_CUES: &str = "Replace hot cues";
+pub(super) const PUT_CUES_BACK: &str = "Put hot cues back";
+
 /// A ruleset being written, or changed.
 #[derive(Default)]
 pub(super) struct RulesetForm {
@@ -132,6 +137,69 @@ impl App {
         if let Some(track) = self.library.get_mut(id) {
             track.cues = cues;
         }
+    }
+
+    /// Whether a ruleset is in force and this track has hot cues it goes round:
+    /// rekordbox's, or set by hand. Rule 1.7 keeps them, which leaves a
+    /// ruleset nothing to do on a track rekordbox cued, and no sign of why.
+    pub(super) fn ruleset_gives_way(&self, track: &Track) -> bool {
+        track.cues.iter().any(|cue| cue.letter != 0 && cue.yours)
+            && self.config.cue_rules.in_force().is_some()
+    }
+
+    /// Say so, once an analysis has kept them.
+    pub(super) fn say_the_ruleset_gave_way(&mut self, id: u32) {
+        let Some(track) = self.library.get(id) else { return };
+        if !self.ruleset_gives_way(track) {
+            return;
+        }
+        let kept = track.cues.iter().filter(|cue| cue.letter != 0 && cue.yours).count();
+        self.note(
+            format!(
+                "Kept {} from rekordbox or set by hand. {REPLACE_CUES} puts the ruleset's there.",
+                plural(kept, "hot cue")
+            ),
+            theme::amber(),
+        );
+    }
+
+    /// Put the ruleset's hot cues on a track in place of the ones it has,
+    /// somebody's own included. Only ever on being asked to, and
+    /// [`Self::put_cues_back`] undoes it.
+    ///
+    /// The memory cues stay: a ruleset has no say in them (rule 13.1).
+    pub(super) fn replace_hot_cues(&mut self, id: u32) {
+        let Some(track) = self.library.get(id) else { return };
+        let Some(chosen) = self.config.cue_rules.in_force() else { return };
+        let bands = crate::library::cached_waveform(id, &track.sources());
+        let work = cue_work(track, bands.as_deref(), drum_picture(track).as_deref());
+        let markers: Vec<CueMark> =
+            track.cues.iter().filter(|cue| cue.letter == 0).cloned().collect();
+        let cues = cues_under(&ruleset::read(&chosen.text).rules, &work, &markers, &markers);
+        // Taking eight cues away to put none there is not what was asked for.
+        if cues.iter().all(|cue| cue.letter == 0) {
+            self.note(
+                "The ruleset has nowhere to put a hot cue on this track, so its cues stay. \
+                 Re-analyse finds its phrases.",
+                theme::amber(),
+            );
+            return;
+        }
+        let Some(track) = self.library.get_mut(id) else { return };
+        let had = (std::mem::replace(&mut track.cues, cues), track.from_rekordbox.cues);
+        // Or the next analysis would keep these as rekordbox's.
+        track.from_rekordbox.cues = false;
+        self.replaced_cues = Some((id, had.0, had.1));
+        self.prep_changed(id);
+    }
+
+    /// Undo [`Self::replace_hot_cues`], for the track it was last done to.
+    pub(super) fn put_cues_back(&mut self) {
+        let Some((id, cues, kept)) = self.replaced_cues.take() else { return };
+        let Some(track) = self.library.get_mut(id) else { return };
+        track.cues = cues;
+        track.from_rekordbox.cues = kept;
+        self.prep_changed(id);
     }
 
     /// Where a ruleset would put the buttons on the selected track.

@@ -273,15 +273,19 @@ fn song_structure(section: &[u8]) -> Option<SongStructure> {
         return None;
     }
 
-    // Everything from the mood onwards is masked, by a fixed pattern offset by
-    // the phrase count. See [`crate::export::anlz::song_structure`].
-    let masked = section.get(18..)?;
-    let key = count as u8;
-    let body: Vec<u8> = masked
-        .iter()
-        .enumerate()
-        .map(|(i, byte)| byte ^ crate::export::anlz::PSSI_MASK[i % 19].wrapping_add(key))
-        .collect();
+    // On a drive, everything from the mood onwards is masked by a fixed
+    // pattern offset by the phrase count: see
+    // [`crate::export::anlz::song_structure`]. In rekordbox's own library on
+    // the computer it is not — all 13,375 of the phrase lists in the library
+    // this was measured on were plain — and unmasking a plain one makes noise
+    // of it, out of which a phrase or two at random still has a kind that
+    // exists. The mood says which this is: it is 1 to 3, and no phrase count
+    // masks one of those into another.
+    let stored = section.get(18..)?;
+    let body: Vec<u8> = match be_u16(stored, 0)? {
+        1..=3 => stored.to_vec(),
+        _ => crate::export::anlz::masked(stored, count as u8),
+    };
 
     let mood = match be_u16(&body, 0)? {
         1 => Mood::High,
@@ -428,6 +432,34 @@ mod tests {
         let (_, ext) = written();
         let found = read(&ext).unwrap().structure.expect("no phrases came back");
         assert_eq!(found, structure());
+    }
+
+    /// The `PSSI` section as rekordbox's own library has it: not masked.
+    fn plain(structure: &SongStructure) -> Vec<u8> {
+        let mut section = anlz::song_structure(structure);
+        let body = anlz::masked(&section[18..], structure.phrases.len() as u8);
+        section.splice(18.., body);
+        section
+    }
+
+    #[test]
+    fn phrases_that_were_never_masked_are_read_as_they_are() {
+        assert_eq!(plain(&structure())[18..20], [0, 1], "a plain section starts with its mood");
+        assert_eq!(song_structure(&plain(&structure())), Some(structure()));
+    }
+
+    #[test]
+    fn no_number_of_phrases_makes_a_masked_section_look_plain_or_the_other_way_about() {
+        for mood in [Mood::High, Mood::Mid, Mood::Low] {
+            for count in 1..=600u16 {
+                let phrases =
+                    (0..count).map(|i| Phrase { beat: i * 16 + 1, kind: 2, variant: 1 }).collect();
+                let structure = SongStructure { mood, end_beat: count * 16 + 1, bank: 0, phrases };
+                let masked = anlz::song_structure(&structure);
+                assert_eq!(song_structure(&masked), Some(structure.clone()), "{count} masked");
+                assert_eq!(song_structure(&plain(&structure)), Some(structure), "{count} plain");
+            }
+        }
     }
 
     #[test]
