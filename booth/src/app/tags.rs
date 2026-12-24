@@ -80,6 +80,29 @@ fn caption(key: &str) -> String {
     }
 }
 
+/// A fingerprint cut to its two ends. Both, because the start is the
+/// algorithm and length and is much the same from one track to the next.
+fn short_fingerprint(text: &str) -> String {
+    const HEAD: usize = 10;
+    const TAIL: usize = 6;
+    let count = text.chars().count();
+    if count <= HEAD + TAIL {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(HEAD).collect();
+    let tail: String = text.chars().skip(count - TAIL).collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// The order the tags are drawn in: the file's own, with any fingerprint
+/// after everything a person might be looking for. Only the drawing is
+/// reordered, so `rows` still compares with `taken` as the file has it.
+fn shown_order(rows: &[Entry]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&n| every::is_fingerprint(&rows[n].key));
+    order
+}
+
 impl App {
     /// The file's tag block, under the inspector's facts about the file.
     pub(super) fn file_tags_section(&mut self, ui: &mut Ui, track: &Track) {
@@ -143,11 +166,37 @@ impl App {
 
         let width = ui.available_width();
         let mut remove = None;
-        for (n, row) in edit.rows.iter_mut().enumerate() {
+        for n in shown_order(&edit.rows) {
+            let row = &mut edit.rows[n];
             let caption_text = caption(&row.key);
             let label =
                 ui.label(RichText::new(&caption_text).font(theme::mono(9.5)).color(theme::dim()));
             match &mut row.value {
+                // Not a box to type in: one holding the shortened text would
+                // write the shortened text, and nobody corrects a
+                // fingerprint by hand.
+                Value::Text(text) if every::is_fingerprint(&row.key) => {
+                    ui.horizontal(|ui| {
+                        // Clicked rather than given a button of its own, which
+                        // would not fit beside it at the panel's narrowest.
+                        let short = RichText::new(short_fingerprint(text)).font(theme::mono(10.0));
+                        if ui
+                            .add(egui::Label::new(short).sense(egui::Sense::click()))
+                            .on_hover_text("Shortened. Click to copy the whole fingerprint.")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                        if writable
+                            && ui
+                                .small_button("\u{d7}")
+                                .on_hover_text(format!("Take {caption_text} out of the file"))
+                                .clicked()
+                        {
+                            remove = Some(n);
+                        }
+                    });
+                }
                 Value::Text(text) if writable => {
                     ui.horizontal(|ui| {
                         let long = text.contains('\n') || text.len() > 120;
@@ -268,7 +317,10 @@ impl App {
         let Some(edit) = self.file_tags.as_ref().filter(|edit| edit.confirming) else { return };
         let changes = edit.changes();
         let name = edit.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let shown = |values: &[String]| values.join(" / ");
+        let shown = |key: &str, values: &[String]| match every::is_fingerprint(key) {
+            true => values.iter().map(|v| short_fingerprint(v)).collect::<Vec<_>>().join(" / "),
+            false => values.join(" / "),
+        };
 
         let mut keep =
             choice::Line::now("Leave the file as it is", "Write nothing.").path("file", &edit.path);
@@ -281,12 +333,16 @@ impl App {
             let key = caption(&change.key);
             keep = match change.was.is_empty() {
                 true => keep.same(&key, "\u{2014}"),
-                false => keep.same(&key, shown(&change.was)),
+                false => keep.same(&key, shown(&change.key, &change.was)),
             };
             write = match (change.was.is_empty(), change.now.is_empty()) {
-                (true, _) => write.added(&key, shown(&change.now)),
+                (true, _) => write.added(&key, shown(&change.key, &change.now)),
                 (_, true) => write.added(&key, "taken out"),
-                _ => write.diff(&key, &shown(&change.was), &shown(&change.now)),
+                _ => write.diff(
+                    &key,
+                    &shown(&change.key, &change.was),
+                    &shown(&change.key, &change.now),
+                ),
             };
         }
         let lines = [keep, write];
@@ -446,6 +502,30 @@ mod tests {
         // A key that is its own plain name is shown once, and names its box.
         let field = harness.get_by_label("LABEL");
         assert_eq!(field.value().as_deref(), Some("Parlophone"));
+    }
+
+    #[test]
+    fn a_fingerprint_is_shown_shortened_after_every_other_tag_and_kept_whole() {
+        let (app, path) = inspecting_a_labelled_flac("fingerprint");
+        let whole = format!("AQADtEmUaEkSRZEG{}Zz8yXw4k", "Qm3".repeat(900));
+        let given =
+            Change { key: "ACOUSTID_FINGERPRINT".into(), was: vec![], now: vec![whole.clone()] };
+        every::write(&path, &[given]).unwrap();
+
+        let mut harness = window(app);
+        harness.run();
+        let short = harness.get_by_label("AQADtEmUaE\u{2026}8yXw4k").rect();
+        // The file lists its keys alphabetically, which puts this one first.
+        for other in ["LABEL", "TITLE"] {
+            let above = harness
+                .get_all_by_label(other)
+                .map(|node| node.rect().bottom())
+                .fold(f32::MIN, f32::max);
+            assert!(above <= short.top(), "{other} is drawn below the fingerprint");
+        }
+        let edit = harness.state().file_tags.as_ref().unwrap();
+        assert!(edit.changes().is_empty(), "showing it shortened counted as an edit");
+        assert_eq!(in_file(&path, "ACOUSTID_FINGERPRINT"), [whole]);
     }
 
     /// The inspector and the sheet it opens, drawn together as the window
