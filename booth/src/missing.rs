@@ -663,8 +663,8 @@ pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
     }
 }
 
-/// Whether a name is what a program writes when it has none. Half the untagged
-/// files there are share these, so two of them agreeing says nothing.
+/// Whether a name is what a program writes when it has none. Files with nothing
+/// else in common share these, so two of them agreeing says nothing.
 fn placeholder(name: &str) -> bool {
     matches!(
         fuzzy::words(name).concat().as_str(),
