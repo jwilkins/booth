@@ -260,19 +260,20 @@ pub fn report(outcomes: &[Outcome]) -> String {
 /// from. No names and no paths: it is to be handed to somebody.
 pub fn rows(outcomes: &[Outcome]) -> String {
     let mut out = String::from(
-        "way,confidence,right,doubt,same_name,words_in_name,size,length,any_name,same_audio,tags,\
+        "way,confidence,right,doubt,same_name,same_stem,words_in_name,size,length,any_name,same_audio,tags,\
          folders,same_extension\n",
     );
     for outcome in outcomes {
         let Some((confidence, right, doubt, e)) = &outcome.find else {
-            let _ = writeln!(out, "{:?},,,,,,,,,,,,", outcome.way);
+            let _ = writeln!(out, "{:?},,,,,,,,,,,,,", outcome.way);
             continue;
         };
         let _ = writeln!(
             out,
-            "{:?},{confidence:.4},{right},{doubt},{},{},{:?},{:?},{},{},{:?},{},{}",
+            "{:?},{confidence:.4},{right},{doubt},{},{},{},{:?},{:?},{},{},{:?},{},{}",
             outcome.way,
             e.same_name,
+            e.same_stem,
             e.words_in_name,
             e.size,
             e.length,
