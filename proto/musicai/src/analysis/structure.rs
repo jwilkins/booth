@@ -45,6 +45,9 @@ pub enum Kind {
     /// The loud part. rekordbox calls it a chorus; a DJ calls it the drop.
     Chorus,
     Outro,
+    /// A verse, which is rekordbox's name and never the detector's: a song has
+    /// them, and nothing measured here tells one from a build or a break.
+    Verse,
 }
 
 impl Kind {
@@ -52,10 +55,27 @@ impl Kind {
     fn id(self) -> u16 {
         match self {
             Kind::Intro => 1,
-            Kind::Up => 2,
+            // That vocabulary has no verse, and a track with one is written in
+            // the one that does.
+            Kind::Up | Kind::Verse => 2,
             Kind::Down => 3,
             Kind::Chorus => 5,
             Kind::Outro => 6,
+        }
+    }
+
+    /// And in a mid-mood one, whose words are a song's: intro, six numbered
+    /// verses, bridge, chorus, outro.
+    ///
+    /// `verse` is which verse this is, from 1. There is no build, so one
+    /// somebody named on such a track goes as a verse too.
+    fn song_id(self, verse: u16) -> u16 {
+        match self {
+            Kind::Intro => 1,
+            Kind::Verse | Kind::Up => 1 + verse.clamp(1, 6),
+            Kind::Down => 8,
+            Kind::Chorus => 9,
+            Kind::Outro => 10,
         }
     }
 
@@ -67,6 +87,7 @@ impl Kind {
             Kind::Down => "break",
             Kind::Chorus => "drop",
             Kind::Outro => "outro",
+            Kind::Verse => "verse",
         }
     }
 
@@ -103,6 +124,10 @@ impl Kind {
                 "The last section, and in the quieter half of the track. A record that ends on \
                  its loudest passage ends on a drop instead, because that is what it is."
             }
+            Kind::Verse => {
+                "rekordbox calls it a verse, or somebody named it one. Booth's own analysis \
+                 never does."
+            }
         }
     }
 
@@ -113,18 +138,27 @@ impl Kind {
                                        section and placed in the track's own quietest-to-\
                                        loudest range.";
 
-    /// And back from the number the format stores, for a phrase read off a
-    /// drive. The values a low- or mid-mood track uses are not these and are
-    /// not written here, so they come back as `None` rather than as the wrong
-    /// name.
-    pub fn from_id(id: u16) -> Option<Self> {
-        match id {
-            1 => Some(Kind::Intro),
-            2 => Some(Kind::Up),
-            3 => Some(Kind::Down),
-            5 => Some(Kind::Chorus),
-            6 => Some(Kind::Outro),
-            _ => None,
+    /// And back from the number the format stores, which means different
+    /// things in different moods: 5 is the chorus of a high-mood track and
+    /// the fourth verse of a mid-mood one.
+    ///
+    /// The low mood numbers its verses another way — three kinds of verse 1,
+    /// then three of verse 2 — over the same range, so the two read alike
+    /// here, where a verse is a verse. A bridge is where a song goes away
+    /// before it comes back, which is this program's break.
+    pub fn from_id(mood: Mood, id: u16) -> Option<Self> {
+        match (mood, id) {
+            (_, 1) => Some(Kind::Intro),
+            (Mood::High, 2) => Some(Kind::Up),
+            (Mood::High, 3) => Some(Kind::Down),
+            (Mood::High, 5) => Some(Kind::Chorus),
+            (Mood::High, 6) => Some(Kind::Outro),
+            (Mood::High, _) => None,
+            (Mood::Mid | Mood::Low, 2..=7) => Some(Kind::Verse),
+            (Mood::Mid | Mood::Low, 8) => Some(Kind::Down),
+            (Mood::Mid | Mood::Low, 9) => Some(Kind::Chorus),
+            (Mood::Mid | Mood::Low, 10) => Some(Kind::Outro),
+            (Mood::Mid | Mood::Low, _) => None,
         }
     }
 
@@ -137,6 +171,7 @@ impl Kind {
             "break" => Some(Kind::Down),
             "drop" => Some(Kind::Chorus),
             "outro" => Some(Kind::Outro),
+            "verse" => Some(Kind::Verse),
             _ => None,
         }
     }
@@ -175,7 +210,7 @@ impl Structure {
     /// A collection keeps where a section starts, not which beat that was: the
     /// position in the record survives the grid being measured again and a beat
     /// number does not. So the beat number is worked out here, against the grid
-    /// actually being written. A section whose name is not one of the five is
+    /// actually being written. A section whose name is not one of [`Kind`]'s is
     /// dropped rather than guessed at — a strip with a hole in it is better
     /// than one that says the wrong thing about where the drop is.
     ///
@@ -208,6 +243,28 @@ impl Structure {
     /// The form the analysis files store, ready to be written into `PSSI`.
     pub fn to_song_structure(&self) -> Option<SongStructure> {
         let last = self.sections.last()?;
+        // A track with verses came from rekordbox in its song vocabulary, and
+        // goes back in it: in the other its verses would come home as builds.
+        if self.sections.iter().any(|section| section.kind == Kind::Verse) {
+            let mut verse = 0;
+            return Some(SongStructure {
+                mood: Mood::Mid,
+                end_beat: last.end_beat,
+                bank: 0,
+                phrases: self
+                    .sections
+                    .iter()
+                    .map(|section| {
+                        verse += u16::from(matches!(section.kind, Kind::Verse | Kind::Up));
+                        Phrase {
+                            beat: section.start_beat,
+                            kind: section.kind.song_id(verse),
+                            variant: 1,
+                        }
+                    })
+                    .collect(),
+            });
+        }
         let variants = self.variants();
         Some(SongStructure {
             mood: Mood::High,
@@ -268,7 +325,7 @@ impl Structure {
                 },
                 Kind::Chorus => loud_or_not(section.intensity, choruses),
                 Kind::Up => loud_or_not(section.intensity, ups),
-                Kind::Down => 1,
+                Kind::Down | Kind::Verse => 1,
             })
             .collect()
     }
@@ -612,6 +669,40 @@ mod tests {
             let drawn =
                 drawn_as(&made(&[(Kind::Intro, 0.2), (Kind::Chorus, 0.9), (Kind::Intro, 0.2)]));
             assert_eq!(drawn, vec![(1, 1), (5, 1), (1, 2)]);
+        }
+
+        #[test]
+        fn every_kind_a_song_has_goes_out_and_comes_back_as_itself() {
+            let kinds = [
+                Kind::Intro,
+                Kind::Verse,
+                Kind::Chorus,
+                Kind::Verse,
+                Kind::Down,
+                Kind::Chorus,
+                Kind::Outro,
+            ];
+            for kinds in [&kinds[..], &[Kind::Intro, Kind::Up, Kind::Chorus, Kind::Down]] {
+                let sections: Vec<(Kind, f32)> = kinds.iter().map(|&kind| (kind, 0.5)).collect();
+                let song = made(&sections).to_song_structure().unwrap();
+                let back: Vec<Kind> = song
+                    .phrases
+                    .iter()
+                    .map(|phrase| Kind::from_id(song.mood, phrase.kind).unwrap())
+                    .collect();
+                assert_eq!(back, kinds);
+            }
+        }
+
+        #[test]
+        fn a_number_means_what_it_means_in_the_tracks_own_mood() {
+            assert_eq!(Kind::from_id(Mood::High, 5), Some(Kind::Chorus));
+            assert_eq!(Kind::from_id(Mood::Mid, 5), Some(Kind::Verse));
+            assert_eq!(Kind::from_id(Mood::Low, 9), Some(Kind::Chorus));
+            assert_eq!(Kind::from_id(Mood::High, 9), None);
+            for mood in [Mood::Mid, Mood::Low] {
+                assert!((1..=10).all(|id| Kind::from_id(mood, id).is_some()), "{mood:?}");
+            }
         }
 
         #[test]

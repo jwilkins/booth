@@ -15,7 +15,7 @@
 use anyhow::{bail, Result};
 
 use super::waveform::WaveformData;
-use super::{BeatGrid, Cue, CueKind, SongStructure};
+use super::{BeatGrid, Cue, CueKind, Mood, SongStructure};
 
 /// The header length rekordbox writes at the top of every analysis file.
 const FILE_HEADER_LEN: u32 = 0x1c;
@@ -396,6 +396,15 @@ pub(crate) const PSSI_MASK: [u8; 19] = [
     0xE9, 0xF4, 0xE1,
 ];
 
+/// The body of a `PSSI`, from the mood onwards, with the mask put on or taken
+/// off: the same thing, being an exclusive or.
+pub(crate) fn masked(body: &[u8], phrases: u8) -> Vec<u8> {
+    body.iter()
+        .enumerate()
+        .map(|(i, byte)| byte ^ PSSI_MASK[i % PSSI_MASK.len()].wrapping_add(phrases))
+        .collect()
+}
+
 /// The three flag bytes that spell out a high-mood phrase's numbered variant.
 ///
 /// The number a player prints after "Chorus" or "Intro" is not in `kind`: it
@@ -456,7 +465,12 @@ pub fn song_structure(structure: &SongStructure) -> Vec<u8> {
     body.push(structure.bank);
     put_pad(&mut body, 1);
     for (i, phrase) in structure.phrases.iter().enumerate() {
-        let (k1, k2, k3) = variant_flags(phrase.kind, phrase.variant);
+        // Only a high-mood track numbers its phrases with flags. The others
+        // have a kind for each numbered one, and the same numbers for kinds.
+        let (k1, k2, k3) = match structure.mood {
+            Mood::High => variant_flags(phrase.kind, phrase.variant),
+            Mood::Mid | Mood::Low => (0, 0, 0),
+        };
         put_u16(&mut body, i as u16 + 1);
         put_u16(&mut body, phrase.beat);
         put_u16(&mut body, phrase.kind);
@@ -476,15 +490,10 @@ pub fn song_structure(structure: &SongStructure) -> Vec<u8> {
         put_u16(&mut body, 0); // beat at which the fill-in starts
     }
 
-    let key = count as u8;
-    for (i, byte) in body.iter_mut().enumerate() {
-        *byte ^= PSSI_MASK[i % PSSI_MASK.len()].wrapping_add(key);
-    }
-
     let mut out = start(b"PSSI", 0x20);
     put_u32(&mut out, 24); // bytes per phrase entry
     put_u16(&mut out, count);
-    out.extend_from_slice(&body);
+    out.extend_from_slice(&masked(&body, count as u8));
     finish(out)
 }
 

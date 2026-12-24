@@ -410,6 +410,8 @@ pub fn phrase_color(kind: &str) -> Color32 {
         "build" => mix(scheme.amber, scheme.alert, 0.45),
         "drop" => scheme.amber,
         "break" => scheme.blue,
+        // A song's, between its break and its chorus in how much is going on.
+        "verse" => mix(scheme.blue, scheme.go, 0.6),
         // Intro and outro share a colour: what they have in common — not the
         // record proper — is more useful to see than telling them apart.
         _ => scheme.dim,
@@ -606,6 +608,7 @@ mod tests {
         // And build is not the drop, which is the pair a strip has to tell
         // apart most often.
         assert_ne!(phrase_color("build"), phrase_color("drop"));
+        assert_ne!(phrase_color("verse"), phrase_color("break"));
     }
 
     #[test]
@@ -656,7 +659,7 @@ mod tests {
         // guess at what the block says.
         for scheme in SCHEMES {
             use_scheme(scheme.name);
-            for kind in ["intro", "build", "break", "drop", "outro"] {
+            for kind in crate::library::Phrase::KINDS {
                 let fill = phrase_color(kind);
                 let ink = ink_on(fill);
                 let gap = (brightness(fill) - brightness(ink)).abs();

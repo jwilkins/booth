@@ -20,7 +20,15 @@ pub const HEIGHT: f32 = 132.0;
 /// because it now carries the shape of the music as well: at sixteen the
 /// silhouette had about eight points of swing left after the text, which is
 /// not enough to tell a build from a break.
-pub const STRIP_HEIGHT: f32 = 26.0;
+pub const STRIP_HEIGHT: f32 = 36.0;
+/// How much of it is the band the names are on.
+///
+/// A band to itself rather than the names over the silhouette. They were
+/// written in the ink that reads on the full colour, and what was under them
+/// was half that colour and half a dimmed one, with the edge of the picture
+/// running through the letters: near-black on dark blue, on the first screen
+/// somebody sent in.
+const NAME_BAND: f32 = 15.0;
 
 /// The bytes in one column of the three-band preview, as the format stores
 /// them: mid, high, low.
@@ -1202,11 +1210,28 @@ fn phrase_help(phrase: &Phrase, beat_ms: &[u32]) -> String {
     }
 }
 
+/// What a block can say, longest first: its name and its bars, its name, and
+/// three letters of it for a phrase of four bars at full width.
+fn names_for(kind: &str, bars: Option<usize>) -> Vec<String> {
+    let name = kind.to_uppercase();
+    let short = match kind {
+        "intro" => "INT".to_string(),
+        "verse" => "VRS".to_string(),
+        "build" => "BLD".to_string(),
+        "break" => "BRK".to_string(),
+        "drop" => "DRP".to_string(),
+        "outro" => "OUT".to_string(),
+        // Somebody's own word, which only they could shorten.
+        _ => return bars.map(|bars| format!("{name} {bars}")).into_iter().chain([name]).collect(),
+    };
+    bars.map(|bars| format!("{name} {bars}")).into_iter().chain([name, short]).collect()
+}
+
 /// How much of the strip's height the loudest part of the record fills.
 ///
-/// Not all of it: a silhouette that touches the top edge reads as clipped, and
-/// the label has to stay legible over the loud parts.
-const SILHOUETTE: f32 = 0.78;
+/// Not all of it: a silhouette that touches the names above it reads as
+/// clipped. Of the part under the names, that is.
+const SILHOUETTE: f32 = 0.9;
 
 /// Below this much swing between the quiet parts and the loud ones, the
 /// picture is stretched to fill the strip.
@@ -1330,10 +1355,13 @@ pub fn phrase_strip(
         }
         let color = theme::phrase_color(&phrase.kind);
         // The block, then the shape of the music inside it. The block is dimmed
-        // so the silhouette has somewhere to stand out from and the label stays
-        // readable over both; it is still the section's own colour, because
-        // what the strip is first read for is which part this is.
+        // so the silhouette has somewhere to stand out from; it is still the
+        // section's own colour, because what the strip is first read for is
+        // which part this is. The band over it is the whole colour, for the
+        // name to be read on.
         painter.rect_filled(block, 0.0, color.gamma_multiply(0.45));
+        let band = block.with_max_y(block.top() + NAME_BAND);
+        painter.rect_filled(band, 0.0, color);
 
         // Half a waveform rather than a mirrored one. Mirrored, the strip would
         // have thirteen points either side of a centre line and the shape would
@@ -1341,7 +1369,7 @@ pub fn phrase_strip(
         // reads the top edge as the tune.
         if !levels.is_empty() {
             let floor = block.bottom();
-            let reach = block.height() * SILHOUETTE;
+            let reach = (block.height() - NAME_BAND) * SILHOUETTE;
             let seen = block.intersect(rect);
             let first = (seen.left() - rect.left()).floor().max(0.0) as usize;
             let last = (seen.right() - rect.left()).ceil().max(0.0) as usize;
@@ -1388,21 +1416,21 @@ pub fn phrase_strip(
         // number can be checked against the picture and always comes out the
         // same. A boundary dragged to the middle of a bar loses that bar rather
         // than rounding up to it, which is what the marks show too.
-        let label = match bars_of(phrase, beat_ms) {
-            Some(bars) => format!("{} {bars}", theme::label_text(&phrase.kind)),
-            None => theme::label_text(&phrase.kind),
-        };
         // Ink chosen against the block it sits on: an accent is near-white in
         // some schemes and near-black in others, and a fixed dark would be a
         // guess at what the block says in half of them.
+        //
+        // The longest of its names that fits. rekordbox finds two dozen phrases
+        // in a track, most of eight bars and some of four, and a name left out
+        // for want of room for its number is a block that says nothing.
         let ink = theme::ink_on(color);
-        let galley = painter.layout_no_wrap(label, theme::sans(9.0), ink);
-        if galley.size().x + 8.0 < seen.width() {
-            painter.galley(
-                egui::pos2(seen.left() + 4.0, seen.center().y - galley.size().y / 2.0),
-                galley,
-                ink,
-            );
+        let fitting = names_for(&phrase.kind, bars_of(phrase, beat_ms))
+            .into_iter()
+            .map(|name| painter.layout_no_wrap(name, theme::sans(10.0), ink))
+            .find(|galley| galley.size().x + 3.0 <= seen.width());
+        if let Some(galley) = fitting {
+            let y = band.center().y - galley.size().y / 2.0;
+            painter.galley(egui::pos2(seen.left() + 2.0, y), galley, ink);
         }
     }
 
@@ -2043,6 +2071,20 @@ mod tests {
         harness.run();
 
         assert_eq!(reported.get(), close);
+    }
+
+    #[test]
+    fn a_phrase_says_as_much_of_its_name_as_it_has_room_for() {
+        assert_eq!(names_for("break", Some(16)), ["BREAK 16", "BREAK", "BRK"]);
+        assert_eq!(names_for("drop", None), ["DROP", "DRP"]);
+        assert_eq!(names_for("the bit I like", Some(4)), ["THE BIT I LIKE 4", "THE BIT I LIKE"]);
+        // Three letters are only worth having if they are not another's.
+        let mut short: Vec<String> =
+            Phrase::KINDS.iter().filter_map(|kind| names_for(kind, None).pop()).collect();
+        assert!(short.iter().all(|name| name.len() == 3), "{short:?}");
+        short.sort();
+        short.dedup();
+        assert_eq!(short.len(), Phrase::KINDS.len());
     }
 
     #[test]

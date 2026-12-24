@@ -180,6 +180,7 @@ impl Reason {
             Reason::Section(Kind::Chorus) => (0xc0, 0x3a, 0x22),
             Reason::Section(Kind::Down) => (0x2f, 0x6f, 0xd0),
             Reason::Section(Kind::Outro) => (0x2f, 0x7d, 0x52),
+            Reason::Section(Kind::Verse) => (0x6f, 0x86, 0x9c),
             Reason::Vocal => (0x9a, 0x6b, 0xd4),
             Reason::Hook | Reason::Comeback => (0xe8, 0x3c, 0x9e),
             Reason::SecondLine | Reason::Refrain => (0xb4, 0x5c, 0xc8),
@@ -216,6 +217,8 @@ impl Reason {
             // because where the two coincide the build's name says more.
             Reason::Instrumental => 48,
             Reason::Line => 45,
+            // Every song has several, and none is what a record is known by.
+            Reason::Section(Kind::Verse) => 40,
         }
     }
 
@@ -1076,6 +1079,7 @@ fn section_word(kind: Kind) -> &'static str {
         Kind::Down => "Break",
         Kind::Chorus => "Drop",
         Kind::Outro => "Outro",
+        Kind::Verse => "Verse",
     }
 }
 
