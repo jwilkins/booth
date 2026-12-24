@@ -285,6 +285,9 @@ impl App {
     /// Relink every find in Missing tracks at or above the threshold set for
     /// them, and write each down as done without asking. Returns how many.
     ///
+    /// Not one that is in doubt between two files or two tracks, which is a
+    /// question however sure it is ([`crate::missing::Doubt`]).
+    ///
     /// With no threshold, the default, nothing: every find waits to be looked
     /// at, however sure.
     pub(super) fn relink_confident(&mut self) -> usize {
@@ -294,7 +297,7 @@ impl App {
         let take: Vec<(String, crate::missing::Candidate)> = sheet
             .found
             .iter()
-            .filter(|(_, c)| c.confidence >= cut)
+            .filter(|(_, c)| c.confidence >= cut && c.doubt.is_none())
             .map(|(was, c)| (was.clone(), c.clone()))
             .collect();
         if take.is_empty() {
@@ -332,7 +335,9 @@ impl App {
         }
         self.find_tally.found.extend(finds.iter().map(|(was, _)| was.clone()));
         if let Some(sheet) = &mut self.missing {
-            sheet.found.extend(finds);
+            for (was, candidate) in finds {
+                crate::missing::keep_find(&mut sheet.found, was, candidate);
+            }
         }
         let relinked = self.relink_confident();
         let left = self.missing.as_ref().map_or(0, |sheet| sheet.found.len());

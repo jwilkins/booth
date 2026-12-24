@@ -3622,7 +3622,7 @@ impl App {
         let sure: Vec<(String, PathBuf)> = sheet
             .found
             .iter()
-            .filter(|(_, c)| c.sure)
+            .filter(|(_, c)| c.sure && c.doubt.is_none())
             .map(|(was, c)| (was.clone(), c.path.clone()))
             .collect();
         let unasked: Vec<&crate::missing::Missing> = sheet
@@ -5276,7 +5276,7 @@ impl App {
                                 .map(|m| m.was.clone());
                             if let Some(was) = was {
                                 self.find_tally.found.insert(was.clone());
-                                sheet.found.insert(was, candidate);
+                                crate::missing::keep_find(&mut sheet.found, was, candidate);
                             }
                         }
                         let found = sheet.found.len();
@@ -7374,7 +7374,10 @@ fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) -> bool {
 fn found_line(was: &Path, found: &crate::missing::Candidate) -> choice::Line {
     choice::Line::change("Use this file", "Point the track at this file.")
         .path_diff("file", was, &found.path)
-        .context_in(found.describe(), if found.sure { theme::go() } else { theme::amber() })
+        .context_in(
+            found.describe(),
+            if found.sure && found.doubt.is_none() { theme::go() } else { theme::amber() },
+        )
 }
 
 /// One missing track: what it is, where it was, what was found, and where it
@@ -18576,6 +18579,7 @@ mod tests {
                 sure,
                 confidence: if sure { 0.99 } else { 0.6 },
                 why: "the name".into(),
+                doubt: None,
             }
         }
 
@@ -19248,6 +19252,7 @@ mod tests {
                     sure: true,
                     confidence: 0.99,
                     why: "the same name, the same size".into(),
+                    doubt: None,
                 },
             );
 
@@ -19353,6 +19358,17 @@ mod tests {
         }
 
         #[test]
+        fn a_find_in_doubt_is_never_relinked_without_asking_however_sure() {
+            let (mut app, dir, (sure, _), mut finds) = found_twice("find-missing-doubt");
+            app.config.relink_auto = Some(0.95);
+            finds[0].1.doubt = Some(crate::missing::Doubt::File("/x/Sirens (Dub).flac".into()));
+            app.found_in(&dir, finds, Vec::new(), 3);
+            assert_eq!(app.library.get(sure).unwrap().path, Path::new("/old/Sirens.flac"));
+            assert_eq!(app.missing.as_ref().unwrap().found.len(), 2, "both wait to be asked");
+            assert!(app.applied.is_empty());
+        }
+
+        #[test]
         fn a_find_under_the_minimum_is_counted_in_missing_tracks_and_not_listed_until_asked_for() {
             let (mut app, dir, _, finds) = found_twice("find-missing-hidden");
             app.config.relink_min = Some(0.5);
@@ -19403,6 +19419,7 @@ mod tests {
                 sure: confidence > 0.9,
                 confidence,
                 why: String::new(),
+                doubt: None,
             };
             let finds = vec![
                 ("/old/Sirens.flac".into(), found(sure, &sure_file, 0.99)),

@@ -1733,8 +1733,7 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
                 roots.len(),
                 queue.len()
             );
-            let mut candidates = crate::missing::match_up(&queue, &files);
-            weigh_found(&queue, &mut candidates, reporter);
+            let Some(candidates) = find_missing(&queue, &files, reporter) else { return Ok(()) };
             let _ = reporter.tx.send(Update::MissingFound { candidates, looked_at: files.len() });
             (reporter.wake)();
             Ok(())
@@ -1745,11 +1744,7 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             if reporter.cancelled() {
                 return Ok(());
             }
-            let mut candidates = crate::missing::match_up(&queue, &files);
-            weigh_found(&queue, &mut candidates, reporter);
-            if reporter.cancelled() {
-                return Ok(());
-            }
+            let Some(candidates) = find_missing(&queue, &files, reporter) else { return Ok(()) };
             let others = match others {
                 true => crate::missing::others(&known, &files, &candidates),
                 false => Vec::new(),
@@ -1974,37 +1969,38 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
     }
 }
 
-/// Read each found file's tags, and hash its audio where that could settle
-/// it, and weigh it again on what they say.
-fn weigh_found(
+/// Read a found file's tags and headers, unless reading it would download it.
+pub(crate) fn open_found(path: &Path) -> Option<crate::missing::Opened> {
+    (!crate::missing::only_online(path)).then(|| crate::missing::Opened {
+        tags: booth_cli::tag::read_metadata(path).ok(),
+        secs: booth_cli::audio::decode::header_secs(path),
+        audio_bytes: booth_cli::hash::audio_bytes(path),
+    })
+}
+
+/// Find the likeliest file for each missing track, reading what it has to, and
+/// log what each find was weighed on. `None` if cancelled.
+fn find_missing(
     queue: &[crate::missing::Missing],
-    candidates: &mut [crate::missing::Candidate],
+    files: &[crate::missing::OnDisk],
     reporter: &Channel,
-) {
-    let seen = crate::missing::refine(
-        queue,
-        candidates,
-        &|path| booth_cli::tag::read_metadata(path).ok(),
-        &booth_cli::audio::decode::header_secs,
-        &booth_cli::hash::audio_bytes,
-        &|path| booth_cli::hash::audio_sha256(path).ok(),
-        &|| reporter.cancelled(),
-    );
+) -> Option<Vec<crate::missing::Candidate>> {
+    let reader = crate::missing::Reader {
+        open: &open_found,
+        hash: &|path| booth_cli::hash::audio_sha256(path).ok(),
+        stop: &|| reporter.cancelled(),
+        progress: &|done, total| reporter.event(Event::Progress { done, total }),
+    };
+    let mut found = crate::missing::search(queue, files, &reader)?;
     // Every find goes in the log, surest first like the results, with all it
     // was weighed on: here, where the tags just read are still to hand, and
     // on this thread rather than the window's.
-    let mut lines: Vec<(f32, String)> = candidates
-        .iter()
-        .zip(&seen)
-        .filter_map(|(candidate, seen)| {
-            let entry = queue.iter().find(|m| m.gap == candidate.gap)?;
-            Some((candidate.confidence, crate::missing::report(entry, candidate, seen)))
-        })
-        .collect();
-    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, line) in lines {
-        crate::info!("{line}");
+    found.sort_by(|(a, _), (b, _)| b.confidence.total_cmp(&a.confidence));
+    let entries: std::collections::HashMap<_, _> = queue.iter().map(|m| (m.gap, m)).collect();
+    for (candidate, seen) in &found {
+        crate::info!("{}", crate::missing::report(entries[&candidate.gap], candidate, seen));
     }
+    Some(found.into_iter().map(|(candidate, _)| candidate).collect())
 }
 
 fn import(paths: &[PathBuf], recursive: bool, reporter: &Channel) -> anyhow::Result<()> {
