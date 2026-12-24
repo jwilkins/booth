@@ -11,6 +11,50 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.7 — 24 December 2026
+
+rekordbox's phrases read as rekordbox has them, a way to put your ruleset's hot
+cues on a track that came with its own, and missing files found under any name.
+
+**Phrases**
+
+- Phrases imported from rekordbox's library on the computer were noise: most
+  tracks got none, and the rest one to three at random. They are now read as
+  they are, verses and choruses included, and there is a new **Verse** section.
+- The wrong ones are dropped when Booth opens. **Import from rekordbox…** again
+  to bring in the real ones. It fills only tracks with no phrases, so a track
+  Booth has found its own phrases for keeps those.
+- Names on the phrase strip have a solid band to themselves above the waveform,
+  and a short block says **BRK** where **BREAK 16** doesn't fit.
+
+**Hot cues**
+
+- **Replace hot cues**, on the selected track, swaps all its hot cues for the
+  ones your ruleset gives it, those from rekordbox and those you set included.
+  Memory cues stay. **Put hot cues back** undoes it for the last track you did,
+  until Booth is closed. Both are there only with a ruleset other than Booth's
+  own.
+- An analysis that kept cues in the way of your ruleset now says so.
+
+**Missing files**
+
+- A search now opens the files it walks and finds the track by its tags, size or
+  audio, whatever the file is called. It takes longer for it, most of all on a
+  USB drive. A file that is only online is never downloaded to look at it.
+- Every file that could be the track is weighed and the best one offered, where
+  it used to be the first.
+- Where another file or another missing track fits nearly as well, the find says
+  which, and is never relinked without asking, however sure it is.
+- A file of another length is now a less sure find, unless its exact size or its
+  audio says it is the same one.
+- A converted file, such as an MP3 of a missing FLAC, scores far higher than it
+  did, and is found by its name when it has no tags. It is never put above 92%,
+  so relinking without asking at 95% leaves it for you.
+- **Search this computer** no longer goes through a Mac's whole disk by way of
+  `/Volumes`. Music kept outside Music, Downloads, the cloud folders and the
+  library folder may have been found only that way; **Find missing files…** takes
+  any folder.
+
 ## 0.2.6 — 24 December 2026
 
 A volume level to normalize to, with the stems taken along; the loop that is

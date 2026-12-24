@@ -320,8 +320,10 @@ phrase, and any number can be written in plain English: "A on the main drop. H
 is a 4 bar loop on the last phrase. Fill the rest with phrases, but skip the
 intro." Under each, Booth says how it read it, which words it didn't
 understand, and where the buttons would go on the selected track. Choosing one
-moves no cues until a track is next cued or analysed. The whole of it is section
-13 of [`docs/cue-rules.md`](../docs/cue-rules.md).
+moves no cues until a track is next cued or analysed, and cues from rekordbox or
+set by hand stay even then. **Replace hot cues**, on the selected track, swaps
+them for the ruleset's, and **Put hot cues back** undoes it. The whole of it is
+section 13 of [`docs/cue-rules.md`](../docs/cue-rules.md).
 
 **Each button on the batch strip has a ▾ beside it, with Only new and Redo
 all.** The button itself does the tracks that need it, and says how many; *Redo
@@ -2075,12 +2077,18 @@ what would bring it back:
 **Search this computer** walks Music, Downloads, the library folder and every
 drive plugged in. A file with the same name and size as the one that was read
 is a sure find, and **Use the sure finds** takes them all at once; a file whose
-name has the artist and the title is a lead, offered one at a time. The artist
+name has the artist and the title is a lead, offered one at a time. Unless every
+track is settled that way, the search opens the files it walks, and finds one
+called something else by its tags, its size or its audio. The best of the files
+that fit is offered, and where another fits nearly as well the find says so and
+is never taken without asking. The artist
 and title are matched in another spelling too, with a typo or an accent out,
 but a dub is never taken for the vocal nor Part 1 for Part 2. A file as long as
 the track, to within a second and a half, is a surer find, and so is one whose
 size is out by no more than new tags or a cover would explain. One of another
-length says so and loses nothing for it.
+length is less sure, unless its exact size or its audio says it is the same. One
+in another format is never put above 92%, because the cues were set on other
+audio.
 
 **Show finds** sets how sure a find has to be to be listed. The rest are
 counted on the line under it, and **Show them** lists them again.
