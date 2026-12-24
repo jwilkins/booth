@@ -29,6 +29,7 @@ pub mod job;
 pub mod level;
 pub mod library;
 pub mod log;
+pub mod measure;
 pub mod missing;
 pub mod player;
 pub mod probe;
