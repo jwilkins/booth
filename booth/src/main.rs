@@ -38,6 +38,19 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // `booth --measure-find`: how good Find missing is on this library, said on
+    // the terminal, with no window. A way in for somebody asked to run it, and
+    // not a feature: see `booth::measure`.
+    if files.first().is_some_and(|first| first.as_os_str() == "--measure-find") {
+        let library = booth::library::Library::default_path();
+        let rows = booth::library::data_dir().join("find-missing-measured.csv");
+        if let Err(e) = booth::measure::run(&library, &rows) {
+            eprintln!("could not measure Find missing: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 780.0])
