@@ -49,9 +49,11 @@ with a free key.
   every time it comes round becomes a marker that says which line it is, the whole of it is in the
   panel and in an `.lrc` beside the track — so months later you know which record this is from
   the thing you actually remember about it.
-- **Cues the same way on every record.** Hot cue A is the hook, B the main break, C the hook in a
-  drop and D the main drop, each left empty where a record has none, so a hand that has learnt a
-  pad reaches for the same moment on the next record. E to H are what a set needs next.
+- **Cues the same way on every record.** Hot cue A is the hook, B the main break, C the second line
+  the room sings and D the main drop, so a hand that has learnt a pad reaches for the same moment
+  on the next record. E and F are what a set needs next, and G and H are two-bar loops on the last
+  two phrases. The rules can be changed in Settings, or written there in plain English, and a cue
+  you set yourself stays when the track is cued again.
 - **Writes drives a player will open.** Both on-drive databases from one collection, so they
   cannot disagree about what is on the stick, with everything read back and checked afterwards.
   Every generation's analysis files go on — `.DAT`, `.EXT` and `.2EX` — so one stick works from
@@ -80,7 +82,8 @@ with a free key.
   and prepares only what changed, so adding one track to a full stick costs one track. rekordbox's
   Sync rewrites the whole stick; its users report hours. Booth's figures are measured by the test
   suite and published, dated, on the [speed page](https://jwilkins.github.io/booth/speed.html) —
-  and `scripts/speed.sh /Volumes/STICK` takes them on your own drive.
+  and `scripts/speed.sh /Volumes/STICK` takes them on your own drive. `booth-cli add` puts files
+  on every rekordbox drive plugged in, from the terminal, and keeps what is already there.
 - **Says what will be slow before the night does.** A quarantined file, one still sitting in
   Downloads, or one inside Dropbox or iCloud is seconds to open rather than milliseconds. Booth
   says so at import and takes the quarantine flag off when you ask.
@@ -139,7 +142,7 @@ It is not in the bundle: run it with `cargo run -p booth-batch`.
 
 ```sh
 scripts/package-macos.sh
-# dist/Booth.app and dist/booth-0.2.5-nightly.dmg
+# dist/Booth.app and dist/booth-0.2.5.dmg
 ```
 
 It builds each binary twice and `lipo`s the pairs together, so the result runs natively on either
@@ -202,8 +205,9 @@ attaches the build to a release that is already out. That last one is the only w
 release after the fact, since a tag that already exists is never pushed again.
 
 The disk image and the bundle take their version from the tag rather than from `Cargo.toml`, so
-two releases are two files you can tell apart. A tag macOS would not accept as a version — a `-rc1`
-on the end, say — falls back to the manifest rather than building something that will not launch.
+two releases are two files you can tell apart. A suffix such as `-rc1` or `-nightly` names the disk
+image and is left out of the bundle, where macOS takes nothing but digits and dots. A tag that is
+not a version at all falls back to the manifest rather than building something that will not launch.
 
 ### What the batch window is, and is not
 
@@ -219,7 +223,7 @@ run it once in the window and then copy the line into a script.
 `scripts/screenshots.sh` re-takes every screenshot in these READMEs: it builds the window with
 its layout-check hooks in, fills a scratch collection from
 [`booth/examples/demo_library.rs`](booth/examples/demo_library.rs), and photographs the same
-three screens. The collection is fixed, so two runs give two comparable pictures, and none of
+five screens. The collection is fixed, so two runs give two comparable pictures, and none of
 it is anybody's music.
 
 Worth doing whenever the window has moved — more than about 5% of the code changed since the

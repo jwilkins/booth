@@ -13,9 +13,10 @@ It does three things on its own:
 - **Tag** files by identifying them from their sound, via acoustic fingerprinting and
   MusicBrainz.
 
-Two more write a USB drive a Pioneer / AlphaTheta DJ player browses and plays — a
+Three more write a USB drive a Pioneer / AlphaTheta DJ player browses and plays — a
 CDJ-3000, a CDJ-3000X and a CDJ-1500X have played one: `export` builds a whole drive;
-`anlz` writes just the per-track analysis files. `audit` reads any drive and says what
+`add` puts files on drives that already have a collection; `anlz` writes just the
+per-track analysis files. `audit` reads any drive and says what
 each generation of player will see on it, and `genre` asks the genre model what kind of
 record a track is. See [Export](#export) for what works and what does not yet.
 
@@ -626,6 +627,28 @@ takes a drive, its `PIONEER` folder or one of the files, and changes nothing. Th
 of each byte is rekordcrate's, checked against the 74 files it keeps from rekordbox 6.6.1;
 the export writes these files when a library hands it a set, and the app decides which,
 never writing over a drive's own.
+
+### Adding to a drive
+
+```sh
+booth-cli add ~/Music/new/*.flac                     # every rekordbox drive plugged in
+booth-cli add track.mp3 --drive /Volumes/USB --playlist "Sat"
+booth-cli add -r ~/Music/new --dry-run               # say what would go on, write nothing
+```
+
+`export` makes a drive, and its databases describe only what it was handed. `add` is for a
+drive that has a collection already: the tracks, playlists and history on it stay, and the
+new files go at the end of one playlist, `Booth` unless `--playlist` names another. Each
+file is analysed once however many drives it goes on. Without `--drive` it goes on every
+mounted volume carrying a `PIONEER/rekordbox/export.pdb`, whoever wrote it.
+
+A file whose place on the drive is already taken is left alone, never written over. Where
+the drive has an `exportLibrary.db` as well, both databases are added to, and a drive where
+only one of them could be is refused. The two as they were are copied to
+`~/.cache/booth/drive-databases/` first, and the output says where.
+
+**It has not been tried on a drive rekordbox wrote.** Every drive in the tests is one this
+program made. Run it with `--dry-run` first, and keep a copy of a stick that matters.
 
 ## Trying it on a player
 

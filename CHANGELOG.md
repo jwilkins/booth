@@ -11,6 +11,90 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.5 — 23 December 2026
+
+Hot loops that play as loops, hot cue rules that can be chosen or written in
+plain English, cues you set kept when a track is cued again, tags brought up to
+date from the list, a search that reads genre and remixer, and buttons that say
+what they do.
+
+**Hot cues**
+
+- G and H are now two-bar loops, on every record: H on the last phrase and G on
+  the one before it. Where the record ends on an outro, both move back a phrase.
+  E and F share what E to H used to be filled with.
+- Hot cue A goes on the start of a record only where its line sings the title
+  and is sung nowhere else. A line sung again later has A on the later airing.
+- **Settings** has a **Hot cues** section. Booth's own rules are the default;
+  two others put one cue on each phrase, and **Add a ruleset…** takes rules in
+  plain English, showing how it read them, any word it didn't understand, and
+  where the buttons would go on the selected track. Choosing one moves no cues
+  until a track is next cued or analysed. `booth-cli` and the batch window still
+  cue by Booth's own.
+- A cue you placed, moved, named, coloured or looped, one saved on a player and
+  one brought from rekordbox now stay when a track is cued again. Cueing used to
+  replace every cue on the track, with no undo, and so did finding its lyrics.
+  Finding lyrics now changes no cues at all. **Redo all** on Analyse still
+  starts a track over, and says so.
+- Collections from before this don't say who placed a cue. Those from rekordbox
+  and hot cues with no name are taken as yours; one of Booth's that you only
+  dragged or renamed can still be replaced once.
+
+**Loops on the deck**
+
+- Pressing a hot cue that is a loop plays it as one, where it used to jump there
+  and play on. **L**, or **↻** on the transport, leaves the loop and goes back
+  into it.
+- Right-click a hot cue to make it a loop of 1, 2, 4 or 8 bars, or to take the
+  loop off.
+- **4** and **8** on the transport start a loop of that many beats. In a loop, 4
+  halves it and 8 doubles it. The running loop is shaded on the waveform.
+
+**Tags**
+
+- **Update tags…** on a row, a selection or a whole folder lays the file's tags
+  beside the collection's wherever they differ, and each track can take the
+  file's, write to the file, or be left. Nothing changes until **Apply**.
+- A file retagged in another program is read again when its row comes onto the
+  screen, and what changed in it is taken without asking. The first time a track
+  is seen, only blanks are filled.
+
+**Finding and adding**
+
+- A bare word in the search bar now looks in the genre and the remixer as well
+  as the artist, title and album, and `artist:`, `title:`, `album:`, `genre:`
+  and `remixer:` look in one. The remixer is read from the file's tag, from
+  rekordbox, or from a title such as "Opal (Batu Remix)".
+- Quotes in a search hold words together, as its help always said they did.
+- **Add music** has **Files…** beside **Folders…**, for single files.
+
+**To review**
+
+- Every question has a play button, and Space plays the open one.
+- **Edit…** on a question takes a title, artist, album, year and genre typed by
+  hand, where none of the answers is right.
+
+**Buttons and menus**
+
+- Each action has one name everywhere. **Quick cues** and **Precise cues** are
+  now **Cue from lyrics** and **Cue from vocals**, **Stems** is **Make stems**,
+  the three names for looking up words are **Find lyrics**, **My Settings** is
+  **Player settings**, and **In here twice** is **Duplicates**.
+- Removing tracks or deleting a playlist can be undone for 30 seconds, with the
+  cues, tags and playlist places put back.
+- Each batch button has a menu with **Only new** and **Redo all**, which used to
+  need Shift. Shift still works.
+- The **Next** line said tracks would not play on a CDJ when most only had a
+  guessed tempo or no grid. It now says they need attention, and gives a number
+  that won't play only where there is one.
+
+**Command line**
+
+- `booth-cli add` puts files on every rekordbox drive plugged in, or on the ones
+  named with `--drive`, at the end of one playlist, and keeps everything already
+  there. It has not been tried on a drive rekordbox wrote: use `--dry-run`
+  first.
+
 ## 0.2.4 — 16 December 2026
 
 The genre column filled in for tracks that came from rekordbox, names typed in
