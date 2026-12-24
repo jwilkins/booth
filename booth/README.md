@@ -127,6 +127,16 @@ never overrules a name or genre somebody typed or chose, and a file's tags are
 only ever written as **Write tags to files** says. Everything a threshold answers
 is listed under **Applied automatically**, with what it replaced.
 
+**A minimum to be asked at all.** **Hide the N below …**, beside the accept
+button, stops showing a group's unsure ones, and new ones as unsure; **Show for
+review** in Settings has the same line for each kind, missing files included.
+All four start at showing everything. What is under the line is hidden rather
+than thrown away: it is still in `review.json`, the group says how many there
+are, and **Show them** brings them back. Hidden questions are left out of the
+amber count and the Next line. Found words for a track nothing has been heard
+off have no number to judge, so they are always shown. Automatic approval never
+goes below the minimum: what is too unsure to show is too unsure to do.
+
 **The Next line** above the list names the one thing that would help most —
 tracks that need attention, saying how many of them a CDJ will refuse, then
 suggestions waiting, then tracks with no grid,
@@ -2061,6 +2071,9 @@ what would bring it back:
 drive plugged in. A file with the same name and size as the one that was read
 is a sure find, and **Use the sure finds** takes them all at once; a file whose
 name has the artist and the title is a lead, offered one at a time.
+
+**Show finds** sets how sure a find has to be to be listed. The rest are
+counted on the line under it, and **Show them** lists them again.
 
 **Look up in the iTunes Store** asks Apple's public Search API about the next
 25 tracks not found, matched by artist, title and length to within four

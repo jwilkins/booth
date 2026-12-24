@@ -990,14 +990,12 @@ fn sized(bytes: u64) -> String {
 /// the order they were in: a find is the one thing in the list that can be
 /// settled with a click, and the order below is what would be missed most.
 pub fn finds_first(queue: &mut [Missing], found: &HashMap<String, Candidate>) {
-    queue.sort_by(|a, b| {
-        let sure = |m: &Missing| found.get(&m.was).map(|c| c.confidence);
-        match (sure(a), sure(b)) {
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        }
+    // Looked up once a track rather than at every comparison: the sheet puts
+    // its list in order each time it is drawn.
+    queue.sort_by_cached_key(|m| match found.get(&m.was) {
+        // To a millionth, which is finer than anything a confidence is shown to.
+        Some(c) => (0, std::cmp::Reverse((c.confidence.clamp(0.0, 1.0) * 1e6) as u32)),
+        None => (1, std::cmp::Reverse(0)),
     });
 }
 
