@@ -35,7 +35,8 @@ pub enum Way {
     /// Renamed, and known only from rekordbox, which hashes no audio.
     RenamedUnhashed,
     Reencoded,
-    /// Not there at all, so that whatever is offered is wrong.
+    /// Not there at all, nor any copy of it, so that whatever is offered is
+    /// wrong.
     Deleted,
 }
 
@@ -150,14 +151,30 @@ pub fn measure(library: &Library, files: &[OnDisk], reader: &Reader) -> Option<V
             || matches!((known.get(&*a.path), known.get(&*b.path)), (Some(a), Some(b)) if a == b)
     };
 
+    // The files asked about and every copy of them, by the same rule that calls
+    // a find right: a deleted track with a backup is not a deleted track.
+    let audio = |f: &OnDisk| opened.get(&f.path).and_then(|o| o.audio_bytes);
+    let (mut paths, mut sizes) = (HashSet::new(), HashSet::new());
+    let (mut audios, mut hashes) = (HashSet::new(), HashSet::<&str>::new());
+    for (_, file) in &asked {
+        paths.insert(file.path.as_path());
+        sizes.insert(file.bytes);
+        audios.extend(audio(file));
+        hashes.extend(known.get(file.path.as_path()));
+    }
+    let asked_for = |f: &OnDisk| {
+        paths.contains(f.path.as_path())
+            || sizes.contains(&f.bytes)
+            || audio(f).is_some_and(|n| audios.contains(&n))
+            || known.get(f.path.as_path()).is_some_and(|hash| hashes.contains(hash))
+    };
+
     let mut outcomes = Vec::new();
     for way in Way::ALL {
-        let gone: HashSet<&Path> = match way {
-            Way::Deleted => asked.iter().map(|(_, file)| file.path.as_path()).collect(),
-            _ => HashSet::new(),
+        let left: Vec<OnDisk> = match way {
+            Way::Deleted => files.iter().filter(|f| !asked_for(f)).cloned().collect(),
+            _ => files.to_vec(),
         };
-        let left: Vec<OnDisk> =
-            files.iter().filter(|f| !gone.contains(f.path.as_path())).cloned().collect();
         let queue: Vec<Missing> =
             asked.iter().map(|(entry, _)| way.disguise(entry.clone())).collect();
         let again = Reader {
@@ -283,14 +300,24 @@ fn run_among(path: &Path, roots: &[PathBuf], to: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(path.is_file(), "there is no library at {}", path.display());
     let library = Library::load(path)?;
     println!("Looking for music on this computer. Nothing in the library or the files is changed.");
-    let mut files = missing::walk(roots, &|| false);
-    let mut there: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+    // The library's own files first, under the paths it has for them, then
+    // whatever else is there. Told apart by where they really are: a file
+    // reached by two paths is one file.
+    let mut there: HashSet<PathBuf> = HashSet::new();
+    let mut files = Vec::new();
+    let mut add = |file: OnDisk| {
+        let real = file.path.canonicalize().unwrap_or_else(|_| file.path.clone());
+        if there.insert(real) {
+            files.push(file);
+        }
+    };
     for track in library.tracks.iter().filter(|t| t.parent.is_none()) {
         let Ok(meta) = std::fs::metadata(&track.path) else { continue };
-        if meta.is_file() && there.insert(track.path.clone()) {
-            files.push(OnDisk { path: track.path.clone(), bytes: meta.len() });
+        if meta.is_file() {
+            add(OnDisk { path: track.path.clone(), bytes: meta.len() });
         }
     }
+    missing::walk(roots, &|| false).into_iter().for_each(add);
     files.retain(|f| !missing::only_online(&f.path));
     println!("Reading {}.", crate::library::plural(files.len(), "audio file"));
     let started = std::time::Instant::now();
@@ -388,6 +415,22 @@ mod tests {
         assert_eq!(library.tracks, before);
         let said = report(&outcomes);
         assert!(said.contains("renamed, from rekordbox"), "{said}");
+    }
+
+    #[test]
+    fn a_deleted_track_has_no_copy_left_either() {
+        let (library, mut files) = a_library(30);
+        // A backup drive with all of it on, which every track would be found on.
+        files.extend(files.clone().into_iter().map(|f| OnDisk {
+            path: Path::new("/backup").join(f.path.strip_prefix("/").unwrap()),
+            ..f
+        }));
+        let outcomes = ask(&library, &files);
+        let right = |way| {
+            let these = outcomes.iter().filter(|o| o.way == way);
+            these.filter(|o| o.find.as_ref().is_some_and(|f| f.1)).count()
+        };
+        assert_eq!((right(Way::Moved), right(Way::Deleted)), (30, 0));
     }
 
     #[test]

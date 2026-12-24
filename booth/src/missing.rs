@@ -372,7 +372,12 @@ pub fn search_roots(here: &Here, library_folder: &Path) -> Vec<PathBuf> {
     roots.extend(cloud_folders(here));
     roots.push(library_folder.to_path_buf());
     roots.extend(here.volumes.iter().cloned());
-    roots.retain(|root| !root.as_os_str().is_empty() && root.is_dir());
+    // macOS keeps a link to the boot disk in `/Volumes`. Followed, it is the
+    // whole computer, system and all, and every file on it found a second time
+    // under another path. The likely reason that, on a real library, every
+    // one of 1,990 tracks taken out of a search was still found.
+    let boot = |root: &PathBuf| root.canonicalize().is_ok_and(|real| real.parent().is_none());
+    roots.retain(|root| !root.as_os_str().is_empty() && root.is_dir() && !boot(root));
     roots.sort();
     roots.dedup();
     // A root inside another is walked once, as part of the outer one.
@@ -1823,6 +1828,21 @@ mod tests {
         let found = match_up(&queue, &files);
         assert_eq!(found.len(), 1);
         assert!(found[0].sure, "the same name and size: {found:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_link_macos_keeps_to_its_own_disk_is_not_a_drive_to_search() {
+        let root = std::env::temp_dir().join(format!("booth-boot-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, stick) = (root.join("home"), root.join("Volumes/STICK"));
+        std::fs::create_dir_all(home.join("Music")).unwrap();
+        std::fs::create_dir_all(&stick).unwrap();
+        let link = root.join("Volumes/Macintosh HD");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let here = Here { home: home.clone(), volumes: vec![link, stick.clone()] };
+        assert_eq!(search_roots(&here, &home.join("Music")), [stick, home.join("Music")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
