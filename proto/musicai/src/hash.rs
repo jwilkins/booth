@@ -71,13 +71,31 @@ pub fn audio_sha256(path: &Path) -> Result<String> {
     Ok(hex(hasher.finalize().as_slice()))
 }
 
+/// How many bytes of the file are encoded audio, tags left out: the part that
+/// writing a tag never changes. `None` where the layout is not known.
+///
+/// Read from the container's structure, so it costs no more than a few seeks.
+pub fn audio_bytes(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let spans = known_spans(&mut file, path).ok()??;
+    Some(spans.iter().map(|(_, length)| length).sum())
+}
+
 /// Where the audio lives, as `(offset, length)` pairs.
 fn audio_spans(file: &mut File, path: &Path) -> Result<Vec<(u64, u64)>> {
+    let size = file.metadata()?.len();
+    // The whole file when the layout is not known, so an unrecognised format
+    // still gets an answer — just a stricter one.
+    Ok(known_spans(file, path)?.unwrap_or_else(|| vec![(0, size)]))
+}
+
+/// [`audio_spans`] where the layout is one this knows.
+fn known_spans(file: &mut File, path: &Path) -> Result<Option<Vec<(u64, u64)>>> {
     let size = file.metadata()?.len();
     let extension =
         path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
 
-    let spans = match extension.as_str() {
+    Ok(match extension.as_str() {
         "flac" => flac_spans(file, size)?,
         "mp3" => mp3_spans(file, size)?,
         "m4a" | "m4b" | "mp4" | "aac" => mp4_spans(file, size)?,
@@ -85,10 +103,7 @@ fn audio_spans(file: &mut File, path: &Path) -> Result<Vec<(u64, u64)>> {
         // `RIFF`/`data` — and carries its tags in a chunk beside the samples.
         "wav" | "wave" | "aiff" | "aif" => riff_spans(file, size)?,
         _ => None,
-    };
-    // The whole file when the layout is not known, so an unrecognised format
-    // still gets an answer — just a stricter one.
-    Ok(spans.unwrap_or_else(|| vec![(0, size)]))
+    })
 }
 
 /// FLAC: `fLaC`, then metadata blocks, then frames to the end.
@@ -241,4 +256,50 @@ fn riff_spans(file: &mut File, size: u64) -> Result<Option<Vec<(u64, u64)>>> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::encode::{write_file, Codec, EncodeOptions};
+    use crate::audio::Audio;
+    use crate::tag::coverart::CoverArt;
+    use crate::tag::{write_tags, Metadata, OnExisting};
+
+    #[test]
+    fn tags_and_a_picture_change_how_long_a_file_is_and_not_how_much_of_it_is_audio() {
+        let dir = std::env::temp_dir().join(format!("booth-audio-bytes-{}", std::process::id()));
+        let tone = (0..44_100).map(|i| (i as f32 * 0.05).sin() * 0.3).collect::<Vec<_>>();
+        let audio = Audio::new(44_100, vec![tone.clone(), tone]).unwrap();
+        let named = Metadata {
+            artist: Some("Peverelist".into()),
+            title: Some("Sirens".into()),
+            album: Some("Jarvik Mindstate".into()),
+            genre: Some("Dubstep".into()),
+            ..Metadata::default()
+        };
+        let cover = CoverArt {
+            data: vec![0xff; 300_000],
+            mime_type: "image/jpeg",
+            width: 500,
+            height: 500,
+            depth: 24,
+        };
+        let long = |path: &Path| std::fs::metadata(path).unwrap().len();
+        for (name, codec) in [("a.flac", Codec::Flac), ("a.mp3", Codec::Mp3)] {
+            let path = dir.join(name);
+            write_file(&path, &audio, codec, &EncodeOptions::default()).unwrap();
+            let (bare, sound) = (long(&path), audio_bytes(&path).unwrap());
+            write_tags(&path, &named, OnExisting::Overwrite, None).unwrap();
+            let text = long(&path) - bare;
+            println!("{name}: text {text}");
+            assert!((1..64 * 1024).contains(&text), "{name}: text added {text}");
+            write_tags(&path, &named, OnExisting::Overwrite, Some(&cover)).unwrap();
+            assert!(long(&path) - bare > 300_000, "{name}");
+            assert_eq!(audio_bytes(&path), Some(sound), "{name}");
+        }
+        std::fs::write(dir.join("a.ogg"), b"OggS").unwrap();
+        assert_eq!(audio_bytes(&dir.join("a.ogg")), None, "a layout not known here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

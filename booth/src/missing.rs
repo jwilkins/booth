@@ -266,6 +266,7 @@ pub struct Missing {
     pub gap: Gap,
     pub artist: String,
     pub title: String,
+    pub album: String,
     pub duration_secs: f64,
     pub rating: u8,
     pub play_count: u32,
@@ -311,6 +312,7 @@ pub fn queue(library: &Library, here: &Here, exists: impl Fn(&Path) -> bool) -> 
             gap: Gap::Track(track.id),
             artist: track.artist.clone(),
             title: track.title.clone(),
+            album: track.album.clone(),
             duration_secs: track.duration_secs,
             rating: rating_of(track),
             play_count: track.play_count,
@@ -326,6 +328,7 @@ pub fn queue(library: &Library, here: &Here, exists: impl Fn(&Path) -> bool) -> 
             gap: Gap::Wanted(at),
             artist: wanted.artist.clone(),
             title: wanted.title.clone(),
+            album: wanted.album.clone(),
             duration_secs: wanted.duration_secs,
             rating: wanted.rating,
             play_count: wanted.play_count,
@@ -459,7 +462,7 @@ impl Candidate {
     /// A candidate weighed on what the path and the size say, before its
     /// tags or its audio have been read.
     pub fn new(entry: &Missing, file: &OnDisk, sure: bool) -> Self {
-        let (confidence, why) = weigh(&evidence(entry, file, None, None, None));
+        let (confidence, why) = weigh(&evidence(entry, file, &Read::default()));
         Self { gap: entry.gap, path: file.path.clone(), sure, confidence, why }
     }
 
@@ -478,11 +481,49 @@ impl Candidate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
     Same,
-    /// Within 2%: what writing a tag or a picture into the file does.
+    /// Out by no more than writing tags could account for: see [`size_of`].
+    Retagged,
+    /// Within 2%, and not by tags alone.
     Close,
     Different,
     /// No size was ever recorded to compare with.
     Unknown,
+}
+
+/// How much smaller a file can have got, or how much larger where there is no
+/// telling its tags from its audio, and it still be only the tags.
+///
+/// Text and the padding left around it come to a few kilobytes; this leaves
+/// room for a small picture. It is also 1.6 seconds of a 320 kbps MP3, so it
+/// asks about as much as [`SAME_LENGTH_SECS`] does.
+const TAG_BYTES: u64 = 64 * 1024;
+
+/// Compare the size a track's file had, `was`, with a found file's, `now`.
+/// `audio` is how much of the found file is audio, where that is known.
+///
+/// A file that grew is asked a sharper question than how much by: with every
+/// tag taken off, would it fit in the size it had? If so its tags could be all
+/// that grew, however large the picture put in them, and if not they were not.
+/// One that shrank has lost whatever it lost, so there it is only how much.
+fn size_of(was: u64, now: u64, audio: Option<u64>, length: Length) -> Size {
+    if was == 0 || now == 0 {
+        return Size::Unknown;
+    }
+    if was == now {
+        return Size::Same;
+    }
+    let tags_alone = match audio {
+        Some(audio) if now > was => audio <= was,
+        _ => was.abs_diff(now) <= TAG_BYTES,
+    };
+    // No tag makes a record longer.
+    if tags_alone && length != Length::Different {
+        return Size::Retagged;
+    }
+    match was.abs_diff(now) * 50 <= was {
+        true => Size::Close,
+        false => Size::Different,
+    }
 }
 
 /// How a found file's length compares with the track's.
@@ -524,6 +565,9 @@ pub struct Evidence {
     pub words_in_name: bool,
     pub size: Size,
     pub length: Length,
+    /// The title, the artist or the album agrees, however spelt: any one of
+    /// them, in its tags, or the first two together in its file name.
+    pub any_name: bool,
     /// Whether the encoded audio hashes the same, where both were hashed.
     pub same_audio: Option<bool>,
     pub tags: Tags,
@@ -533,16 +577,20 @@ pub struct Evidence {
     pub same_extension: bool,
 }
 
-/// Gather the evidence for `file` being `entry`'s file. `tags` is the found
-/// file's (artist, title) where they were read, `secs` its length where that
-/// was, and `audio` its audio hash where it was taken.
-pub fn evidence(
-    entry: &Missing,
-    file: &OnDisk,
-    tags: Option<(&str, &str)>,
-    secs: Option<f64>,
-    audio: Option<&str>,
-) -> Evidence {
+/// What was read out of a found file to weigh it on, each where it was.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Read<'a> {
+    /// Its artist and title.
+    pub tags: Option<(&'a str, &'a str)>,
+    pub album: Option<&'a str>,
+    pub secs: Option<f64>,
+    /// How much of it is audio rather than tags.
+    pub audio_bytes: Option<u64>,
+    pub audio_hash: Option<&'a str>,
+}
+
+/// Gather the evidence for `file` being `entry`'s file.
+pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
     let named_by = match entry.original.is_empty() {
         false => entry.original.as_str(),
         true => entry.was.as_str(),
@@ -559,13 +607,7 @@ pub fn evidence(
         (name.contains(&title) || like_title.within(&words))
             && (name.contains(&artist) || like_artist.within(&words))
     };
-    let size = match (entry.bytes, file.bytes) {
-        (0, _) | (_, 0) => Size::Unknown,
-        (a, b) if a == b => Size::Same,
-        (a, b) if a.abs_diff(b) * 50 <= a => Size::Close,
-        _ => Size::Different,
-    };
-    let length = match secs {
+    let length = match read.secs {
         Some(secs) if secs > 0.0 && entry.duration_secs > 0.0 => {
             match (secs - entry.duration_secs).abs() <= SAME_LENGTH_SECS {
                 true => Length::Same,
@@ -574,10 +616,12 @@ pub fn evidence(
         }
         _ => Length::Unknown,
     };
-    let same_audio = audio
+    let size = size_of(entry.bytes, file.bytes, read.audio_bytes, length);
+    let same_audio = read
+        .audio_hash
         .filter(|hash| !hash.is_empty() && !entry.audio_hash.is_empty())
         .map(|hash| hash == entry.audio_hash);
-    let tags = match tags {
+    let tags = match read.tags {
         Some((tag_artist, tag_title)) if !tag_title.trim().is_empty() && !title.is_empty() => {
             match (simplify(tag_title) == title, simplify(tag_artist) == artist) {
                 (true, true) if !artist.is_empty() => Tags::Agree,
@@ -592,6 +636,13 @@ pub fn evidence(
         }
         _ => Tags::Unknown,
     };
+    let agrees =
+        |ours: &str, theirs: &str| !placeholder(ours) && Name::new(ours).same(&Name::new(theirs));
+    let any_name = words_in_name
+        || read.tags.is_some_and(|(artist, title)| {
+            agrees(&entry.artist, artist) || agrees(&entry.title, title)
+        })
+        || read.album.is_some_and(|album| agrees(&entry.album, album));
     let parents = |p: &Path| -> Vec<String> {
         p.ancestors().skip(1).take(2).filter_map(|a| lower(a.file_name())).collect()
     };
@@ -599,7 +650,33 @@ pub fn evidence(
     let folders = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
     let same_extension =
         lower(was.extension()).is_some_and(|e| Some(e) == lower(file.path.extension()));
-    Evidence { same_name, words_in_name, size, length, same_audio, tags, folders, same_extension }
+    Evidence {
+        same_name,
+        words_in_name,
+        size,
+        length,
+        any_name,
+        same_audio,
+        tags,
+        folders,
+        same_extension,
+    }
+}
+
+/// Whether a name is what a program writes when it has none. Half the untagged
+/// files there are share these, so two of them agreeing says nothing.
+fn placeholder(name: &str) -> bool {
+    matches!(
+        fuzzy::words(name).concat().as_str(),
+        "unknown"
+            | "unknownartist"
+            | "unknownalbum"
+            | "unknowntitle"
+            | "untitled"
+            | "various"
+            | "variousartists"
+            | "va"
+    )
 }
 
 /// How likely the evidence makes it that a file is the track's, 0 to 1, and
@@ -612,7 +689,8 @@ pub fn evidence(
 /// sure (name and size) land above 99%, a file whose audio hashes the same
 /// lands above 99% whatever it is called and whatever its tags now say, and a
 /// name with the right words in it and nothing else stays about one in three.
-/// The points for the length and for a name spelt another way are Jonathan's.
+/// The points for the length, for a name spelt another way and for a size that
+/// is near but not the same are Jonathan's.
 pub fn weigh(e: &Evidence) -> (f32, String) {
     let mut odds: f32 = -2.0;
     let mut why: Vec<&str> = Vec::new();
@@ -643,7 +721,14 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
             odds += 4.0;
             why.push("the same size");
         }
-        Size::Close => why.push("nearly the same size"),
+        Size::Retagged => {
+            odds += 2.0;
+            why.push("a size new tags would explain");
+        }
+        Size::Close => {
+            odds += 0.5;
+            why.push("nearly the same size");
+        }
         Size::Different => {
             odds -= 1.5;
             why.push("another size");
@@ -651,6 +736,12 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
         Size::Unknown => {}
     }
     match e.length {
+        // Plenty of records are the same length by chance, and far fewer of
+        // those share a name too.
+        Length::Same if e.any_name => {
+            odds += 3.0;
+            why.push("the same length and a name that agrees");
+        }
         Length::Same => {
             odds += 1.0;
             why.push("the same length");
@@ -705,6 +796,8 @@ pub struct Seen {
     pub tags: Option<booth_cli::tag::Metadata>,
     /// Its length, where the track has one to compare and the file says.
     pub secs: Option<f64>,
+    /// How much of it is audio, where its layout says.
+    pub audio_bytes: Option<u64>,
     /// Its audio hash, where it was worth taking.
     pub audio_hash: Option<String>,
     pub evidence: Option<Evidence>,
@@ -712,8 +805,8 @@ pub struct Seen {
 
 /// Weigh each candidate again with what reading it says: its tags, and its
 /// length and audio hash where the track has them to compare with.
-/// `read_tags`, `read_secs` and `hash_audio` are parameters so the tests can
-/// answer without files.
+/// `read_tags`, `read_secs`, `audio_bytes` and `hash_audio` are parameters so
+/// the tests can answer without files.
 ///
 /// Returns what was read, one per candidate weighed and in the same order:
 /// fewer than the candidates if `stop` cut it short.
@@ -726,6 +819,7 @@ pub fn refine(
     candidates: &mut [Candidate],
     read_tags: &dyn Fn(&Path) -> Option<booth_cli::tag::Metadata>,
     read_secs: &dyn Fn(&Path) -> Option<f64>,
+    audio_bytes: &dyn Fn(&Path) -> Option<u64>,
     hash_audio: &dyn Fn(&Path) -> Option<String>,
     stop: &dyn Fn() -> bool,
 ) -> Vec<Seen> {
@@ -742,6 +836,7 @@ pub fn refine(
         let file = OnDisk { path: candidate.path.clone(), bytes };
         let tags = read_tags(&candidate.path);
         let secs = (entry.duration_secs > 0.0).then(|| read_secs(&candidate.path)).flatten();
+        let audio_bytes = audio_bytes(&candidate.path);
         let audio = match !entry.audio_hash.is_empty() && !candidate.sure {
             true => hash_audio(&candidate.path),
             false => None,
@@ -749,11 +844,23 @@ pub fn refine(
         let tags_ref = tags.as_ref().map(|t| {
             (t.artist.as_deref().unwrap_or_default(), t.title.as_deref().unwrap_or_default())
         });
-        let found = evidence(entry, &file, tags_ref, secs, audio.as_deref());
+        let album = tags.as_ref().and_then(|t| t.album.as_deref());
+        let found = evidence(
+            entry,
+            &file,
+            &Read { tags: tags_ref, album, secs, audio_bytes, audio_hash: audio.as_deref() },
+        );
         let (confidence, why) = weigh(&found);
         candidate.confidence = confidence;
         candidate.why = why;
-        seen.push(Seen { bytes, tags, secs, audio_hash: audio, evidence: Some(found) });
+        seen.push(Seen {
+            bytes,
+            tags,
+            secs,
+            audio_bytes,
+            audio_hash: audio,
+            evidence: Some(found),
+        });
     }
     seen
 }
@@ -774,8 +881,11 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
         true => "none".to_string(),
         false => h.chars().take(16).collect(),
     };
-    let mut known =
-        vec![format!("artist {}", opt(&entry.artist)), format!("title {}", opt(&entry.title))];
+    let mut known = vec![
+        format!("artist {}", opt(&entry.artist)),
+        format!("title {}", opt(&entry.title)),
+        format!("album {}", opt(&entry.album)),
+    ];
     let length = |secs: f64| {
         let secs = secs.round() as u64;
         format!("length {}:{:02}", secs / 60, secs % 60)
@@ -797,6 +907,7 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
     }
 
     let mut found = vec![format!("size {}", sized(seen.bytes))];
+    found.extend(seen.audio_bytes.map(|n| format!("{} of it audio", sized(n))));
     found.extend(seen.secs.map(length));
     match &seen.tags {
         None => found.push("tags unread".to_string()),
@@ -834,12 +945,13 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
     let weighed = match &seen.evidence {
         None => "not weighed".to_string(),
         Some(e) => format!(
-            "same name {}, artist and title in name {}, size {:?}, length {:?}, \
+            "same name {}, artist and title in name {}, size {:?}, length {:?}, a name agrees {}, \
              same audio {}, tags {:?}, folders in common {}, same format {}",
             yes(e.same_name),
             yes(e.words_in_name),
             e.size,
             e.length,
+            yes(e.any_name),
             e.same_audio.map_or("unknown", yes),
             e.tags,
             e.folders,
@@ -1251,6 +1363,7 @@ mod tests {
             gap,
             artist: artist.into(),
             title: title.into(),
+            album: String::new(),
             duration_secs: 0.0,
             rating: 0,
             play_count: 0,
@@ -1324,6 +1437,7 @@ mod tests {
             gap: Gap::Wanted(0),
             artist: "Gigi D'Agostino".into(),
             title: "You Spin Me Round".into(),
+            album: String::new(),
             duration_secs: 0.0,
             rating: 0,
             play_count: 0,
@@ -1416,6 +1530,7 @@ mod tests {
             gap: Gap::Track(1),
             artist: artist.into(),
             title: title.into(),
+            album: String::new(),
             duration_secs: 0.0,
             rating: 0,
             play_count: 0,
@@ -1434,31 +1549,42 @@ mod tests {
         tags: Option<(&str, &str)>,
         audio: Option<&str>,
     ) -> f32 {
-        weigh(&evidence(entry, &OnDisk { path: path.into(), bytes }, tags, None, audio)).0
+        weigh(&evidence(
+            entry,
+            &OnDisk { path: path.into(), bytes },
+            &Read { tags, audio_hash: audio, ..Read::default() },
+        ))
+        .0
     }
 
     #[test]
     fn the_same_name_and_size_is_over_ninety_nine_percent_and_a_name_alone_is_under_a_quarter() {
-        let entry =
-            gone("/Users/dj/Music/Peverelist/Jarvik/Sirens.flac", "Peverelist", "Sirens", 1000, "");
-        let sure = sure_of(&entry, "/Volumes/X/Other/Sirens.flac", 1000, None, None);
+        let entry = gone(
+            "/Users/dj/Music/Peverelist/Jarvik/Sirens.flac",
+            "Peverelist",
+            "Sirens",
+            30_000_000,
+            "",
+        );
+        let sure = sure_of(&entry, "/Volumes/X/Other/Sirens.flac", 30_000_000, None, None);
         assert!(sure > 0.99, "{sure}");
-        let lead = sure_of(&entry, "/Volumes/X/Peverelist - Sirens (Edit).mp3", 400, None, None);
+        let lead =
+            sure_of(&entry, "/Volumes/X/Peverelist - Sirens (Edit).mp3", 9_000_000, None, None);
         assert!(lead < 0.25, "{lead}");
     }
 
     #[test]
     fn audio_that_hashes_the_same_outweighs_a_new_name_and_new_tags() {
-        let entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 1000, "abc");
+        let entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 30_000_000, "abc");
         let renamed = sure_of(
             &entry,
             "/Volumes/X/track01.flac",
-            1012,
+            30_001_200,
             Some(("P.", "Sirens (VIP)")),
             Some("abc"),
         );
         assert!(renamed > 0.99, "{renamed}");
-        let other = sure_of(&entry, "/Volumes/X/Sirens.flac", 2000, None, Some("def"));
+        let other = sure_of(&entry, "/Volumes/X/Sirens.flac", 60_000_000, None, Some("def"));
         assert!(other < 0.5, "the right name and another rip: {other}");
     }
 
@@ -1487,11 +1613,11 @@ mod tests {
 
     #[test]
     fn the_same_length_adds_a_point_and_another_length_takes_none_away() {
-        let mut entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 1000, "");
+        let mut entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 10_000_000, "");
         entry.duration_secs = 372.0;
-        let file = OnDisk { path: "/x/Sirens.flac".into(), bytes: 1010 };
+        let file = OnDisk { path: "/x/Sirens.flac".into(), bytes: 10_150_000 };
         let odds = |entry: &Missing, secs| {
-            let sure = weigh(&evidence(entry, &file, None, secs, None)).0;
+            let sure = weigh(&evidence(entry, &file, &Read { secs, ..Read::default() })).0;
             (sure / (1.0 - sure)).ln()
         };
         let unknown = odds(&entry, None);
@@ -1503,11 +1629,66 @@ mod tests {
     }
 
     #[test]
+    fn the_same_length_is_worth_three_where_any_one_name_agrees_too() {
+        let mut entry = gone("/old/03.flac", "Björk", "Hyperballad", 0, "");
+        entry.album = "Post".into();
+        entry.duration_secs = 321.0;
+        let file = OnDisk { path: "/x/a.flac".into(), bytes: 9 };
+        let worth = |entry: &Missing, artist, title, album| {
+            let odds = |secs| {
+                let read = Read { tags: Some((artist, title)), album, secs, ..Read::default() };
+                let sure = weigh(&evidence(entry, &file, &read)).0;
+                (sure / (1.0 - sure)).ln()
+            };
+            (odds(Some(321.4)) - odds(None)).round() as i32
+        };
+        assert_eq!(worth(&entry, "", "Hyperbalad", None), 3, "the title");
+        assert_eq!(worth(&entry, "Bjork", "Track 3", None), 3, "the artist");
+        assert_eq!(worth(&entry, "", "Track 3", Some("Post")), 3, "the album");
+        assert_eq!(worth(&entry, "Somebody", "Track 3", Some("Debut")), 1, "none of them");
+        entry.album = "Unknown Album".into();
+        assert_eq!(worth(&entry, "", "Track 3", Some("Unknown Album")), 1, "no name at all");
+    }
+
+    #[test]
+    fn a_size_that_tags_alone_could_have_changed_is_told_from_one_merely_near() {
+        let size = |now, audio| size_of(10_000_000, now, audio, Length::Unknown);
+        assert_eq!(size(10_000_000, None), Size::Same);
+        assert_eq!(size(10_005_000, Some(9_990_000)), Size::Retagged);
+        assert_eq!(size(9_995_000, Some(9_990_000)), Size::Retagged, "tags taken out");
+        assert_eq!(size(13_000_000, Some(9_990_000)), Size::Retagged, "a large picture put in");
+        assert_eq!(size(10_005_000, Some(10_001_000)), Size::Close, "the audio alone is larger");
+        assert_eq!(size(10_150_000, None), Size::Close);
+        assert_eq!(size(9_850_000, Some(9_800_000)), Size::Close, "more than tags' worth gone");
+        assert_eq!(size(13_000_000, Some(12_990_000)), Size::Different);
+        assert_eq!(
+            size_of(10_000_000, 10_005_000, Some(9_990_000), Length::Different),
+            Size::Close,
+            "no tag makes a record longer"
+        );
+    }
+
+    #[test]
+    fn a_nearer_size_is_worth_more() {
+        let entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 10_000_000, "");
+        let odds = |bytes| {
+            let sure = sure_of(&entry, "/x/Sirens.flac", bytes, None, None);
+            ((sure / (1.0 - sure)).ln() * 10.0).round() / 10.0
+        };
+        let unknown = odds(0);
+        let over = [10_000_000, 10_020_000, 10_150_000, 13_000_000].map(|b| odds(b) - unknown);
+        for (got, want) in over.iter().zip([4.0, 2.0, 0.5, -1.5]) {
+            assert!((got - want).abs() < 0.05, "{over:?}");
+        }
+    }
+
+    #[test]
     fn tags_spelt_another_way_add_a_point_where_the_same_letters_add_two() {
         let entry = gone("/old/03.flac", "Björk", "Hyperballad", 0, "");
         let said = |artist, title| {
             let file = OnDisk { path: "/x/a.flac".into(), bytes: 9 };
-            let e = evidence(&entry, &file, Some((artist, title)), None, None);
+            let e =
+                evidence(&entry, &file, &Read { tags: Some((artist, title)), ..Read::default() });
             let sure = weigh(&e).0;
             (e.tags, ((sure / (1.0 - sure)).ln() + 1.7).round() as i32)
         };
@@ -1564,6 +1745,7 @@ mod tests {
                 })
             },
             &|_| None,
+            &|_| None,
             &|path| {
                 hashed.borrow_mut().push(path.to_path_buf());
                 Some("hash".into())
@@ -1611,7 +1793,11 @@ mod tests {
             genre: Some(" ".into()),
             ..Default::default()
         };
-        let e = evidence(&entry, &file, Some(("Peverelist", "Sirens")), Some(371.6), None);
+        let e = evidence(
+            &entry,
+            &file,
+            &Read { tags: Some(("Peverelist", "Sirens")), secs: Some(371.6), ..Read::default() },
+        );
         let (confidence, why) = weigh(&e);
         let candidate =
             Candidate { gap: entry.gap, path: file.path.clone(), sure: true, confidence, why };
@@ -1619,15 +1805,16 @@ mod tests {
             bytes: 1000,
             tags: Some(tags),
             secs: Some(371.6),
+            audio_bytes: Some(900),
             audio_hash: None,
             evidence: Some(e),
         };
         let line = report(&entry, &candidate, &seen);
         for part in [
             "/Volumes/X/Peverelist/Sirens.flac",
-            "missing track: artist \"Peverelist\", title \"Sirens\", length 6:12",
+            "missing track: artist \"Peverelist\", title \"Sirens\", album ?, length 6:12",
             "was /old/Peverelist/Sirens.flac",
-            "size 1000 bytes, length 6:12",
+            "size 1000 bytes, 900 bytes of it audio, length 6:12",
             "length Same",
             "album \"Jarvik\"",
             "audio not hashed",
