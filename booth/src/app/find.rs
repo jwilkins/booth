@@ -181,7 +181,7 @@ impl App {
                 ui.add_space(8.0);
                 answer = choice::lines(ui, &lines);
                 ui.add_space(8.0);
-                if self.relink_threshold(ui) {
+                if self.relink_threshold(ui) | self.relink_minimum(ui) {
                     if let Err(e) = self.config.save(&self.config_path) {
                         self.note(format!("could not save the settings: {e:#}"), theme::alert());
                     }
@@ -234,7 +234,8 @@ impl App {
     /// whether it changed, for the caller to save.
     pub(super) fn relink_threshold(&mut self, ui: &mut Ui) -> bool {
         let mut on = self.config.relink_auto.is_some();
-        let mut at = self.config.relink_auto.unwrap_or(RELINK_FIRST_CUT);
+        let floor = self.config.relink_min.unwrap_or(0.5).max(0.5);
+        let mut at = self.config.relink_auto.unwrap_or(RELINK_FIRST_CUT).max(floor);
         let mut changed = false;
         ui.horizontal(|ui| {
             changed |= ui
@@ -247,7 +248,7 @@ impl App {
             changed |= ui
                 .add_enabled(
                     on,
-                    egui::Slider::new(&mut at, 0.5..=1.0)
+                    egui::Slider::new(&mut at, floor..=1.0)
                         .custom_formatter(|v, _| format!("{:.0}", v * 100.0))
                         .suffix("%")
                         .clamping(egui::SliderClamping::Always),
@@ -261,6 +262,24 @@ impl App {
             self.review_cuts.remove(&crate::review::Kind::Relink);
         }
         changed
+    }
+
+    /// The slider for how sure a find has to be to be listed at all: the same
+    /// setting as the one in Settings. Returns whether it changed, for the
+    /// caller to save.
+    pub(super) fn relink_minimum(&mut self, ui: &mut Ui) -> bool {
+        self.minimum_slider(ui, crate::review::Kind::Relink, "Show finds")
+    }
+
+    /// How many finds are too unsure to be listed in Missing tracks.
+    pub(super) fn hidden_finds(&self) -> usize {
+        self.missing.as_ref().map_or(0, |sheet| {
+            sheet
+                .found
+                .values()
+                .filter(|c| !self.shows(crate::review::Kind::Relink, Some(c.confidence)))
+                .count()
+        })
     }
 
     /// Relink every find in Missing tracks at or above the threshold set for
@@ -319,7 +338,6 @@ impl App {
             for (was, candidate) in finds {
                 crate::missing::keep_find(&mut sheet.found, was, candidate);
             }
-            crate::missing::finds_first(&mut sheet.queue, &sheet.found);
         }
         let relinked = self.relink_confident();
         let left = self.missing.as_ref().map_or(0, |sheet| sheet.found.len());
@@ -332,8 +350,15 @@ impl App {
         if relinked > 0 {
             said.push(format!("{relinked} relinked without asking"));
         }
-        if left > 0 {
-            said.push(format!("{left} to look at in Missing tracks"));
+        // Hidden ones keep the sheet open, where it says how many there are:
+        // a search that closed on finds it never mentioned would read as one
+        // that found nothing.
+        let hidden = self.hidden_finds();
+        if left > hidden {
+            said.push(format!("{} to look at in Missing tracks", left - hidden));
+        }
+        if hidden > 0 {
+            said.push(format!("{hidden} too unsure to show"));
         }
         if !others.is_empty() {
             said.push(format!("{} being added", plural(others.len(), "other file")));
