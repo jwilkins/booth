@@ -340,7 +340,7 @@ pub fn fit(track: &mut Track, marks: &[u32]) -> bool {
 /// again.
 fn even_period(marks: &[u32], now_bpm: f64) -> Option<f64> {
     let first = marks[0] as f64;
-    let now_period = (now_bpm > 0.0).then(|| 60_000.0 / now_bpm);
+    let now_period = (now_bpm > 0.0).then_some(60_000.0 / now_bpm);
 
     // The tightest pair, not the first two: marks do not have to be spaced
     // regularly, and the closest pair is the one most likely to be a small

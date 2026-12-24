@@ -502,7 +502,7 @@ fn how_sure(segments: &[serde_json::Value], flavour: Flavour) -> Option<f32> {
             }
         }
     }
-    (count > 0).then(|| (total / count as f64) as f32)
+    (count > 0).then_some((total / count as f64) as f32)
 }
 
 /// Whether a line is somebody singing rather than the recogniser describing

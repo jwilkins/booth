@@ -415,7 +415,7 @@ pub fn suggest(
     // to read that off, the end of the record as far as the features run.
     let end = super::energy::sound_ends(bands).or_else(|| {
         let frames = features.flux.len() as f64;
-        (features.frame_rate > 0.0).then(|| (frames / features.frame_rate * 1000.0) as u32)
+        (features.frame_rate > 0.0).then_some((frames / features.frame_rate * 1000.0) as u32)
     });
     assemble(start, end, beat_times, candidates)
 }
