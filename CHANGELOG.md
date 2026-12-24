@@ -11,6 +11,68 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.6 — 24 December 2026
+
+A volume level to normalize to, with the stems taken along; the loop that is
+playing saved on a hot cue; a minimum for what is worth being asked about; and
+missing files found by their length, by a size new tags would explain, and by
+names spelt another way.
+
+**Normalize volume**
+
+- **Set loudness** is now **Normalize volume**, and Settings has a **Volume
+  level** for it, from −9 to −24 LUFS. It is still off until you turn it on.
+- The level starts at −18. **Re-encode** used to go to −14, so set it to −14 to
+  keep what you had.
+- A track's stems now go with it, all by one gain, so the balance between them
+  is kept.
+- Running it again at another level moves tracks that are already normalized,
+  in the same files. The originals are never written to. A track re-encoded
+  before this version gets one more new file the first time.
+- Nothing is limited or compressed, so a track with high peaks may stay quieter
+  than a loud level. Booth says how many did when the run ends.
+- Normalizing a track no longer means analysing it again, and a track moved to
+  another level is written again the next time its drive is.
+- The new files are 24-bit FLAC, which take more room than before.
+
+**Loops on the deck**
+
+- Setting a hot cue while a loop is running saves the loop on it.
+- While a hot loop plays, **4** and **8** halve and double the loop saved on the
+  cue along with the one on the deck. There is no undo; the other button puts
+  the length back. Resizing one of Booth's own loops makes it yours, so it
+  stays when the track is cued again.
+
+**To review**
+
+- **Hide the N below …** on a group stops showing matches, genres and found
+  lyrics less sure than you choose, and **Show finds** does the same for missing
+  files. All four are in Settings under **Show for review**, and all start at
+  showing everything.
+- What is hidden is kept: the group says how many there are, and **Show them**
+  brings them back. They are left out of the amber count and the **Next** line.
+- Nothing is approved automatically below the minimum. Raising a minimum past an
+  automatic approval raises the approval with it, and lowering it again doesn't
+  bring the approval back down.
+
+**Missing files**
+
+- A file the same length as the missing track is now a surer find, and much
+  surer where the title, artist or album agrees too. One of another length says
+  so, and loses nothing for it.
+- So is a file whose size differs only by what new tags or a cover would add,
+  and one within 2% gains a little.
+- An artist and title spelt another way, with a typo or an accent out, now
+  count as a match, in the file's tags and in its name. A dub is still not taken
+  for the vocal, nor Part 1 for Part 2.
+- Finds score higher than they did. If you have missing files relinked without
+  asking above a confidence, more of them will be.
+
+**Tags**
+
+- An AcoustID fingerprint in the inspector is one short line after every other
+  tag, where it used to fill the panel. Click it to copy the whole of it.
+
 ## 0.2.5 — 23 December 2026
 
 Hot loops that play as loops, hot cue rules that can be chosen or written in
