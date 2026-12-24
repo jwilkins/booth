@@ -3607,7 +3607,7 @@ impl App {
         let sure: Vec<(String, PathBuf)> = sheet
             .found
             .iter()
-            .filter(|(_, c)| c.sure)
+            .filter(|(_, c)| c.sure && c.doubt.is_none())
             .map(|(was, c)| (was.clone(), c.path.clone()))
             .collect();
         let unasked: Vec<&crate::missing::Missing> = sheet
@@ -5250,7 +5250,7 @@ impl App {
                                 .map(|m| m.was.clone());
                             if let Some(was) = was {
                                 self.find_tally.found.insert(was.clone());
-                                sheet.found.insert(was, candidate);
+                                crate::missing::keep_find(&mut sheet.found, was, candidate);
                             }
                         }
                         crate::missing::finds_first(&mut sheet.queue, &sheet.found);
@@ -7345,7 +7345,10 @@ fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) -> bool {
 fn found_line(was: &Path, found: &crate::missing::Candidate) -> choice::Line {
     choice::Line::change("Use this file", "Point the track at this file.")
         .path_diff("file", was, &found.path)
-        .context_in(found.describe(), if found.sure { theme::go() } else { theme::amber() })
+        .context_in(
+            found.describe(),
+            if found.sure && found.doubt.is_none() { theme::go() } else { theme::amber() },
+        )
 }
 
 /// One missing track: what it is, where it was, what was found, and where it
@@ -18527,6 +18530,7 @@ mod tests {
                 sure,
                 confidence: if sure { 0.99 } else { 0.6 },
                 why: "the name".into(),
+                doubt: None,
             }
         }
 
@@ -19199,6 +19203,7 @@ mod tests {
                     sure: true,
                     confidence: 0.99,
                     why: "the same name, the same size".into(),
+                    doubt: None,
                 },
             );
 
@@ -19322,6 +19327,7 @@ mod tests {
                 sure: confidence > 0.9,
                 confidence,
                 why: String::new(),
+                doubt: None,
             };
             let finds = vec![
                 ("/old/Sirens.flac".into(), found(sure, &sure_file, 0.99)),
