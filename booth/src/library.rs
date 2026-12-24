@@ -1062,6 +1062,27 @@ pub struct Track {
     /// program's answer instead, and clears it.
     #[serde(default, skip_serializing_if = "Kept::is_empty")]
     pub from_rekordbox: Kept,
+    /// The copies **Normalize volume** made of this track and its stems.
+    ///
+    /// Kept so that a run at another level moves those files instead of
+    /// leaving another set beside them, and so that it writes over nothing
+    /// else: a file not named here is somebody's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levelled: Option<Levelled>,
+}
+
+/// The files Booth wrote to bring a track to a level.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Levelled {
+    /// The track's copy. `None` where it was at the level already and only its
+    /// stems were not.
+    #[serde(default)]
+    pub track: Option<PathBuf>,
+    #[serde(default)]
+    pub stems: StemKit,
+    /// Where the track ended up, which is quieter than what was asked for when
+    /// its peaks left no room.
+    pub lufs: f64,
 }
 
 /// Parts of a track's prep that an analysis leaves as they are.
@@ -1219,6 +1240,7 @@ impl Track {
             identified_surely: None,
             protected: false,
             from_rekordbox: Kept::default(),
+            levelled: None,
         }
     }
 

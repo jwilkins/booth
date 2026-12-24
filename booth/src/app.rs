@@ -1164,7 +1164,7 @@ enum Pending {
     FitWave,
     /// Re-encode these into something a player opens.
     Convert(Vec<u32>),
-    /// Bring these to the loudness target, however Settings says to.
+    /// Bring these to the volume level, however Settings says to.
     Level(Vec<u32>),
 }
 
@@ -3880,8 +3880,7 @@ impl App {
         }
     }
 
-    /// Re-encode these into a format the hardware opens.
-    /// Bring these tracks to the loudness target.
+    /// Bring these tracks and their stems to the level in Settings.
     ///
     /// Nothing happens with the setting off, and the control that reaches here
     /// is not offered then — but the check is here as well, because a job that
@@ -3889,24 +3888,48 @@ impl App {
     fn level_tracks(&mut self, ids: &[u32]) {
         let how = self.config.normalize;
         if how == crate::config::Normalize::Off {
-            self.note("loudness levelling is off in Settings", theme::dim());
+            self.note("Normalize volume is off in Settings", theme::dim());
             return;
         }
-        let waiting: Vec<job::Convertible> = self
+        let waiting: Vec<crate::level::Levelable> = self
             .files_for(ids)
             .into_iter()
-            .map(|(id, path)| job::Convertible { id, path })
+            .filter_map(|(id, _)| self.library.get(id).map(levelable))
             .collect();
         if waiting.is_empty() {
-            self.note("nothing to level", theme::dim());
+            self.note("nothing to normalize", theme::dim());
             return;
         }
-        crate::info!("levelling {} as {}", plural(waiting.len(), "track"), how.label());
+        let target = self.config.volume_level;
+        crate::info!(
+            "normalizing {} to {} as {}",
+            plural(waiting.len(), "track"),
+            crate::config::level_text(target),
+            how.label()
+        );
         let ids: Vec<u32> = waiting.iter().map(|track| track.id).collect();
         self.ensure_local(&ids);
-        self.start(Job::Normalize { tracks: waiting, how });
+        self.start(Job::Normalize { tracks: waiting, how, target });
     }
 
+    /// Hand a waiting Normalize volume the files this track is made of now.
+    ///
+    /// The files are named when the job is asked for, and the job in front of
+    /// it can change them: asked for one level and then another, the second
+    /// run would start from the original and leave a second copy nothing
+    /// refers to.
+    fn refresh_queued_levels(&mut self, id: u32) {
+        let Some(now) = self.library.get(id).map(levelable) else { return };
+        for job in &mut self.queued {
+            if let Job::Normalize { tracks, .. } = job {
+                for waiting in tracks.iter_mut().filter(|waiting| waiting.id == id) {
+                    *waiting = now.clone();
+                }
+            }
+        }
+    }
+
+    /// Re-encode these into a format the hardware opens.
     fn convert_tracks(&mut self, ids: &[u32]) {
         let waiting: Vec<job::Convertible> = self
             .files_for(ids)
@@ -4891,33 +4914,49 @@ impl App {
         self.precise_cue_tracks(&waiting, again);
     }
 
-    /// What a levelled track becomes. Split out of `collect` because the two
-    /// halves differ in what they invalidate, and the difference is the whole
-    /// point of the setting — a test can say so without a running job.
-    fn levelled(&mut self, id: u32, to: Option<PathBuf>) {
-        match to {
-            // Re-encoded: the record follows the new file, the same as a
-            // conversion, and the original stays where it was. Everything
-            // measured came off the old samples and the new ones are quieter
-            // or louder, so the loudness, the picture and the waveform are
-            // all measured again rather than assumed to carry over.
-            Some(to) => {
-                crate::info!("#{id} levelled into {}", to.display());
+    /// What a levelled track becomes. Split out of `collect` because the
+    /// outcomes differ in what they invalidate, and the difference is the
+    /// whole point of the setting — a test can say so without a running job.
+    fn levelled(&mut self, id: u32, outcome: crate::level::Outcome) {
+        use crate::level::Outcome;
+        match outcome {
+            Outcome::Already => {
+                crate::info!("#{id} is at the level already");
+                return;
+            }
+            // Re-encoded: the record follows the new files, and the originals
+            // stay where they were. A flat gain moves the loudness, the peak
+            // and the picture, and the job measured all three. It moves no
+            // beat, key, phrase or cue, so the track is not asked to be
+            // listened to again: a crate taken to another level would be hours
+            // of analysis to arrive back at the same answers.
+            Outcome::Written(copies) => {
+                crate::info!("#{id} levelled into {}", copies.path.display());
                 if let Some(track) = self.library.get_mut(id) {
-                    track.path = to.clone();
-                    track.format = "flac".into();
+                    track.format = match track.path == copies.path {
+                        true => track.format.clone(),
+                        false => "flac".into(),
+                    };
+                    track.path = copies.path.clone();
+                    track.stems = copies.stems;
                     track.float_samples = false;
-                    track.bytes = std::fs::metadata(&to).map(|m| m.len()).unwrap_or(0);
-                    track.analyzed = false;
+                    track.bytes = std::fs::metadata(&copies.path).map(|m| m.len()).unwrap_or(0);
+                    track.file_hash.clear();
+                    track.audio_hash.clear();
+                    track.loudness_lufs = Some(copies.ours.lufs);
+                    track.peak_dbtp = Some(copies.peak_dbtp);
+                    track.levelled = Some(copies.ours);
                 }
                 self.remeasured.remove(&id);
-                self.waveform = None;
+                for role in crate::library::Role::PARTS {
+                    self.remeasured.remove(&crate::library::companion_id(id, role));
+                }
             }
             // Tagged: the same file, a few bytes longer. Nothing about the
             // audio changed, so nothing measured off it has to be measured
             // again — but the size did, and the check compares a drive's
             // files against that number.
-            None => {
+            Outcome::Tagged => {
                 crate::info!("#{id} tagged with its gain");
                 if let Some(track) = self.library.get_mut(id) {
                     let path = track.path.clone();
@@ -4926,6 +4965,7 @@ impl App {
                 }
             }
         }
+        self.refresh_queued_levels(id);
         self.prep_changed(id);
     }
 
@@ -5020,6 +5060,7 @@ impl App {
                         merged.play_count = track.play_count;
                         merged.analyzed = track.analyzed;
                         merged.stems = job::find_stems(&stems_in, &merged.path);
+                        merged.levelled = track.levelled.take();
                         *track = merged;
                     }
                     imported.push(id);
@@ -5188,8 +5229,14 @@ impl App {
                         // The record now points at the copy. The original is
                         // untouched on disk; the collection simply stops
                         // depending on it.
+                        if let Some(ours) = &mut track.levelled {
+                            if ours.track.as_ref() == Some(&track.path) {
+                                ours.track = Some(to.clone());
+                            }
+                        }
                         track.path = to;
                     }
+                    self.refresh_queued_levels(id);
                     changed = true;
                 }
                 Update::MissingFound { candidates, looked_at } => {
@@ -5235,8 +5282,8 @@ impl App {
                     self.note(brought, theme::go());
                     changed = true;
                 }
-                Update::Levelled { id, to } => {
-                    self.levelled(id, to);
+                Update::Levelled { id, outcome } => {
+                    self.levelled(id, outcome);
                     changed = true;
                 }
                 Update::Converted { id, to, rate } => {
@@ -5335,6 +5382,7 @@ impl App {
                     if let Some(track) = self.library.get_mut(id) {
                         track.stems = kit;
                     }
+                    self.refresh_queued_levels(id);
                     // Its stems can be read again, and are drawn and measured
                     // afresh when next looked at.
                     self.separating.remove(&id);
@@ -8505,19 +8553,9 @@ impl App {
                 if ui
                     .add_enabled(
                         idle && showing > 0,
-                        egui::Button::new(format!("Set loudness ({showing})")),
+                        egui::Button::new(format!("Normalize volume ({showing})")),
                     )
-                    .on_hover_text(match how {
-                        crate::config::Normalize::Tags => {
-                            "Write ReplayGain tags on all of these from what each measures. \
-                             The audio is not touched, no CDJ reads them, and a wav cannot \
-                             carry them at all."
-                        }
-                        _ => {
-                            "Re-encode all of these at the target level. Each one becomes a \
-                             new file beside the old, and the collection follows it."
-                        }
-                    })
+                    .on_hover_text(normalize_help(how, self.config.volume_level))
                     .on_disabled_hover_text("Nothing is showing")
                     .clicked()
                 {
@@ -8548,8 +8586,16 @@ impl App {
             // go on a drive, so it sits with the prep actions rather than in a
             // menu. Picked rather than typed: a name typed a letter out made a
             // second playlist.
-            ui.add_enabled_ui(showing > 0, |ui| {
-                ui.menu_button(format!("Add {showing} to playlist \u{25be}"), |ui| {
+            //
+            // Straight into the row rather than in a group of its own: a group
+            // is given what is left of the line, and at the narrowest window
+            // that folded the label into four lines instead of starting a new
+            // one.
+            let label = format!("Add {showing} to playlist \u{25be}");
+            if showing == 0 {
+                ui.add_enabled(false, egui::Button::new(label));
+            } else {
+                ui.menu_button(label, |ui| {
                     ui.set_min_width(190.0);
                     let names: Vec<String> =
                         self.library.playlists.iter().map(|list| list.name.clone()).collect();
@@ -8580,7 +8626,7 @@ impl App {
                 })
                 .response
                 .on_hover_text("Put these at the end of a playlist.");
-            });
+            }
         });
     }
 
@@ -9164,17 +9210,8 @@ impl App {
             if self.config.normalize != crate::config::Normalize::Off
                 && offer(
                     ui,
-                    "Set loudness",
-                    match self.config.normalize {
-                        crate::config::Normalize::Tags => {
-                            "Write ReplayGain tags from what it measures. The audio is not \
-                             touched, no CDJ reads them, and a wav cannot carry them at all."
-                        }
-                        _ => {
-                            "Re-encode it at the target level. Makes a new file beside this \
-                             one and follows it; what was here stays where it is."
-                        }
-                    },
+                    "Normalize volume",
+                    &normalize_help(self.config.normalize, self.config.volume_level),
                 )
             {
                 self.pending.push(Pending::Level(vec![track.id]));
@@ -12876,6 +12913,12 @@ impl App {
                     crate::info!("renamed {} to {}", from.display(), to.display());
                     if let Some(track) = self.library.get_mut(*id) {
                         track.path = to.clone();
+                        // Still Booth's own copy, whatever it is called now.
+                        if let Some(ours) = &mut track.levelled {
+                            if ours.track.as_ref() == Some(&from) {
+                                ours.track = Some(to.clone());
+                            }
+                        }
                     }
                     // Or they are beside nothing, and the next look for them
                     // finds none.
@@ -13951,7 +13994,7 @@ impl App {
                     }
 
                     ui.add_space(14.0);
-                    pane_label(ui, "Loudness");
+                    pane_label(ui, "Normalize volume");
                     for how in crate::config::Normalize::ALL {
                         if ui
                             .radio_value(&mut self.config.normalize, how, how.label())
@@ -13965,11 +14008,44 @@ impl App {
                         );
                         ui.add_space(4.0);
                     }
+                    ui.add_enabled_ui(
+                        self.config.normalize != crate::config::Normalize::Off,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Volume level");
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.config.volume_level,
+                                            crate::config::VOLUME_LEVELS,
+                                        )
+                                        .step_by(0.5)
+                                        .custom_formatter(|at, _| crate::config::level_text(at))
+                                        .custom_parser(crate::config::level_typed),
+                                    )
+                                    .on_hover_text(
+                                        "How loud tracks end up. Quieter to the left, louder to \
+                                         the right.",
+                                    )
+                                    .changed();
+                            });
+                        },
+                    );
                     ui.label(
                         RichText::new(
-                            "Off by default, because both of the others rewrite a file you \
-                             already have. With one of them chosen, a Set loudness button appears \
-                             beside Re-analyse on a track and on a batch.",
+                            "Run Normalize volume again at another level to move tracks that \
+                             are already normalized, along with their stems. Tracks with high \
+                             peaks may stay quieter than a loud level, because Booth never limits \
+                             or compresses your music.",
+                        )
+                        .color(theme::dim())
+                        .size(theme::SMALL),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Off by default. With one of the others chosen, a Normalize volume \
+                             button appears on a track and on a batch.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -18135,6 +18211,31 @@ fn picture_sources(track: &Track) -> Option<Vec<PathBuf>> {
     let sources = track.sources();
     let all_there = !sources.is_empty() && sources.iter().all(|path| path.exists());
     all_there.then_some(sources)
+}
+
+/// What Normalize volume needs to know about a track.
+fn levelable(track: &Track) -> crate::level::Levelable {
+    crate::level::Levelable {
+        id: track.id,
+        path: track.path.clone(),
+        stems: track.stems.clone(),
+        ours: track.levelled.clone(),
+    }
+}
+
+/// What the Normalize volume buttons say they are about to do.
+fn normalize_help(how: crate::config::Normalize, level: f64) -> String {
+    let level = crate::config::level_text(level);
+    match how {
+        crate::config::Normalize::Tags => format!(
+            "Write ReplayGain tags for {level}, on the stems too. The audio is not touched, no \
+             CDJ reads them, and a wav cannot carry them."
+        ),
+        _ => format!(
+            "Bring the track and its stems to {level}, in new files beside the originals. Ones \
+             already normalized are moved to it."
+        ),
+    }
 }
 
 /// How long ago a moment was, in the roughest terms that are still useful.
@@ -23370,11 +23471,11 @@ mod tests {
 
                     let mut harness = panel(app);
                     harness.run();
-                    assert!(harness.query_by_label("Set loudness").is_none(), "it was on show");
+                    assert!(harness.query_by_label("Normalize volume").is_none(), "it was on show");
 
                     harness.state_mut().config.normalize = crate::config::Normalize::Reencode;
                     harness.run();
-                    harness.get_by_label("Set loudness");
+                    harness.get_by_label("Normalize volume");
                 }
 
                 #[test]
@@ -23389,25 +23490,72 @@ mod tests {
                     assert!(!app.running(), "it started a job with levelling off");
                 }
 
+                fn copies(to: &Path) -> crate::level::Outcome {
+                    crate::level::Outcome::Written(Box::new(crate::level::Copies {
+                        path: to.to_path_buf(),
+                        stems: Default::default(),
+                        ours: crate::library::Levelled {
+                            track: Some(to.to_path_buf()),
+                            stems: Default::default(),
+                            lufs: -18.0,
+                        },
+                        peak_dbtp: -7.5,
+                    }))
+                }
+
                 #[test]
-                fn a_levelled_track_follows_the_new_file_and_is_measured_again() {
-                    // The same shape a conversion takes. Everything measured
-                    // came off the old samples and the new ones are quieter or
-                    // louder, so none of it carries over — and the file that
-                    // was there stays where it was, because a levelling that
-                    // turns out wrong should leave the original behind.
+                fn a_levelled_track_follows_the_new_file_and_keeps_what_a_gain_cannot_change() {
+                    // A flat gain moves the loudness and the peak, which the
+                    // job measured, and no beat, key or cue. Asking for the
+                    // track to be listened to again would be a crate of
+                    // analysis every time somebody tried another level.
                     let (mut app, id) = on_the_grid("level-landed");
                     let was = app.library.get(id).unwrap().path.clone();
                     let to = was.with_extension("levelled.flac");
                     std::fs::write(&to, b"not really a flac").unwrap();
+                    {
+                        let track = app.library.get_mut(id).unwrap();
+                        track.analyzed = true;
+                        track.loudness_lufs = Some(-8.0);
+                        track.audio_hash = "THE-OLD-SOUND".into();
+                    }
 
-                    app.levelled(id, Some(to.clone()));
+                    app.levelled(id, copies(&to));
 
                     let track = app.library.get(id).unwrap();
                     assert_eq!(track.path, to);
                     assert_eq!(track.format, "flac");
-                    assert!(!track.analyzed, "it kept measurements made off the old samples");
+                    assert_eq!(track.loudness_lufs, Some(-18.0), "it shows the old loudness");
+                    assert_eq!(track.peak_dbtp, Some(-7.5));
+                    assert!(track.audio_hash.is_empty(), "the hash still describes the old sound");
+                    assert!(track.analyzed, "a gain change asked for a whole analysis");
                     assert!(was.exists(), "the file it was made from was not left behind");
+                }
+
+                #[test]
+                fn a_second_level_asked_for_while_the_first_runs_starts_from_its_copy() {
+                    // Asked for one level and then another without waiting.
+                    // The second job was handed the original when it was
+                    // queued, and would leave the first copy behind as a file
+                    // nothing refers to.
+                    let (mut app, id) = on_the_grid("level-twice");
+                    app.config.normalize = crate::config::Normalize::Reencode;
+                    let was = app.library.get(id).unwrap().path.clone();
+                    app.queued.push_back(Job::Normalize {
+                        tracks: vec![levelable(app.library.get(id).unwrap())],
+                        how: crate::config::Normalize::Reencode,
+                        target: -12.0,
+                    });
+                    app.queued_at.push_back(std::time::Instant::now());
+
+                    let to = was.with_extension("levelled.flac");
+                    app.levelled(id, copies(&to));
+
+                    let Some(Job::Normalize { tracks, .. }) = app.queued.front() else {
+                        panic!("the waiting job went away")
+                    };
+                    assert_eq!(tracks[0].path, to);
+                    assert_eq!(tracks[0].ours.as_ref().unwrap().track, Some(to));
                 }
 
                 #[test]
@@ -23426,7 +23574,7 @@ mod tests {
                         track.file_hash = "stale".into();
                     }
 
-                    app.levelled(id, None);
+                    app.levelled(id, crate::level::Outcome::Tagged);
 
                     let track = app.library.get(id).unwrap();
                     assert_eq!(track.path, path, "the record moved when nothing was written");
@@ -25579,6 +25727,16 @@ mod tests {
             harness.run();
             harness.get_by_label("3 selected");
             harness.get_by_label("Add 3 to playlist \u{25be}");
+
+            // The middle of the window at its narrowest: every label is still
+            // on one line.
+            harness.set_size(egui::vec2(490.0, 300.0));
+            harness.run();
+            for button in ["Normalize volume (3)", "Check files (3)", "Add 3 to playlist \u{25be}"]
+            {
+                let at = harness.get_by_label(button).rect();
+                assert!(at.right() <= 490.0 && at.height() < 30.0, "{button}: {at:?}");
+            }
         }
 
         #[test]

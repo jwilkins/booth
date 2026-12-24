@@ -26,6 +26,7 @@ pub mod guess;
 pub mod history;
 pub mod identify;
 pub mod job;
+pub mod level;
 pub mod library;
 pub mod log;
 pub mod missing;

@@ -1189,6 +1189,28 @@ on a small disk and stems on a big one. Both places are searched whichever is
 set, so changing the setting never makes a rendered kit disappear — it is
 minutes of work a track, and a preference must not look like a delete.
 
+## Normalize volume
+
+Off until Settings says otherwise, because both ways of doing it write files.
+**Re-encode** makes a new FLAC beside the track, and beside each of its stems,
+and the collection follows them; the originals are never written to. **Tags
+only** leaves the audio alone and writes ReplayGain, which no CDJ reads.
+
+**Volume level** is where tracks end up, from −9 to −24 LUFS and −18 until it is
+moved. Run **Normalize volume** again at another level and the tracks already
+normalized move to it, stems included, in the same files. Every track that moved
+is written again the next time its drive is.
+
+A track with high peaks may stay quieter than a loud level. The gain stops where
+its peaks reach −1 dBTP, because Booth never limits or compresses music to win
+the rest. How many did is said when the run ends, and the inspector shows what
+each one measures.
+
+A kit moves by one gain, so the balance between its stems is kept, and to where
+the track ended up rather than by the track's own gain: the stems are measured
+playing together, which is what puts right a kit cut before its track was first
+normalized.
+
 ## Cues from the words
 
 **Cue from lyrics** and **Cue from vocals**, on the batch strip and on a row,
@@ -2522,8 +2544,9 @@ which is why a record called *Dropbox EP* is a record.
 
 `⌘,` opens it, as in everything else on the machine. What is in it, roughly in
 the order it appears: the library folder and what to do about music from
-elsewhere; stem quality and where kits go; the rules the hot cues are chosen by;
-which generation of player the drives have to work on; how long hover help waits; the colour scheme; how a track's
+elsewhere; whether and how loud to normalize; stem quality and where kits go; the
+rules the hot cues are chosen by; which generation of player the drives have to
+work on; how long hover help waits; the colour scheme; how a track's
 length reads; the AcoustID key and how sure a lookup has to be before it is
 applied without asking; the rekordbox and OneLibrary keys; whether a copy is
 kept of every drive; and what **REC** records from, and where it puts it.

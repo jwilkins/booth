@@ -332,10 +332,7 @@ impl Quality {
 /// audio it was handed has taken a decision that is not its to take. Turning
 /// it on is saying the level matters more than the bytes.
 ///
-/// The target is `booth_cli`'s own — the level most streaming services
-/// normalise to for the re-encode, and the ReplayGain 2.0 reference for the
-/// tags — so a track levelled here and one levelled by `booth-cli normalize`
-/// come out at the same place.
+/// The level itself is [`Config::volume_level`], and is the same for both.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Normalize {
     /// Nothing is levelled. A file goes to a drive exactly as it arrived.
@@ -349,7 +346,7 @@ pub enum Normalize {
     /// carry the tag at all: asked for a wav, the levelling says so per file
     /// rather than writing something no reader would find.
     Tags,
-    /// The samples themselves, re-encoded at the target.
+    /// The samples themselves, re-encoded at the level.
     ///
     /// The only one of the two a player hears, because the level is then in
     /// the audio. The file this makes is a new file beside the old one and the
@@ -373,11 +370,37 @@ impl Normalize {
             Normalize::Tags => {
                 "ReplayGain tags on FLAC and MP3; the audio is untouched, and no CDJ reads them"
             }
-            Normalize::Reencode => "New files at the target level; what a player actually hears",
+            Normalize::Reencode => "New files at the volume level; what a player actually hears",
         }
     }
 
     pub const ALL: [Normalize; 3] = [Normalize::Off, Normalize::Tags, Normalize::Reencode];
+}
+
+/// The quietest and loudest a **Volume level** can be, in LUFS.
+///
+/// -9 is about where a loud club master sits, and -24 leaves room for the
+/// peaks of almost anything, so past either end is a level no record is at.
+pub const VOLUME_LEVELS: std::ops::RangeInclusive<f64> = -24.0..=-9.0;
+
+/// ReplayGain's own reference, and low enough that most records reach it on
+/// gain alone. A crate only plays at one level if everything in it can.
+pub const DEFAULT_VOLUME_LEVEL: f64 = booth_cli::normalize::REPLAYGAIN_REFERENCE_LUFS;
+
+fn default_volume_level() -> f64 {
+    DEFAULT_VOLUME_LEVEL
+}
+
+/// A level as it is written on screen, with a minus sign rather than a hyphen.
+pub fn level_text(lufs: f64) -> String {
+    format!("\u{2212}{} LUFS", lufs.abs())
+}
+
+/// A level as somebody types one: `-12`, `12` and `−12 LUFS` are the same
+/// answer, since no level here is above zero.
+pub fn level_typed(text: &str) -> Option<f64> {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    digits.parse::<f64>().ok().map(|level| -level)
 }
 
 /// Where a rendered stem kit is kept.
@@ -498,6 +521,10 @@ pub struct Config {
     /// Whether Booth levels a track's loudness, and how. See [`Normalize`].
     #[serde(default)]
     pub normalize: Normalize,
+    /// The level **Normalize volume** brings tracks to, in LUFS. Within
+    /// [`VOLUME_LEVELS`].
+    #[serde(default = "default_volume_level")]
+    pub volume_level: f64,
     /// Whether a batch of separations says what it will cost before it starts.
     ///
     /// On, because the expensive job is also the one asked for by accident:
@@ -1041,6 +1068,7 @@ impl Default for Config {
             separator: Separator::default(),
             stem_quality: Quality::default(),
             normalize: Normalize::default(),
+            volume_level: DEFAULT_VOLUME_LEVEL,
             warn_before_stems: true,
             stem_pace: None,
             identify: true,
@@ -1179,6 +1207,9 @@ impl Config {
         // nothing downstream has to wonder whether the list it was handed
         // covers every column.
         config.columns.repair();
+        // The slider cannot leave the range, and a hand-edited file can.
+        config.volume_level =
+            config.volume_level.clamp(*VOLUME_LEVELS.start(), *VOLUME_LEVELS.end());
         // One window each. A hand-edited file naming the same section twice
         // would have it drawn twice in one frame under one window id, which is
         // a state egui has no good answer for.
@@ -1327,6 +1358,33 @@ fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_level_is_remembered_starts_at_minus_18_and_stays_in_range() {
+        let dir = std::env::temp_dir().join(format!("booth-volume-level-{}", std::process::id()));
+        let path = dir.join("config.json");
+        assert_eq!(Config::load(&path).volume_level, -18.0);
+
+        Config { volume_level: -11.5, ..Config::default() }.save(&path).unwrap();
+        assert_eq!(Config::load(&path).volume_level, -11.5);
+
+        // A settings file from before there was a level, and one edited to a
+        // level no slider would give.
+        std::fs::write(&path, r#"{"normalize":"Reencode"}"#).unwrap();
+        assert_eq!(Config::load(&path).volume_level, -18.0);
+        std::fs::write(&path, r#"{"volume_level":3.0}"#).unwrap();
+        assert_eq!(Config::load(&path).volume_level, -9.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_level_typed_with_or_without_its_minus_is_the_same_level() {
+        for typed in ["-12", "12", "\u{2212}12 LUFS"] {
+            assert_eq!(level_typed(typed), Some(-12.0), "{typed}");
+        }
+        assert_eq!(level_typed("loud"), None);
+        assert_eq!(level_text(-12.5), "\u{2212}12.5 LUFS");
+    }
 
     #[test]
     fn the_first_separation_timed_is_the_pace() {

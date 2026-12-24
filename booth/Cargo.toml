@@ -53,6 +53,8 @@ libc = "0.2"
 screenshot = ["eframe/__screenshot"]
 
 [dev-dependencies]
+# To read back the tags a levelled copy carries, as another program would.
+metaflac = "0.2"
 accesskit = "0.21"
 # For the history tests only, which have to put rows into an encrypted database
 # the way a player does — the reader this crate uses opens one read-only, on

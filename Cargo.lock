@@ -734,6 +734,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "libc",
+ "metaflac",
  "rayon",
  "rfd",
  "rusqlite",

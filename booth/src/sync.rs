@@ -431,6 +431,13 @@ pub fn fingerprint(track: &Track) -> u64 {
     if !track.genre.is_empty() {
         eat(track.genre.as_bytes());
     }
+    // The level, once Booth has set it. The copy keeps its name when it moves
+    // to another one, so nothing else here would say that the audio on the
+    // drive is not the audio in the collection any more. Only then, for the
+    // same reason as the genre.
+    if let Some(levelled) = &track.levelled {
+        eat(format!("levelled {:.1}", levelled.lufs).as_bytes());
+    }
     hash
 }
 
@@ -1140,6 +1147,24 @@ mod tests {
 
     fn steps_of(steps: &[SettingsStep]) -> Vec<(Kind, Step)> {
         steps.iter().map(|s| (s.kind, s.step)).collect()
+    }
+
+    #[test]
+    fn a_track_moved_to_another_level_is_written_to_the_drive_again() {
+        // The copy keeps its name, its cues and its grid, so without the level
+        // the drive would go on playing the old audio and be called up to date.
+        let mut library = Library::default();
+        let id = library.add(Path::new("/music/a.flac"));
+        let at = |library: &mut Library, lufs| {
+            let track = library.get_mut(id).unwrap();
+            track.levelled = Some(crate::library::Levelled { lufs, ..Default::default() });
+            fingerprint(track)
+        };
+        let never = fingerprint(library.get(id).unwrap());
+        let quiet = at(&mut library, -18.0);
+        assert_ne!(never, quiet);
+        assert_ne!(quiet, at(&mut library, -12.0));
+        assert_eq!(quiet, at(&mut library, -18.0));
     }
 
     #[test]

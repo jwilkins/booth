@@ -69,8 +69,8 @@ pub enum Job {
     ReadTags { run: u64, tracks: Vec<(u32, PathBuf)> },
     /// Re-encode files a player will not open into ones it will.
     Convert(Vec<Convertible>),
-    /// Bring tracks to the loudness target, however the settings say to.
-    Normalize { tracks: Vec<Convertible>, how: crate::config::Normalize },
+    /// Bring tracks and their stems to a level, however the settings say to.
+    Normalize { tracks: Vec<crate::level::Levelable>, how: crate::config::Normalize, target: f64 },
     /// Ask the disk whether each of these files is there, for a sheet that
     /// lists the ones that are not. A stat each: a few hundred milliseconds for
     /// ten thousand on a local disk, and however long a drive that has gone to
@@ -426,10 +426,10 @@ impl Job {
             | Job::Regrid(tracks, _) => read(&mut claims, tracks.iter().map(|(_, p)| p)),
             Job::Adopt { tracks, .. } => read(&mut claims, tracks.iter().map(|t| &t.path)),
             Job::Convert(tracks) => read(&mut claims, tracks.iter().map(|t| &t.path)),
-            // Written in place when it is ReplayGain tags, and read whole to
-            // be measured either way.
+            // Written in place when it is ReplayGain tags or a copy an earlier
+            // run made, and read whole to be measured either way.
             Job::Normalize { tracks, .. } => {
-                claims.writes.extend(tracks.iter().map(|t| t.path.clone()))
+                claims.writes.extend(tracks.iter().flat_map(|t| t.files()).cloned())
             }
             Job::Retag(tracks) => claims.writes.extend(tracks.iter().map(|t| t.path.clone())),
             Job::WriteTags { path, .. } => {
@@ -502,7 +502,7 @@ impl Job {
             Job::Verify { .. } => "checking the collection",
             Job::Analyze { .. } => "analysing",
             Job::GuessGenre { .. } => "hearing the genre",
-            Job::Normalize { .. } => "levelling",
+            Job::Normalize { .. } => "normalizing volume",
             Job::Regrid(..) => "measuring the grid",
             Job::Separate { .. } => "stems",
             Job::Transcribe { .. } => "reading the words",
@@ -755,11 +755,10 @@ pub enum Update {
         /// reports it.
         beat_ms: Vec<u32>,
     },
-    /// A track was levelled. `to` is the new file where the samples were
-    /// re-encoded, and `None` where only tags were written.
+    /// A track was brought to the level, and its stems with it.
     Levelled {
         id: u32,
-        to: Option<PathBuf>,
+        outcome: crate::level::Outcome,
     },
     /// A track was decoded and is ready to play.
     Decoded {
@@ -1413,15 +1412,22 @@ pub fn cut_from(path: &Path) -> Option<PathBuf> {
 /// library that believes it has stems it does not have is a library that
 /// promises an acapella at the wrong moment.
 pub fn find_stems(stems_in: &crate::config::StemsLocation, source: &Path) -> StemKit {
+    find_stems_as(stems_in, source, ["wav", "flac", "mp3"])
+}
+
+/// [`find_stems`], preferring the formats in the order given.
+fn find_stems_as(
+    stems_in: &crate::config::StemsLocation,
+    source: &Path,
+    formats: [&str; 3],
+) -> StemKit {
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let places = stems_in.search(source);
     let find = |name: &str| -> Option<PathBuf> {
         places
             .iter()
             .flat_map(|dir| {
-                ["wav", "flac", "mp3"]
-                    .iter()
-                    .map(|extension| dir.join(format!("{stem}-{name}.{extension}")))
+                formats.iter().map(|extension| dir.join(format!("{stem}-{name}.{extension}")))
             })
             .find(|path| path.exists())
     };
@@ -1430,6 +1436,20 @@ pub fn find_stems(stems_in: &crate::config::StemsLocation, source: &Path) -> Ste
         melody: find(Stem::Melody.name()),
         drums: find(Stem::Drums.name()),
     }
+}
+
+/// The kit a separation has just written, in the format it wrote.
+///
+/// That format first, because a kit normalized since it was last cut has flac
+/// copies under the same names, and those are of the separation this replaces.
+fn just_rendered(
+    stems_in: &crate::config::StemsLocation,
+    source: &Path,
+    written: &'static str,
+) -> StemKit {
+    let mut formats = ["wav", "flac", "mp3"];
+    formats.sort_by_key(|format| *format != written);
+    find_stems_as(stems_in, source, formats)
 }
 
 // -- running ---------------------------------------------------------------
@@ -1694,7 +1714,7 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         Job::Regrid(tracks, octaves) => regrid_all(&tracks, &octaves, reporter),
         Job::Adopt { tracks, config } => adopt(&tracks, &config, reporter),
         Job::Convert(tracks) => convert(&tracks, reporter),
-        Job::Normalize { tracks, how } => normalize(&tracks, how, reporter),
+        Job::Normalize { tracks, how, target } => normalize(&tracks, how, target, reporter),
         Job::LookForFiles { paths, wanted_by } => {
             let paths = paths
                 .into_iter()
@@ -2396,93 +2416,41 @@ fn adopt(tracks: &[Adoptable], config: &Config, reporter: &Channel) -> anyhow::R
     Ok(())
 }
 
-/// Re-encode a file into something the hardware opens, beside the original.
-///
-/// FLAC, always. The sources worth converting are a lossless format nothing
-/// opens or a float WAV, and both deserve a lossless destination — re-encoding
-/// somebody's master to MP3 to get it onto a stick is a decision they should
-/// make deliberately rather than have made for them by a warning dialog.
-///
-/// The original is never touched. What comes back is a second file, and the
-/// collection is repointed at it; if the conversion turns out to be wrong, the
-/// thing it was made from is still there.
-/// Bring each track to the loudness target.
-///
-/// Two paths, and they end in different places. The tags path writes
-/// ReplayGain into the file that is already there: no new file, no generation
-/// loss, and nothing for the collection to follow. The re-encode path writes a
-/// new file beside the old one and hands it back, the same shape a conversion
-/// takes — because changing the samples means everything measured off the old
-/// ones has to be measured again, and the safest way to say that is to make it
-/// a different file.
+/// Bring each track to the level. See [`crate::level`].
 ///
 /// Serially rather than in parallel: this decodes and re-encodes whole tracks,
 /// so the disk is the limit rather than the cores, and a batch that saturates
 /// both leaves nothing for the window to stay responsive with.
 fn normalize(
-    tracks: &[Convertible],
+    tracks: &[crate::level::Levelable],
     how: crate::config::Normalize,
+    target: f64,
     reporter: &Channel,
 ) -> anyhow::Result<()> {
-    use booth_cli::audio::encode::{write_file, Codec, EncodeOptions};
-    use booth_cli::normalize::replaygain::{write_tags, ReplayGain};
-    use booth_cli::normalize::{self, Settings, REPLAYGAIN_REFERENCE_LUFS};
-
     let total = tracks.len();
+    let mut short = 0;
     for (done, track) in tracks.iter().enumerate() {
         if reporter.cancelled() {
             break;
         }
-        let result = (|| -> anyhow::Result<Option<PathBuf>> {
-            match how {
-                // Nothing to do, and the window does not queue this — but a
-                // job that silently did something else if it were queued is
-                // worse than one that says it did nothing. Decided before the
-                // decode, which is the minutes this job is made of.
-                crate::config::Normalize::Off => Ok(None),
-                crate::config::Normalize::Tags => {
-                    let audio = decode_file(&track.path)?;
-                    let measured = booth_cli::loudness::measure(&audio)?;
-                    let figures = ReplayGain::for_track(&measured, REPLAYGAIN_REFERENCE_LUFS);
-                    write_tags(&track.path, &figures)?;
-                    crate::info!(
-                        "tagged {} at {:+.2} dB",
-                        track.path.display(),
-                        figures.track_gain_db
+        match crate::level::level(track, how, target) {
+            Ok((outcome, short_db)) => {
+                // Half a dB, because less than that is not a track anybody
+                // would notice was quieter than the rest.
+                short += usize::from(short_db >= 0.5);
+                // Drawn here for the reason a separation's are: the files are
+                // new, and a row should not lose its picture over it.
+                if let crate::level::Outcome::Written(copies) = &outcome {
+                    let rows = std::iter::once((track.id, vec![copies.path.clone()])).chain(
+                        parts_of(&copies.stems).into_iter().map(|(role, sources)| {
+                            (crate::library::companion_id(track.id, role), sources)
+                        }),
                     );
-                    Ok(None)
+                    for (id, sources) in rows {
+                        draw_one(&Drawable { id, sources }, reporter);
+                    }
                 }
-                crate::config::Normalize::Reencode => {
-                    let mut audio = decode_file(&track.path)?;
-                    let report = normalize::apply(&mut audio, &Settings::default())?;
-                    let to = unused_path(&track.path.with_extension("flac"));
-                    crate::info!(
-                        "levelled {} to {} at {:+.2} dB ({:.1} LUFS)",
-                        track.path.display(),
-                        to.display(),
-                        report.gain_db,
-                        report.after.integrated_lufs
-                    );
-                    write_file(&to, &audio, Codec::Flac, &EncodeOptions::default())?;
-
-                    // The names come with it, the same as a conversion: a
-                    // levelled file that arrives untitled would look like a
-                    // different record sitting next to the original.
-                    let metadata = booth_cli::tag::read_metadata(&track.path).unwrap_or_default();
-                    let _ = booth_cli::tag::write_tags(
-                        &to,
-                        &metadata,
-                        booth_cli::tag::OnExisting::Overwrite,
-                        None,
-                    );
-                    Ok(Some(to))
-                }
-            }
-        })();
-
-        match result {
-            Ok(to) => {
-                let _ = reporter.tx.send(Update::Levelled { id: track.id, to });
+                let _ = reporter.tx.send(Update::Levelled { id: track.id, outcome });
             }
             Err(e) => {
                 let _ = reporter
@@ -2493,9 +2461,28 @@ fn normalize(
         let _ = reporter.tx.send(Update::Progress { done: done + 1, total });
         (reporter.wake)();
     }
+    // Said, because a track left quieter than the one beside it otherwise
+    // reads as the button not having worked.
+    if short > 0 {
+        let _ = reporter.tx.send(Update::Line(format!(
+            "{} stayed quieter than {}: the peaks leave no more room",
+            crate::library::plural(short, "track"),
+            crate::config::level_text(target)
+        )));
+    }
     Ok(())
 }
 
+/// Re-encode a file into something the hardware opens, beside the original.
+///
+/// FLAC, always. The sources worth converting are a lossless format nothing
+/// opens or a float WAV, and both deserve a lossless destination — re-encoding
+/// somebody's master to MP3 to get it onto a stick is a decision they should
+/// make deliberately rather than have made for them by a warning dialog.
+///
+/// The original is never touched. What comes back is a second file, and the
+/// collection is repointed at it; if the conversion turns out to be wrong, the
+/// thing it was made from is still there.
 fn convert(tracks: &[Convertible], reporter: &Channel) -> anyhow::Result<()> {
     use booth_cli::audio::encode::{write_file, Codec, EncodeOptions};
 
@@ -2571,7 +2558,7 @@ fn flac_depth(source: &Path) -> u16 {
 
 /// A path nothing is using yet, so a conversion never lands on top of a file
 /// that is already there.
-fn unused_path(wanted: &Path) -> PathBuf {
+pub(crate) fn unused_path(wanted: &Path) -> PathBuf {
     if !wanted.exists() {
         return wanted.to_path_buf();
     }
@@ -2754,7 +2741,7 @@ fn separate(
                 // Read before the drawing below, so what is reported is the
                 // separation and not the separation plus three decodes.
                 let took_secs = began.elapsed().as_secs_f32();
-                let kit = find_stems(stems_in, path);
+                let kit = just_rendered(stems_in, path, args.format.codec().extension());
                 crate::debug!(
                     "stems for #{id}: vocals {}, melody {}, drums {}",
                     kit.vocals.is_some(),
@@ -3085,6 +3072,7 @@ fn regrid_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level::Outcome;
     use booth_cli::audio::encode::{write_file, Codec, EncodeOptions};
     use booth_cli::audio::Audio;
 
@@ -4191,6 +4179,34 @@ mod tests {
     }
 
     #[test]
+    fn a_kit_cut_again_is_the_new_one_and_not_the_normalized_copy_of_the_old() {
+        // Both are there under one name: the mp3 the separator just wrote,
+        // and the flac an earlier Normalize volume left. Looked for in the
+        // usual order, the flac hides the stems somebody just waited for.
+        let dir = scratch("cut-again");
+        let track = dir.join("Sirens.flac");
+        for name in ["Sirens-vocals.flac", "Sirens-vocals.mp3"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let stems_in = crate::config::StemsLocation {
+            in_: crate::config::StemsIn::Beside,
+            folder: dir.clone(),
+        };
+        let kit = just_rendered(&stems_in, &track, "mp3");
+        assert_eq!(kit.vocals, Some(dir.join("Sirens-vocals.mp3")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn levelable(path: &Path) -> crate::level::Levelable {
+        crate::level::Levelable {
+            id: 1,
+            path: path.to_path_buf(),
+            stems: Default::default(),
+            ours: None,
+        }
+    }
+
+    #[test]
     fn levelling_off_touches_nothing_and_still_reports_the_track() {
         // Reachable only by a stale press, so what matters is that it is inert
         // rather than that it never runs: the same bytes, and an update that
@@ -4202,15 +4218,18 @@ mod tests {
 
         let mut runner = Runner::start(
             Job::Normalize {
-                tracks: vec![Convertible { id: 1, path: quiet.clone() }],
+                tracks: vec![levelable(&quiet)],
                 how: crate::config::Normalize::Off,
+                target: -18.0,
             },
             Arc::new(|| {}),
         );
         runner.join();
 
         let updates = runner.drain();
-        assert!(updates.iter().any(|u| matches!(u, Update::Levelled { id: 1, to: None })));
+        assert!(updates
+            .iter()
+            .any(|u| matches!(u, Update::Levelled { id: 1, outcome: Outcome::Already })));
         assert!(!updates.iter().any(|u| matches!(u, Update::Failed { .. })));
         assert_eq!(std::fs::read(&quiet).unwrap(), was, "it rewrote the file anyway");
 
@@ -4229,8 +4248,9 @@ mod tests {
 
         let mut runner = Runner::start(
             Job::Normalize {
-                tracks: vec![Convertible { id: 1, path: quiet.clone() }],
+                tracks: vec![levelable(&quiet)],
                 how: crate::config::Normalize::Tags,
+                target: -18.0,
             },
             Arc::new(|| {}),
         );
@@ -4238,7 +4258,9 @@ mod tests {
 
         let updates = runner.drain();
         assert!(
-            updates.iter().any(|u| matches!(u, Update::Levelled { id: 1, to: None })),
+            updates
+                .iter()
+                .any(|u| matches!(u, Update::Levelled { id: 1, outcome: Outcome::Tagged })),
             "it reported a new file for a job that only writes tags"
         );
         assert!(!updates.iter().any(|u| matches!(u, Update::Failed { .. })), "it failed");
@@ -4279,8 +4301,9 @@ mod tests {
 
         let mut runner = Runner::start(
             Job::Normalize {
-                tracks: vec![Convertible { id: 1, path: quiet.clone() }],
+                tracks: vec![levelable(&quiet)],
                 how: crate::config::Normalize::Tags,
+                target: -18.0,
             },
             Arc::new(|| {}),
         );
@@ -4303,16 +4326,16 @@ mod tests {
     #[test]
     fn re_encoding_writes_a_new_file_at_the_target_and_leaves_the_old_one() {
         // The target is what a player hears, so the measurement has to land on
-        // it. The tolerance is the limiter's: a sine is the worst case for a
-        // ceiling of -1 dBTP, because its peak is its whole shape.
+        // it.
         let dir = scratch("level-reencode-job");
         let quiet = dir.join("quiet.wav");
         write_tone(&quiet, 440.0, 0.02);
 
         let mut runner = Runner::start(
             Job::Normalize {
-                tracks: vec![Convertible { id: 1, path: quiet.clone() }],
+                tracks: vec![levelable(&quiet)],
                 how: crate::config::Normalize::Reencode,
+                target: -18.0,
             },
             Arc::new(|| {}),
         );
@@ -4322,7 +4345,9 @@ mod tests {
         let to = updates
             .iter()
             .find_map(|u| match u {
-                Update::Levelled { id: 1, to: Some(to) } => Some(to.clone()),
+                Update::Levelled { id: 1, outcome: Outcome::Written(copies) } => {
+                    Some(copies.path.clone())
+                }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no levelled file was reported"));
@@ -4331,7 +4356,7 @@ mod tests {
 
         let levelled = booth_cli::loudness::measure(&decode_file(&to).unwrap()).unwrap();
         assert!(
-            (levelled.integrated_lufs - booth_cli::normalize::STREAMING_TARGET_LUFS).abs() < 1.5,
+            (levelled.integrated_lufs - -18.0).abs() < 0.2,
             "levelled to {:.2} LUFS, not the target",
             levelled.integrated_lufs
         );
