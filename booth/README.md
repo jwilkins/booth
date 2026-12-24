@@ -657,9 +657,10 @@ the rank in the inspector (`3/5 · 0.072`) and logged for every analysis. If a
 library comes out lopsided, that number is the evidence for moving them.
 
 Location is the whole path, shortened at `~`. When the column is too narrow it
-is trimmed from the **front**, so the file name is always the part that
-survives — a path clipped at the end is every file in a folder looking
-identical.
+is trimmed at the **end**, so the drive or folder a file came from is the part
+that survives; resting the pointer on the row shows all of it. A file that is
+not there has its location in **red**, and **Missing** in the sidebar lists every
+track like that.
 
 ## Colours
 
@@ -2054,6 +2055,13 @@ because there are no stars here and losing it entirely would be worse.
 Importing the same library twice changes nothing the second time.
 
 ## Missing tracks
+
+**Missing**, in the sidebar's collection section, lists the tracks whose file is
+not where the collection says, in the ordinary list, with where each was in red.
+It looks again about every half minute, sooner for the rows on screen, so a drive
+unplugged or put back changes it without being asked. It never holds a record
+that was only ever streamed, which is not a track in the collection yet; those
+are in the window below, which is also where files are found.
 
 **Missing files → Missing tracks…**, on the bar along the bottom, lists every track with no file on this
 computer, best rated first and then most played, because a library with two

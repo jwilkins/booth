@@ -221,12 +221,22 @@ fn drive_name(root: &std::path::Path, label: &str) -> String {
     }
 }
 
+/// The file of every track that is meant to have one of its own.
+fn files_of(tracks: &[Track]) -> impl Iterator<Item = &PathBuf> {
+    tracks
+        .iter()
+        .filter(|track| track.parent.is_none() && !track.path.as_os_str().is_empty())
+        .map(|track| &track.path)
+}
+
 /// Which of the fixed collection views is showing.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum View {
     All,
     Unprepared,
     Attention,
+    /// Tracks whose file is not where the collection says.
+    Missing,
     /// A playlist, by name.
     Playlist,
 }
@@ -424,6 +434,14 @@ pub struct App {
     /// nothing.
     /// Looks for player drives off this thread, once the window is up.
     drive_watch: Option<crate::watch::Watch>,
+    /// Looks for tracks whose file has gone, once the window is up.
+    gone_watch: Option<crate::gone::Watch>,
+    /// The files that were not there at the last look, or nothing before the
+    /// first one has finished.
+    gone: Option<std::collections::HashSet<PathBuf>>,
+    /// The tracks those files belong to, worked out when either changes
+    /// rather than by the sidebar on every frame.
+    gone_tracks: std::collections::HashSet<u32>,
     kept_drives: std::collections::HashMap<String, Seen>,
     /// Each drive's [`crate::history::stamp`] when its history was last read,
     /// so it is read again only once a player has written to it.
@@ -1510,6 +1528,9 @@ impl App {
             help: false,
             duplicates: None,
             checked: None,
+            gone_watch: None,
+            gone: None,
+            gone_tracks: std::collections::HashSet::new(),
             drive_watch: None,
             kept_drives: std::collections::HashMap::new(),
             history_read: std::collections::HashMap::new(),
@@ -1676,6 +1697,12 @@ impl App {
             match which.to_string_lossy().as_ref() {
                 "settings" => app.settings = true,
                 "performance" => app.performance = true,
+                "missing-view" => {
+                    let gone = files_of(&app.library.tracks).filter(|p| !p.exists());
+                    app.gone = Some(gone.cloned().collect());
+                    app.view = View::Missing;
+                    app.rebuild();
+                }
                 "find" => {
                     app.open_find();
                     if let Some(sheet) = &mut app.finding {
@@ -2156,6 +2183,7 @@ impl App {
     fn rebuild(&mut self) {
         let started = std::time::Instant::now();
         self.query = Query::parse(&self.text);
+        self.match_gone();
 
         let duplicates = self
             .query
@@ -2184,6 +2212,7 @@ impl App {
                 View::All => true,
                 View::Unprepared => track.unprepared(),
                 View::Attention => track.needs_attention().is_some(),
+                View::Missing => self.gone_tracks.contains(&track.id),
                 View::Playlist => self
                     .library
                     .playlists
@@ -3487,17 +3516,52 @@ impl App {
         });
     }
 
+    /// Keep **Missing** in the sidebar true: see [`crate::gone`].
+    fn look_for_gone(&mut self) {
+        let watch = self.gone_watch.get_or_insert_with(|| {
+            let watch = crate::gone::Watch::start();
+            watch.wake_with(self.wake.clone());
+            watch
+        });
+        let tracks = &self.library.tracks;
+        if let Some(gone) = watch.look(|| files_of(tracks).cloned().collect()) {
+            self.take_gone(gone);
+        }
+    }
+
+    /// The files that are not there, as of now.
+    fn take_gone(&mut self, gone: std::collections::HashSet<PathBuf>) {
+        if self.gone.as_ref() == Some(&gone) {
+            return;
+        }
+        crate::debug!("{} not where the collection says", plural(gone.len(), "file"));
+        self.gone = Some(gone);
+        match self.view {
+            View::Missing => self.rebuild(),
+            _ => self.match_gone(),
+        }
+    }
+
+    /// Which tracks the missing files belong to. By path, so a track that has
+    /// just been given another file is not still missing until the next look.
+    fn match_gone(&mut self) {
+        self.gone_tracks = match &self.gone {
+            Some(gone) if !gone.is_empty() => self
+                .library
+                .tracks
+                .iter()
+                .filter(|track| track.parent.is_none() && gone.contains(&track.path))
+                .map(|track| track.id)
+                .collect(),
+            _ => Default::default(),
+        };
+    }
+
     /// Ask, in the background, which tracks have no file, for the sheet that
     /// lists them: see [`Job::LookForFiles`]. The sheet opens, or is brought
     /// up to date, when the answer lands.
     fn look_for_files(&mut self, wanted_by: job::Looking) {
-        let paths = self
-            .library
-            .tracks
-            .iter()
-            .filter(|track| track.parent.is_none() && !track.path.as_os_str().is_empty())
-            .map(|track| track.path.clone())
-            .collect();
+        let paths = files_of(&self.library.tracks).cloned().collect();
         self.start(Job::LookForFiles { paths, wanted_by });
     }
 
@@ -6844,6 +6908,7 @@ impl App {
         self.keys(ctx);
         self.follow_playback(ctx);
         self.look_for_drives();
+        self.look_for_gone();
         lap.mark(Part::Collect);
 
         egui::TopBottomPanel::top("bar").frame(bar_frame()).show(ctx, |ui| self.command_bar(ui));
@@ -8054,9 +8119,14 @@ impl App {
         let unprepared = self.library.unprepared_count();
         let attention = self.library.attention_count();
 
-        self.view_row(ui, View::All, "All tracks", all, theme::dim());
-        self.view_row(ui, View::Unprepared, "Not analysed", unprepared, theme::dim());
-        self.view_row(ui, View::Attention, "Needs attention", attention, theme::alert());
+        self.view_row(ui, View::All, "All tracks", Some(all), theme::dim());
+        self.view_row(ui, View::Unprepared, "Not analysed", Some(unprepared), theme::dim());
+        self.view_row(ui, View::Attention, "Needs attention", Some(attention), theme::alert());
+        let missing = self.gone.as_ref().map(|_| self.gone_tracks.len());
+        self.view_row(ui, View::Missing, "Missing", missing, theme::alert()).on_hover_text(
+            "Tracks whose file is not where the collection says: moved, deleted, or on a \
+             drive that is not plugged in.",
+        );
         self.review_row_in_sidebar(ui);
 
         // Offered when there is either something to show or something to look
@@ -8386,32 +8456,35 @@ impl App {
         }
     }
 
+    /// One of the fixed views, with how many tracks are in it, or nothing
+    /// while that is still being found out.
     fn view_row(
         &mut self,
         ui: &mut Ui,
         view: View,
         name: &str,
-        count: usize,
+        count: Option<usize>,
         count_color: Color32,
-    ) {
+    ) -> egui::Response {
         let on = self.view == view;
         ui.horizontal(|ui| {
             let color = if on { theme::amber() } else { theme::text() };
-            if ui
-                .add(egui::Label::new(RichText::new(name).color(color)).sense(egui::Sense::click()))
-                .clicked()
-            {
+            let row = ui.add(
+                egui::Label::new(RichText::new(name).color(color)).sense(egui::Sense::click()),
+            );
+            if row.clicked() {
                 self.view = view;
                 self.reviewing = false;
                 self.rebuild();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let color = if count > 0 { count_color } else { theme::dim() };
-                ui.label(
-                    RichText::new(count.to_string()).font(theme::mono(theme::SMALL)).color(color),
-                );
+                let color = if count > Some(0) { count_color } else { theme::dim() };
+                let count = count.map_or("\u{2026}".to_string(), |count| count.to_string());
+                ui.label(RichText::new(count).font(theme::mono(theme::SMALL)).color(color));
             });
-        });
+            row
+        })
+        .inner
     }
 
     /// The list, and the prep editor underneath it.
@@ -8882,6 +8955,7 @@ impl App {
             .filter(|player| player.is_playing())
             .and_then(|player| player.loaded());
         let mut hit = None;
+        let mut doubted = false;
         for line in &self.rows[showing] {
             let Some(track) = line.track(&self.library) else { continue };
             // A stem's file is its record's, which has a row of its own.
@@ -8898,7 +8972,20 @@ impl App {
                 true => chosen.clone(),
                 false => vec![line.id],
             };
+            // The row's own answer where there is one, which is seconds old;
+            // the last look at everything for the frame or two before it, so
+            // that scrolling does not flash a missing file as found.
+            let file = rows::file_of(track);
+            let known = self.gone.as_ref().map(|gone| gone.contains(&file));
+            let fact = match file.as_os_str().is_empty() {
+                true => None,
+                false => self.probe.fact(&file, &self.config).map(|fact| !fact.exists),
+            };
+            if !line.indented() && fact.is_some() && known.is_some() && fact != known {
+                doubted = true;
+            }
             let menu = rows::Menu {
+                gone: fact.or(known).unwrap_or(false),
                 // Unknown for a frame or two, the first time a row is drawn;
                 // nothing is offered to be copied in until it is known.
                 in_library: self
@@ -8914,6 +9001,9 @@ impl App {
             if let Some(what) = drawn {
                 hit = Some((line.id, what));
             }
+        }
+        if let (true, Some(watch)) = (doubted, &mut self.gone_watch) {
+            watch.doubt();
         }
         if let Some((id, what)) = hit {
             // A right-click does not move the selection. The menu names the
@@ -8985,6 +9075,10 @@ impl App {
             ui.vertical_centered(|ui| {
                 let message = if self.library.tracks.is_empty() {
                     "Drop music here, or press ⌘K to search."
+                } else if self.view == View::Missing && self.gone.is_none() {
+                    "Looking for missing files…"
+                } else if self.view == View::Missing && self.gone_tracks.is_empty() {
+                    "No missing files."
                 } else {
                     "Nothing matches."
                 };
@@ -19260,6 +19354,74 @@ mod tests {
             harness.run();
             let sheet = harness.state().importing.clone().expect("the sheet opens");
             assert_eq!(sheet.bring(), Bring::EVERYTHING, "everything unless told otherwise");
+        }
+
+        /// The colours a stretch of text was painted in, wherever it was.
+        fn painted(shape: &egui::Shape, what: &str, into: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| painted(s, what, into)),
+                egui::Shape::Text(text) if text.galley.text() == what => {
+                    into.push(text.galley.job.sections[0].format.color)
+                }
+                _ => {}
+            }
+        }
+
+        #[test]
+        fn missing_in_the_sidebar_counts_and_lists_the_tracks_with_no_file() {
+            let mut app = app("missing-view");
+            let dir = app.library_path().parent().unwrap().to_path_buf();
+            let there = dir.join("there.flac");
+            std::fs::write(&there, b"the file").unwrap();
+            app.library.add(&there);
+            let gone = app.library.add(Path::new("/Volumes/polyclef02/Sirens.flac"));
+            app.rebuild();
+            let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.sidebar(ui), app);
+            harness.run();
+            harness.get_by_label("…");
+
+            let absent =
+                std::collections::HashSet::from([PathBuf::from("/Volumes/polyclef02/Sirens.flac")]);
+            harness.state_mut().take_gone(absent);
+            harness.get_by_label("Missing").click();
+            harness.run();
+            let app = harness.state_mut();
+            assert_eq!(app.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [gone]);
+
+            // Given a file, it leaves the list without waiting for a look.
+            app.library.get_mut(gone).unwrap().path = there;
+            app.rebuild();
+            assert!(app.rows.is_empty());
+        }
+
+        #[test]
+        fn a_missing_files_location_is_red_and_one_that_is_there_is_not() {
+            let mut app = app("missing-red");
+            let there = app.library_path().parent().unwrap().join("there.flac");
+            std::fs::write(&there, b"the file").unwrap();
+            app.library.add(&there);
+            app.library.add(Path::new("/Volumes/a/b.flac"));
+            for slot in &mut app.config.columns.columns {
+                slot.shown |= slot.column == rows::Column::Location;
+                if slot.column == rows::Column::Location {
+                    slot.width = 900.0;
+                }
+            }
+            app.rebuild();
+            let there = rows::location_of(&app.library.tracks[0]);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(2400.0, 600.0))
+                .build_ui_state(|ui, app: &mut App| app.browser(ui), app);
+            harness.run();
+            let colours = |what: &str| {
+                let mut found = Vec::new();
+                for clipped in &harness.output().shapes {
+                    painted(&clipped.shape, what, &mut found);
+                }
+                found
+            };
+            assert_eq!(colours("/Volumes/a/b.flac"), [theme::alert()]);
+            assert_eq!(colours(&there), [theme::dim()]);
         }
 
         #[test]
