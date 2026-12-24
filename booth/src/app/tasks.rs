@@ -46,7 +46,7 @@ pub(super) struct Working {
     /// counted as well. Said as it is rather than attributed answer by answer,
     /// which would mean every update carrying the job it came from for a line
     /// that is up for forty-five seconds.
-    pub began_with: (usize, usize, usize),
+    pub began_with: Tallies,
     /// The tracks it is rendering stems for, when it is a separation.
     pub separating: Vec<u32>,
     /// Whether it is a check of the collection, whose report is sorted when
@@ -78,10 +78,21 @@ pub(super) fn queue_name(queue: Queue) -> &'static str {
     crate::telemetry::queue_name(queue)
 }
 
+/// The counts a job is measured by, taken as it starts and as it ends.
+#[derive(Copy, Clone, Debug, Default)]
+pub(super) struct Tallies {
+    pub asked: usize,
+    pub hidden: usize,
+    pub applied: usize,
+    pub confirmed: usize,
+}
+
 /// What a job left behind, said once it ends.
 pub(super) struct Finished {
     pub name: &'static str,
     pub asked: usize,
+    /// Asked about, and under the minimum somebody set for being shown.
+    pub hidden: usize,
     pub applied: usize,
     /// Checked and found already right: nothing to apply or ask, but not
     /// nothing done.
@@ -98,6 +109,9 @@ impl Finished {
         }
         if self.asked > 0 {
             parts.push(format!("{} to review", self.asked));
+        }
+        if self.hidden > 0 {
+            parts.push(format!("{} too unsure to show", self.hidden));
         }
         if self.confirmed > 0 {
             parts.push(format!("{} already right", self.confirmed));
@@ -119,13 +133,23 @@ fn capitalised(name: &str) -> String {
 }
 
 impl App {
-    pub(super) fn job_ended(&mut self, name: &'static str, began_with: (usize, usize, usize)) {
-        let (asked, applied, confirmed) = began_with;
+    pub(super) fn tallies(&self) -> Tallies {
+        Tallies {
+            asked: self.review_count(),
+            hidden: self.hidden_count(),
+            applied: self.applied.len(),
+            confirmed: self.confirmed,
+        }
+    }
+
+    pub(super) fn job_ended(&mut self, name: &'static str, began_with: Tallies) {
+        let now = self.tallies();
         self.finished = Some(Finished {
             name,
-            asked: self.review_count().saturating_sub(asked),
-            applied: self.applied.len().saturating_sub(applied),
-            confirmed: self.confirmed.saturating_sub(confirmed),
+            asked: now.asked.saturating_sub(began_with.asked),
+            hidden: now.hidden.saturating_sub(began_with.hidden),
+            applied: now.applied.saturating_sub(began_with.applied),
+            confirmed: now.confirmed.saturating_sub(began_with.confirmed),
             at: std::time::Instant::now(),
         });
     }
@@ -265,8 +289,15 @@ mod tests {
     }
 
     fn said(asked: usize, applied: usize, confirmed: usize) -> String {
-        Finished { name: "identifying", asked, applied, confirmed, at: std::time::Instant::now() }
-            .sentence()
+        Finished {
+            name: "identifying",
+            asked,
+            hidden: 0,
+            applied,
+            confirmed,
+            at: std::time::Instant::now(),
+        }
+        .sentence()
     }
 
     #[test]

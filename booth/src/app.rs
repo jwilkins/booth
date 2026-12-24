@@ -512,6 +512,9 @@ pub struct App {
     review_edit: Option<inbox::ReviewEdit>,
     /// Where each kind's bulk-accept slider sits, for this session.
     review_cuts: std::collections::HashMap<crate::review::Kind, f32>,
+    /// How much of what was heard agrees with the words found for a track,
+    /// against a hash of both: see [`App::words_agree`].
+    words_agreed: std::cell::RefCell<std::collections::HashMap<u32, (u64, Option<f32>)>>,
     /// What the last job to end left behind. See `tasks.rs`.
     finished: Option<tasks::Finished>,
     /// A track's words, open for correcting. See [`App::words_sheet`].
@@ -1533,6 +1536,7 @@ impl App {
             review_focus: None,
             review_edit: None,
             review_cuts: std::collections::HashMap::new(),
+            words_agreed: Default::default(),
             finished: None,
             editing_words: None,
             editing_grid: false,
@@ -2737,7 +2741,7 @@ impl App {
             company: 0.0,
             progress: (0, 0),
             step: None,
-            began_with: (self.review_count(), self.applied.len(), self.confirmed),
+            began_with: self.tallies(),
             separating,
             verifies,
             reads_tags,
@@ -3029,6 +3033,10 @@ impl App {
                 policy
             }
             GenreDecision::Ask => {
+                // One that is hidden gives way, or a surer hearing would be
+                // dropped for a question nobody can see.
+                let min = self.config.genre_min.unwrap_or(0.0);
+                self.genre_questions.retain(|q| q.id != id || q.confidence >= min);
                 if !self.genre_questions.iter().any(|q| q.id == id) {
                     self.genre_questions.push(crate::identify::GenreQuestion {
                         id,
@@ -3523,7 +3531,6 @@ impl App {
         crate::info!("{} missing", plural(queue.len(), "track"));
         let mut sheet = self.missing.take().unwrap_or_default();
         sheet.queue = queue;
-        crate::missing::finds_first(&mut sheet.queue, &sheet.found);
         self.missing = Some(sheet);
     }
 
@@ -3593,7 +3600,15 @@ impl App {
     /// The missing tracks: what to plug in, what was found, and where to buy
     /// the rest.
     fn missing_sheet(&mut self, ctx: &egui::Context) {
-        let Some(sheet) = self.missing.clone() else { return };
+        let Some(mut sheet) = self.missing.clone() else { return };
+        // Taken out of what is drawn and left in what is kept, so everything
+        // below, the sure finds and the counts included, is about what can be
+        // seen, and lowering the minimum brings the rest straight back.
+        let hidden = self.hidden_finds();
+        sheet.found.retain(|_, c| self.shows(crate::review::Kind::Relink, Some(c.confidence)));
+        crate::missing::finds_first(&mut sheet.queue, &sheet.found);
+        let mut show_hidden = false;
+        let mut minimum_moved = false;
         let mut open = true;
         let idle = !self.running();
         let mut search = false;
@@ -3709,10 +3724,14 @@ impl App {
                         &format!(
                             "The last search looked through {} and found {}.",
                             plural(looked_at, "audio file"),
-                            plural(sheet.found.len(), "candidate")
+                            plural(sheet.found.len() + hidden, "candidate")
                         ),
                     );
                 }
+                if hidden > 0 || !sheet.found.is_empty() {
+                    minimum_moved = self.relink_minimum(ui);
+                }
+                show_hidden = self.hidden_note(ui, crate::review::Kind::Relink, hidden);
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for entry in sheet.queue.iter().take(MISSING_ROWS) {
@@ -3734,6 +3753,13 @@ impl App {
         if !open {
             self.missing = None;
             return;
+        }
+        if show_hidden {
+            self.set_minimum(crate::review::Kind::Relink, None);
+        } else if minimum_moved {
+            if let Err(e) = self.config.save(&self.config_path) {
+                self.note(format!("could not save the settings: {e:#}"), theme::alert());
+            }
         }
         if refresh {
             self.look_for_files(job::Looking::Missing);
@@ -5253,15 +5279,18 @@ impl App {
                                 sheet.found.insert(was, candidate);
                             }
                         }
-                        crate::missing::finds_first(&mut sheet.queue, &sheet.found);
                         let found = sheet.found.len();
                         let relinked = self.relink_confident();
-                        let said = format!(
+                        let mut said = format!(
                             "looked through {}: {} found, {} relinked without asking",
                             plural(looked_at, "audio file"),
                             found,
                             relinked
                         );
+                        let hidden = self.hidden_finds();
+                        if hidden > 0 {
+                            said.push_str(&format!(", {hidden} too unsure to show"));
+                        }
                         self.note(said, theme::go());
                     }
                 }
@@ -11235,6 +11264,9 @@ impl App {
                     candidate: found,
                     from_path: clash.then_some(from_path),
                 };
+                // As with a genre: a hidden match gives way to a new one.
+                let min = self.config.match_min.unwrap_or(0.0);
+                self.questions.retain(|q| q.id != id || q.candidate.score as f32 >= min);
                 if !self.questions.iter().any(|q| q.id == id) {
                     self.questions.push(question);
                 }
@@ -14306,6 +14338,23 @@ impl App {
                              replaced. Never over a name or genre you typed or chose, and a \
                              file's tags are only written as below. Nothing under 50% is \
                              offered at all.",
+                        )
+                        .color(theme::dim())
+                        .size(theme::SMALL),
+                    );
+
+                    ui.add_space(10.0);
+                    pane_label(ui, "Show for review");
+                    if self.minimum_settings(ui) {
+                        changed = true;
+                    }
+                    ui.label(
+                        RichText::new(
+                            "How sure something has to be before you are asked about it. \
+                             Anything less is hidden, not thrown away: To review and Missing \
+                             tracks say how many, and moving the slider back shows them. \
+                             Lyrics with nothing to compare them with are always shown. \
+                             Automatic approval never goes below these.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -19301,6 +19350,38 @@ mod tests {
             assert_eq!(app.applied.len(), 1, "what a threshold did is written down");
             assert_eq!(app.applied[0].kind, crate::review::Kind::Relink);
             assert_eq!(app.applied[0].was, "/old/Sirens.flac");
+        }
+
+        #[test]
+        fn a_find_under_the_minimum_is_counted_in_missing_tracks_and_not_listed_until_asked_for() {
+            let (mut app, dir, _, finds) = found_twice("find-missing-hidden");
+            app.config.relink_min = Some(0.5);
+            app.found_in(&dir, finds, Vec::new(), 3);
+            assert_eq!(app.missing.as_ref().unwrap().found.len(), 2, "hidden is not dropped");
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.missing_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("Missing files: 1 below 50% hidden.");
+            harness.get_by_label_contains("99% sure");
+            assert!(harness.query_by_label_contains("20% sure").is_none());
+
+            harness.get_by_label("Show them").click();
+            harness.run();
+            harness.run();
+            harness.get_by_label_contains("20% sure");
+            assert_eq!(harness.state().config.relink_min, None);
+        }
+
+        #[test]
+        fn a_search_whose_every_find_is_hidden_still_opens_to_say_so() {
+            let (mut app, dir, _, mut finds) = found_twice("find-missing-all-hidden");
+            finds.remove(0);
+            app.config.relink_min = Some(0.5);
+            app.found_in(&dir, finds, Vec::new(), 3);
+            assert!(app.missing.is_some());
+            assert_eq!(app.hidden_finds(), 1);
         }
 
         /// Two tracks gone from `/old`, and a find for each: one 99% sure,
