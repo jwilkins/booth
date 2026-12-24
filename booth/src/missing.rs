@@ -581,6 +581,9 @@ pub enum Tags {
 pub struct Evidence {
     /// The file name is the one the track's file had.
     pub same_name: bool,
+    /// The name is the same but for its format: `Sirens.mp3` for
+    /// `Sirens.flac`, which is what converting a file leaves.
+    pub same_stem: bool,
     /// The file name has the artist and the title in it, however spelt.
     pub words_in_name: bool,
     pub size: Size,
@@ -622,6 +625,8 @@ pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
     let name = simplify(&file_name);
     let (title, artist) = (simplify(&entry.title), simplify(&entry.artist));
     let (like_title, like_artist) = (Name::new(&entry.title), Name::new(&entry.artist));
+    let same_stem = !same_name
+        && stem(was).is_some_and(|ours| stem(&file.path).is_some_and(|theirs| ours == theirs));
     let words_in_name = !title.is_empty() && !artist.is_empty() && {
         let words = fuzzy::words(&file_name);
         (name.contains(&title) || like_title.within(&words))
@@ -672,6 +677,7 @@ pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
         lower(was.extension()).is_some_and(|e| Some(e) == lower(file.path.extension()));
     Evidence {
         same_name,
+        same_stem,
         words_in_name,
         size,
         length,
@@ -681,6 +687,15 @@ pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
         folders,
         same_extension,
     }
+}
+
+/// A file's name without its format, where it says anything: `01` and
+/// `Track 01` are on every record there is, and with the format gone too there
+/// is nothing left to tell them apart by.
+fn stem(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().to_lowercase();
+    let says = |word: &String| word != "track" && word.chars().any(char::is_alphabetic);
+    fuzzy::words(&stem).iter().any(says).then_some(stem)
 }
 
 /// Whether a name is what a program writes when it has none. Files with nothing
@@ -702,16 +717,48 @@ fn placeholder(name: &str) -> bool {
 /// How likely the evidence makes it that a file is the track's, 0 to 1, and
 /// the reasons in a line.
 ///
-/// Each piece of evidence adds to or takes from the log-odds, starting from a
-/// prior of about one in eight: a file that turned up with nothing for it but
-/// being an audio file somewhere looked is rarely the one. The weights are
-/// reasoned, not measured, and are set so that the cases the old rule called
-/// sure (name and size) land above 99%, a file whose audio hashes the same
-/// lands above 99% whatever it is called and whatever its tags now say, and a
-/// name with the right words in it and nothing else stays about one in three.
-/// The points for the length, for a name spelt another way and for a size that
-/// is near but not the same are Jonathan's.
+/// Each piece of evidence adds to or takes from the log-odds, in [`score`]. A
+/// file that is another encoding of the track, or has not been shown not to
+/// be, then stops at [`CONVERTED`].
 pub fn weigh(e: &Evidence) -> (f32, String) {
+    let (odds, why) = score(e);
+    (chance(e, odds), why)
+}
+
+/// The most a file that is not the same encoding comes to, in log-odds: 92%.
+///
+/// Measured with `--measure-find` on a library of 1,960 tracks asked about,
+/// once with every file converted and once with every file gone. Of the finds
+/// this stops, 96 to 98% were the right record. It is held under that, and
+/// under where auto-relinking starts, because a track deleted and a track
+/// converted leave the same evidence behind when another copy of the record is
+/// there, and because the cues were set on other audio: which of those it is,
+/// is for a person to say.
+const CONVERTED: f32 = 2.5;
+
+fn chance(e: &Evidence, odds: f32) -> f32 {
+    let another = e.same_audio == Some(false)
+        || !e.same_extension
+        || matches!(e.size, Size::Close | Size::Different);
+    let same = e.same_audio == Some(true) || e.size == Size::Same;
+    let odds = if another && !same { odds.min(CONVERTED) } else { odds };
+    1.0 / (1.0 + (-odds).exp())
+}
+
+/// The log-odds the evidence comes to, and the reasons in a line. What files
+/// are ranked by: two that both stop at [`CONVERTED`] are not equally likely.
+///
+/// It starts from a prior of about one in eight: a file that turned up with
+/// nothing for it but being an audio file somewhere looked is rarely the one.
+/// The weights are set so that name and size land above 99%, a file whose audio
+/// hashes the same lands above 99% whatever it is called and whatever its tags
+/// now say, and a name with the right words in it and nothing else stays about
+/// one in three. The points for the length, for a name spelt another way and
+/// for a size that is near but not the same are Jonathan's. Those for a file in
+/// another format were measured: scored as though a converted file ought to
+/// have kept its size, they said 14 to 31% of finds that were right 96 times in
+/// a hundred.
+fn score(e: &Evidence) -> (f32, String) {
     let mut odds: f32 = -2.0;
     let mut why: Vec<&str> = Vec::new();
     match e.same_audio {
@@ -732,6 +779,9 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
     if e.same_name {
         odds += 2.5;
         why.push("the same name");
+    } else if e.same_stem {
+        odds += 2.5;
+        why.push("the same name in another format");
     } else if e.words_in_name {
         odds += 1.0;
         why.push("artist and title in the name");
@@ -750,7 +800,11 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
             why.push("nearly the same size");
         }
         Size::Different => {
-            odds -= 1.5;
+            // Every converted file is another size, so in another format it
+            // says nothing against it.
+            if e.same_extension {
+                odds -= 1.5;
+            }
             why.push("another size");
         }
         Size::Unknown => {}
@@ -801,22 +855,21 @@ pub fn weigh(e: &Evidence) -> (f32, String) {
         why.push(if e.folders > 1 { "the same two folders" } else { "the same folder" });
     }
     odds += if e.same_extension { 0.3 } else { -0.3 };
-    if !e.same_extension {
+    if !e.same_extension && !e.same_stem {
         why.push("another format");
     }
     // A size, or a size and a length, is a number that other records share by
     // chance in a large enough collection. With no name to go with it and no
     // audio compared, it is worth showing and no more than that.
-    let named = e.same_name || e.any_name || e.tags == Tags::TitleOnly;
+    let named = e.same_name || e.same_stem || e.any_name || e.tags == Tags::TitleOnly;
     if !named && e.same_audio != Some(true) {
         odds = odds.min(0.0);
     }
-    let confidence = 1.0 / (1.0 + (-odds).exp());
     let why = match why.is_empty() {
         true => "nothing but where it is".to_string(),
         false => why.join(", "),
     };
-    (confidence, why)
+    (odds, why)
 }
 
 /// What reading a found file said, kept beside its candidate so that the
@@ -904,7 +957,11 @@ pub fn search(
 ) -> Option<Vec<(Candidate, Seen)>> {
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut by_stem: HashMap<String, Vec<usize>> = HashMap::new();
     for (at, file) in files.iter().enumerate() {
+        if let Some(stem) = stem(&file.path) {
+            by_stem.entry(stem).or_default().push(at);
+        }
         if let Some(name) = file.path.file_name() {
             by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push(at);
         }
@@ -912,17 +969,18 @@ pub fn search(
     }
     // The name and the size the track had: as good as the same file, and
     // nothing else need be looked at.
+    // A cloud copy carries the name of the file it was uploaded from; a
+    // stream's address is no file name at all.
+    let named_by = |entry: &Missing| match entry.original.is_empty() {
+        false => PathBuf::from(&entry.original),
+        true if matches!(entry.whereabouts, Whereabouts::Streaming { .. }) => PathBuf::new(),
+        true => PathBuf::from(&entry.was),
+    };
     let named: Vec<&[usize]> = queue
         .iter()
         .map(|entry| {
-            // A cloud copy carries the name of the file it was uploaded from;
-            // a stream's address is no file name at all.
-            let named_by = match entry.original.is_empty() {
-                false => entry.original.as_str(),
-                true if matches!(entry.whereabouts, Whereabouts::Streaming { .. }) => "",
-                true => entry.was.as_str(),
-            };
-            let name = Path::new(named_by).file_name().map(|n| n.to_string_lossy().to_lowercase());
+            let named_by = named_by(entry);
+            let name = named_by.file_name().map(|n| n.to_string_lossy().to_lowercase());
             name.and_then(|n| by_name.get(&n)).map_or(&[][..], Vec::as_slice)
         })
         .collect();
@@ -976,6 +1034,10 @@ pub fn search(
         let mut leads: BTreeSet<usize> = sure[at].iter().copied().collect();
         if !settled {
             leads.extend(named[at]);
+            // Converted since. It may have no tags, and be named for nothing
+            // that the track is, so this is all there is to find it by.
+            leads
+                .extend(stem(&named_by(entry)).and_then(|s| by_stem.get(&s)).into_iter().flatten());
             leads.extend(&spelt[at]);
             leads.extend(index.by_names(entry));
         }
@@ -1011,15 +1073,16 @@ struct Lead {
     named: bool,
     hash: Option<String>,
     evidence: Evidence,
-    confidence: f32,
+    /// What it scored, which ranks it: see [`score`].
+    odds: f32,
     why: String,
 }
 
 impl Lead {
     fn new(entry: &Missing, at: usize, named: bool, files: &[OnDisk], opened: &[Opened]) -> Self {
         let evidence = evidence_of(entry, &files[at], &opened[at], None);
-        let (confidence, why) = weigh(&evidence);
-        Self { at, named, hash: None, evidence, confidence, why }
+        let (odds, why) = score(&evidence);
+        Self { at, named, hash: None, evidence, odds, why }
     }
 
     /// Whether there is enough here to show anybody. A file picked for a name
@@ -1071,7 +1134,7 @@ fn best(
 ) -> Option<(Candidate, Seen)> {
     // Surest first, and in the order they were found where it is a draw.
     let sort = |leads: &mut Vec<Lead>| {
-        leads.sort_by(|a, b| b.confidence.total_cmp(&a.confidence).then(a.at.cmp(&b.at)))
+        leads.sort_by(|a, b| b.odds.total_cmp(&a.odds).then(a.at.cmp(&b.at)))
     };
     sort(&mut leads);
     if !settled && !entry.audio_hash.is_empty() {
@@ -1082,7 +1145,7 @@ fn best(
             let Some(lead) = leads.iter_mut().find(|lead| lead.at == at) else { continue };
             lead.hash = hash(at);
             lead.evidence = evidence_of(entry, &files[at], &opened[at], lead.hash.as_deref());
-            (lead.confidence, lead.why) = weigh(&lead.evidence);
+            (lead.odds, lead.why) = score(&lead.evidence);
             // Nothing says more than this, so the rest need not be read.
             if lead.evidence.same_audio == Some(true) {
                 break;
@@ -1101,13 +1164,13 @@ fn best(
     };
     let rival = leads[1..]
         .iter()
-        .take_while(|lead| odds(first.confidence) - odds(lead.confidence) < CLEAR_BY)
+        .take_while(|lead| first.odds - lead.odds < CLEAR_BY)
         .find(|lead| !copies(first, lead));
     let candidate = Candidate {
         gap: entry.gap,
         path: files[first.at].path.clone(),
         sure: settled,
-        confidence: first.confidence,
+        confidence: chance(&first.evidence, first.odds),
         why: first.why.clone(),
         doubt: rival.map(|lead| Doubt::File(files[lead.at].path.clone())),
     };
@@ -1264,9 +1327,10 @@ pub fn report(entry: &Missing, candidate: &Candidate, seen: &Seen) -> String {
     let weighed = match &seen.evidence {
         None => "not weighed".to_string(),
         Some(e) => format!(
-            "same name {}, artist and title in name {}, size {:?}, length {:?}, a name agrees {}, \
+            "same name {}, same but for format {}, artist and title in name {}, size {:?}, length {:?}, a name agrees {}, \
              same audio {}, tags {:?}, folders in common {}, same format {}",
             yes(e.same_name),
+            yes(e.same_stem),
             yes(e.words_in_name),
             e.size,
             e.length,
@@ -1976,6 +2040,70 @@ mod tests {
         assert!(renamed > 0.99, "{renamed}");
         let other = sure_of(&entry, "/Volumes/X/Sirens.flac", 60_000_000, None, Some("def"));
         assert!(other < 0.5, "the right name and another rip: {other}");
+    }
+
+    #[test]
+    fn a_converted_file_scores_as_well_as_it_was_measured_and_is_never_relinked_unasked() {
+        let mut entry = gone("/old/A1 Rip.flac", "Peverelist", "Sirens", 30_000_000, "abc");
+        entry.duration_secs = 372.0;
+        let sure = |path: &str, tags, secs| {
+            let file = OnDisk { path: path.into(), bytes: 9_000_000 };
+            weigh(&evidence(&entry, &file, &Read { tags, secs, ..Read::default() })).0
+        };
+        let tags = Some(("Peverelist", "Sirens"));
+        let unmeasured = sure("/x/A1 Rip.mp3", tags, None);
+        assert!((0.89..0.95).contains(&unmeasured), "right 96 times in 100: {unmeasured}");
+        let all = sure("/x/Peverelist/A1 Rip.mp3", tags, Some(372.0));
+        assert!((0.9..0.95).contains(&all), "everything agrees but the encoding: {all}");
+        assert!(sure("/x/A1 Rip.mp3", None, None) > 0.5, "its name and nothing against it");
+        assert!(sure("/x/A1 Rip.mp3", Some(("Batu", "Marius")), Some(200.0)) < 0.2);
+    }
+
+    #[test]
+    fn audio_known_to_be_another_encoding_is_never_relinked_unasked_whatever_else_agrees() {
+        let entry = gone("/old/P/J/Sirens.flac", "Peverelist", "Sirens", 30_000_000, "abc");
+        let sure = |audio| {
+            let tags = Some(("Peverelist", "Sirens"));
+            sure_of(&entry, "/x/P/J/Sirens.flac", 30_001_200, tags, audio)
+        };
+        assert!(sure(None) > 0.99);
+        assert!(sure(Some("def")) < 0.95);
+    }
+
+    #[test]
+    fn a_converted_file_with_no_tags_is_found_by_its_name_and_a_track_number_is_no_name() {
+        let queue = [
+            gone("/old/A1 Rip.flac", "Peverelist", "Sirens", 30, ""),
+            Missing { gap: Gap::Track(2), ..gone("/old/Track 01.flac", "Batu", "Marius", 30, "") },
+        ];
+        let files = [
+            OnDisk { path: "/x/A1 Rip.mp3".into(), bytes: 9 },
+            OnDisk { path: "/x/Track 01.mp3".into(), bytes: 9 },
+        ];
+        let found = match_up(&queue, &files);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, files[0].path);
+        assert!(found[0].why.contains("the same name in another format"), "{}", found[0].why);
+    }
+
+    #[test]
+    fn of_two_converted_files_the_likelier_is_offered_without_doubt() {
+        let mut entry = gone("/old/Sirens.flac", "Peverelist", "Sirens", 30_000_000, "");
+        entry.duration_secs = 372.0;
+        let files = [
+            OnDisk { path: "/x/a/Sirens.mp3".into(), bytes: 9 },
+            OnDisk { path: "/x/b/Sirens.mp3".into(), bytes: 8 },
+        ];
+        // The first agrees on its tags alone, which with the name is all but
+        // enough to reach the most either can come to.
+        let open = |path: &Path| {
+            let secs = if path.starts_with("/x/b") { 372.0 } else { 0.0 };
+            tagged("Peverelist", "Sirens", secs, 0)
+        };
+        let reader = Reader { open: &open, hash: &|_| None, stop: &|| false, progress: &|_, _| {} };
+        let found = search(&[entry], &files, &reader).unwrap();
+        assert_eq!(found[0].0.path, files[1].path);
+        assert_eq!(found[0].0.doubt, None);
     }
 
     #[test]
