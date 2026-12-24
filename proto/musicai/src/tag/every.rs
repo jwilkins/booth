@@ -258,10 +258,20 @@ pub fn label(key: &str) -> Option<&'static str> {
         ("APIC" | "PICTURE" | "COVR" | "METADATA_BLOCK_PICTURE", _) => "Picture",
         ("POPM", _) => "Rating",
         (_, Some("CATALOGNUMBER")) | ("CATALOGNUMBER", _) => "Catalogue number",
+        (_, Some("ACOUSTID FINGERPRINT")) | ("ACOUSTID_FINGERPRINT", _) => "AcoustID fingerprint",
         _ if upper.starts_with("COMM:") => "Comment",
         _ if upper.starts_with("USLT:") => "Lyrics",
         _ => return None,
     })
+}
+
+/// Whether a key holds an AcoustID fingerprint, however the format spells it:
+/// `ACOUSTID_FINGERPRINT` in a FLAC, `Acoustid Fingerprint` as an MP3's user
+/// frame or an M4A's freeform atom, which are the names Picard writes. It is
+/// thousands of characters for a program to compare and nobody to read, so
+/// whatever shows tags has to treat it apart. `ACOUSTID_ID` is not one.
+pub fn is_fingerprint(key: &str) -> bool {
+    label(key) == Some("AcoustID fingerprint")
 }
 
 fn kilobytes(bytes: usize) -> String {
@@ -870,5 +880,14 @@ mod tests {
         assert_eq!(label("----:com.apple.iTunes:LABEL"), Some("Label"));
         assert_eq!(label("COMM:eng:"), Some("Comment"));
         assert_eq!(label("MUSICBRAINZ_TRACKID"), None);
+    }
+
+    #[test]
+    fn a_fingerprint_is_known_in_every_format_and_the_acoustid_id_is_not_one() {
+        assert!(is_fingerprint("ACOUSTID_FINGERPRINT"));
+        assert!(is_fingerprint("TXXX:Acoustid Fingerprint"));
+        assert!(is_fingerprint("----:com.apple.iTunes:Acoustid Fingerprint"));
+        assert!(!is_fingerprint("ACOUSTID_ID"));
+        assert!(!is_fingerprint("TXXX:Acoustid Id"));
     }
 }
