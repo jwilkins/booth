@@ -104,6 +104,12 @@ question after the rest rather than dropping it. Up and down move between
 questions, Return gives the answer in amber, K keeps what is there and L puts
 it off.
 
+**Space, or the play button on a question, plays its track**, so a match can be
+heard before it is answered. Where none of the answers is right, **Edit…**
+opens the title, artist, album, year and genre to be typed. Saving answers a
+match, naming or genre question with what was typed, and a typed name reaches
+the file only as **Write tags to files** says.
+
 Every question says where a yes lands — the collection only, or the file's
 tags, a lyric file beside it, or the file's name — because "will this touch my
 files?" is the thing a careful person wants to know first.
@@ -156,7 +162,10 @@ editor.
 | `format:mp3 bitrate:<256` | files that will not survive the booth |
 | `energy:>3` | the loud end of a crate |
 | `dupes:title+artist` | duplicate groups to merge |
-| `peverelist` | a bare word searches artist, title and album |
+| `peverelist` | a bare word searches artist, title, album, genre and remixer |
+| `artist:peverelist` | only the artist; `title:` and `album:` likewise |
+| `genre:"tech house"` | only the genre; quotes hold several words together |
+| `remixer:batu` | the remixer tag, or `(Batu Remix)` in the title |
 
 Terms are combined with and. A leading `-` excludes. A term that does not parse
 matches **nothing** and is struck through in red, rather than being ignored —
@@ -359,6 +368,17 @@ snapped on the way in — hot cues to the beat, the memory cue to the bar, becau
 starting a track mid-bar is a different mistake from starting it four
 milliseconds early. A track with no grid can still be marked up: the cue is what
 you are sure of.
+
+**A hot cue can be a loop**, and its button reads `G↻`. Pressing it plays the
+loop over and over, as a CDJ does, until **L** or the **↻** on the transport
+leaves it; either one goes back in. A jump to somewhere outside the loop leaves
+it too. Right-click a hot cue to make it a loop of 1, 2, 4 or 8 bars, counted on
+the grid, or to take the loop off. It goes on the drive as a loop.
+
+**4 and 8, on the transport, start a loop of that many beats** at the beat
+nearest the deck. In a loop, 4 halves it and 8 doubles it, whichever button
+started it. The loop that is running is shaded on the waveform. Starting one
+needs a grid; halving and doubling do not.
 
 **A cue is taken hold of by the end it hangs from**: a hot cue from the top
 third of the waveform, a memory cue from the bottom third, and in the middle
@@ -1296,7 +1316,7 @@ button to two bars after — that button keeps its letter and says the line, and
 the line's other airings are markers. It used to be that D gave way to the hook
 three seconds after it and was left empty, and the hook took A as well: two
 buttons, or one and a gap, for one place in the record. A, C and the line role
-in E to H then take the lines in order of how often each comes round, skipping
+in E and F then take the lines in order of how often each comes round, skipping
 the ones B and D have: see the letters below.
 
 Around them go **where the singing starts** and **the start of every phrase** the
@@ -1307,7 +1327,7 @@ drop is on one record reaches for the same pad on the next, so the first four
 letters are kept for four things a DJ remixing live reaches for. B and D are
 left empty on a record that has none of it rather than given to something else,
 which would put the hand on the wrong moment. A and C, the two lines, are
-filled from E to H's roles on a record without the lines for them — see below:
+filled from E and F's roles on a record without the lines for them — see below:
 
 - **A, the hook**, sung outside a drop — the line the room sings, where the
   least is playing under it, so that it can be laid over another record. The
@@ -1330,7 +1350,7 @@ filled from E to H's roles on a record without the lines for them — see below:
   again, sung in a drop, which put one line under two of the four.
 
 **A or C with no line for it takes a build, then an instrumental stretch.** On
-a record with no line left for A or C, the first two of E to H's roles that are
+a record with no line left for A or C, the first two of E and F's roles that are
 not lines stand in, A first: a build before a drop, then an instrumental
 stretch of eight bars or more. Each fills one letter at most, so a record with
 a build and no stretch has the build on A and C empty; a record with one line
@@ -1348,7 +1368,14 @@ asked, and lost (docs/cue-rules.md 11.19).
   breakdown that is louder than its average, and one with no breakdown the drop
   with the most energy in it.
 
-E to H are the rest, in time order, filled by what a set needs next: a build
+**A stays off the start of the record** unless its line sings the title and is
+sung nowhere else. A line sung again later has A on the later airing.
+
+**G and H are loops**, two bars long: H on the first two bars of the record's
+last phrase, G on the phrase before it. Where the record ends on an outro, both
+move back a phrase. A record with one phrase has H and leaves G empty.
+
+E and F are the rest, in time order, filled by what a set needs next: a build
 before a drop, to ride into it; an instrumental stretch of eight bars or more,
 to lay another record's vocal over; and the next most repeated line no other
 button has. A role nothing on the record fills is skipped, whatever buttons the
@@ -1358,7 +1385,7 @@ The way in and the way out, which used to be roles of their own, are in that
 worth order now rather than ahead of it: with the main drop and break on B and
 D, the intro and outro were the buttons least reached for. An instrumental,
 with no hook, gives A and C to a build and a stretch where it has them, and E
-to H to its other sections.
+and F to its other sections.
 
 **The main drop and the main break are found by how much each bar plays**, not
 by what the arrangement analysis called its sections. The arrangement can miss
@@ -1961,11 +1988,12 @@ of pointing at the file. The Settings field and `REKORDBOX_KEY` are there for
 the day AlphaTheta changes the key; the constant is `BUNDLED_KEY` in
 `proto/musicai/src/rekordbox/mod.rs`, and blanking it builds a program that asks for one.
 
-Where rekordbox is installed, **Add music** becomes a menu with **Import from
-rekordbox…** in it. Booth looks for the library the way rekordbox does: the
+**Add music** is a menu: **Folders…**, **Files…** for single files without the
+rest of their folder, and, where rekordbox is installed, **Import from
+rekordbox…**. Booth looks for the library the way rekordbox does: the
 `db-path` its agent writes in `rekordboxAgent/storage/options.json`, then
 `~/Library/Pioneer/rekordbox/master.db` (or `%APPDATA%\Pioneer\rekordbox` on
-Windows). Where there is none, the button is the plain button it always was.
+Windows). Where there is none, the item is left out.
 Settings → **Import a rekordbox library** does the same for a `master.db`
 somewhere else.
 
@@ -2516,8 +2544,9 @@ which is why a record called *Dropbox EP* is a record.
 
 `⌘,` opens it, as in everything else on the machine. What is in it, roughly in
 the order it appears: the library folder and what to do about music from
-elsewhere; whether and how loud to normalize; stem quality and where kits go; which generation of player the drives
-have to work on; how long hover help waits; the colour scheme; how a track's
+elsewhere; whether and how loud to normalize; stem quality and where kits go; the
+rules the hot cues are chosen by; which generation of player the drives have to
+work on; how long hover help waits; the colour scheme; how a track's
 length reads; the AcoustID key and how sure a lookup has to be before it is
 applied without asking; the rekordbox and OneLibrary keys; whether a copy is
 kept of every drive; and what **REC** records from, and where it puts it.
@@ -2759,7 +2788,8 @@ BOOTH_RECORD_INPUT="DJM-900NXS2" BOOTH_RECORD_PAIR=3 \
   tempos genres are played at, and it is as wrong there as it is about the
   genre, or as the table is about the record. A genre the
   file's own tag carries is read in and defended — a disagreement is asked
-  about rather than settled — but there is no way yet to type one in by hand.
+  about rather than settled. One can be typed in from a question in **To
+  review**, and a typed one is asked about before a later hearing replaces it.
 - Key detection is right about 37% of the time on a real library, and confuses
   a key with its relative major or minor about 18% of the time. It is shown with
   its confidence for that reason.

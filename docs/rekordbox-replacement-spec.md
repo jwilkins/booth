@@ -499,7 +499,7 @@ question comes to mind is not something a grammar should have an opinion about.
 **A saved query is a smart playlist** — there is no second concept and no separate
 editor, and it has no 1,000-track ceiling.
 
-The grammar is documented in the window itself, under **Search help** beside the query bar, and
+The grammar is documented in the window itself, under **Search help** beside the search bar, and
 that help is a table in `booth/src/query.rs` that a test parses every example of. Help
 that has drifted from the parser is worse than none, because it is believed.
 
@@ -869,7 +869,7 @@ an older one: nothing before the CDJ-3000 has been tried.
 | Checking the collection (LIB-6a) | Done for everything a container answers without being decoded. Length, sample rate and channel count are not checked — that means decoding, which is what analysing already does. |
 | Duplicate detection (LIB-6) | Done by hash — the file's, and the audio's with tags skipped — folding what only a copy knows into the one kept, and asking only where two copies disagree. |
 | The library and query language (LIB-1..5) | Done, and saved queries are smart playlists with no cap — but the store is a JSON document, where LIB-1 asks for SQLite under a published schema. It is readable without this program either way; the swap is still owed. |
-| The window (§6) | One window, query bar, browser, prep editor, dock. Built. |
+| The window (§6) | One window, search bar, browser, prep editor, dock. Built. |
 | Preparation — cues, tags, ratings, bulk and per-track (PREP-1..5) | Done, bar user-chosen cue colours. |
 | Preview deck (PREP-6) | One deck, not two. Enough to audition and set cues. Hot loops play as loops: a hot cue that is a saved loop (G and H on every record, or any loop a player saved) holds the deck in it until **L** or the transport's loop button leaves it, and the same goes back in. A hot cue's right-click menu makes it a loop of 1, 2, 4 or 8 bars on the grid, or a plain cue again. Two transport buttons, **4** and **8** (asked for by the owner on 2026-12-19), start a loop that many beats long at the nearest beat; in a loop, 4 halves it and 8 doubles it. The running loop is shaded on the waveform. No pitch, key-lock, or the beat jumps in Next item 4. |
 | Stems, rendered and playable (STEM-1..3, 7, 8, 11, 12) | Done: three rows a track, folded under it in the window and on the drive, each inheriting the parent's analysis and sorted under it in the exported playlist, from demucs or a RoFormer. Quality scoring (STEM-6) and the drive's loudness pass (STEM-4, STEM-5) are not. |
@@ -966,7 +966,7 @@ a real library takes — including that plain SQLite cannot read them and that a
 is refused.
 
 **`booth/`** — §6's interface, as its own program rather than a mode of the batch tool.
-One window: the query bar across the top, the collection down the left, the browser with
+One window: the search bar across the top, the collection down the left, the browser with
 the prep editor beneath it rather than in place of it, and the dock along the bottom.
 
 - **`query.rs`** — the language of §6.2. One parse produces both the terms that filter and
