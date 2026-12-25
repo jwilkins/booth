@@ -64,6 +64,12 @@
 //! gave two lines, neither in place. The weights came to 640 MB for the
 //! RoFormer and 340 MB for `htdemucs_ft`. The ignored test `roformer_backend`
 //! is the measurement.
+//!
+//! And through the `mlx-audio-separator` 0.1.20 in Booth.app, on GitHub's
+//! macOS 15 runner, a voice from `say` over a synthetic band: 11 seconds of
+//! record in 33 seconds once the models were down, and a vocal stem that
+//! correlates with the voice at 1.000 while the other two do not at all.
+//! `scripts/check-separators.sh` is that measurement.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

@@ -153,7 +153,7 @@ fi
 #
 # A Python with PyTorch, demucs and mlx-audio-separator, for Apple silicon: see
 # scripts/bundle-demucs.sh for why not Intel, and for what is pinned. About
-# 380 MB in the bundle and a hundred in the disk image, against a separation
+# 670 MB in the bundle and 170 in the disk image, against a separation
 # that otherwise starts with a Python install. Not fatal, for the reason the
 # recogniser is not.
 echo "==> building the separators"
