@@ -54,6 +54,9 @@ with a free key.
   on the next record. E and F are what a set needs next, and G and H are two-bar loops on the last
   two phrases. The rules can be changed in Settings, or written there in plain English, and a cue
   you set yourself stays when the track is cued again.
+- **Keeps what a track had before.** Each time a track's grid, hot cues, memory cues or phrases
+  change, the way they were is kept, and any of the four can be put back from **Restore grid, cues
+  or phrases…**.
 - **Writes drives a player will open.** Both on-drive databases from one collection, so they
   cannot disagree about what is on the stick, with everything read back and checked afterwards.
   Every generation's analysis files go on — `.DAT`, `.EXT` and `.2EX` — so one stick works from

@@ -738,6 +738,8 @@ pub enum Action {
     QuickCue,
     /// Cue from when each word is heard sung. docs/cue-rules.md 1.2.
     PreciseCue,
+    /// Go back to a grid, cues or phrases the track had before.
+    Restore,
     CopyIn,
     Reveal,
     /// Take it out of the playlist being shown, leaving it in the collection.
@@ -755,6 +757,8 @@ pub enum Action {
 pub const QUICK_CUES: &str = "Cue from lyrics";
 /// See [`QUICK_CUES`].
 pub const PRECISE_CUES: &str = "Cue from vocals";
+/// Opens a track's earlier grids, cues and phrases, under one name in both places too.
+pub const RESTORE: &str = "Restore grid, cues or phrases\u{2026}";
 
 impl Action {
     /// What the menu item says, given what the track already has.
@@ -777,6 +781,7 @@ impl Action {
             Action::Separate => "Make stems",
             Action::QuickCue => QUICK_CUES,
             Action::PreciseCue => PRECISE_CUES,
+            Action::Restore => RESTORE,
             Action::AddTo(_) | Action::AddToNew => "Add to playlist",
             Action::CopyIn => "Copy into the library",
             Action::Reveal => "Copy the file path",
@@ -816,6 +821,10 @@ impl Action {
                  where there is one, and cue from that. Minutes; renders the stems first where \
                  there are none. Replaces the cues Booth placed; cues you set stay. An instrumental is listened \
                  to again only with shift held."
+            }
+            Action::Restore => {
+                "Shows the grids, cues and phrases this track had before, to put any of \
+                 them back."
             }
             Action::UpdateTags => {
                 "Read the tags in the file again and show where it and the collection differ."
@@ -1065,6 +1074,7 @@ pub fn row(
             Action::Separate,
             Action::QuickCue,
             Action::PreciseCue,
+            Action::Restore,
         ];
         if !menu.in_library {
             items.push(Action::CopyIn);
