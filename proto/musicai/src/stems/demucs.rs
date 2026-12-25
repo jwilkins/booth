@@ -37,15 +37,21 @@ use super::StemSet;
 /// the app running under Rosetta can still start it, since it is a process of
 /// its own, and on an Intel Mac it is passed over for a demucs on the path.
 pub fn bundled() -> Option<PathBuf> {
-    let launcher = in_the_app(&std::env::current_exe().ok()?)?;
+    carried("demucs")
+}
+
+/// One of the launchers in the bundle's Python, by name, where it is there
+/// and this Mac can run it: demucs, and the RoFormer's program beside it.
+pub(super) fn carried(launcher: &str) -> Option<PathBuf> {
+    let launcher = in_the_app(&std::env::current_exe().ok()?, launcher)?;
     (launcher.is_file() && on_apple_silicon()).then_some(launcher)
 }
 
-/// Where the bundled launcher is, for a program at `exe` inside an app:
-/// `Contents/MacOS/<exe>` to `Contents/Resources/demucs/bin/demucs`.
-fn in_the_app(exe: &Path) -> Option<PathBuf> {
+/// Where a bundled launcher is, for a program at `exe` inside an app:
+/// `Contents/MacOS/<exe>` to `Contents/Resources/demucs/bin/<launcher>`.
+fn in_the_app(exe: &Path, launcher: &str) -> Option<PathBuf> {
     let contents = exe.parent()?.parent()?;
-    Some(contents.join("Resources").join("demucs").join("bin").join("demucs"))
+    Some(contents.join("Resources").join("demucs").join("bin").join(launcher))
 }
 
 /// Whether this Mac is Apple silicon, whatever this program was built for.
@@ -346,12 +352,12 @@ mod tests {
     #[test]
     fn the_bundled_demucs_is_looked_for_in_the_apps_resources() {
         assert_eq!(
-            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth")),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth"), "demucs"),
             Some(PathBuf::from("/Applications/Booth.app/Contents/Resources/demucs/bin/demucs"))
         );
         assert_eq!(
-            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth-cli")),
-            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth")),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth-cli"), "demucs"),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth"), "demucs"),
             "the command-line tool finds the same one"
         );
     }

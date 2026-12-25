@@ -19,8 +19,15 @@
 //! rather than the record, so the voice the RoFormer took out cannot leak back
 //! into the melody, and so the three stems add back up to the record.
 //!
-//! Like the demucs backend, nothing here installs or downloads anything. The
-//! program is Python with PyTorch behind it, installed as
+//! Two programs answer to that description, and either will do. The other is
+//! `mlx-audio-separator`, a port of the same models to Apple's MLX which takes
+//! the same options by the same names (read off its 0.1.20 command line: every
+//! flag [`command`] passes is there and means the same). It needs no ffmpeg,
+//! its author measures it at about twice the speed on Apple silicon, and it is
+//! the one Booth.app carries. See [`find`] for which is run.
+//!
+//! Like the demucs backend, nothing here installs or downloads anything.
+//! `audio-separator` is Python with PyTorch behind it, installed as
 //! `pipx install --python python3.12 "audio-separator[cpu]"` (`[gpu]` on an
 //! NVIDIA card; the `[cpu]` extra is also the Apple Silicon one, where it
 //! runs on the GPU through MPS; Python 3.12 or 3.13 because the beartype it
@@ -58,9 +65,10 @@
 //! RoFormer and 340 MB for `htdemucs_ft`. The ignored test `roformer_backend`
 //! is the measurement.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -68,7 +76,18 @@ use crate::audio::decode::decode_file;
 use crate::audio::resample::resample;
 use crate::audio::Audio;
 
-use super::StemSet;
+use super::{demucs, install, StemSet};
+
+/// The names the program is installed under, in the order they are looked for.
+///
+/// The original first: where somebody has both, it is the one that works
+/// whatever it was installed with, while the MLX port converts each model
+/// with a PyTorch that a plain install of it leaves out.
+pub const PROGRAMS: [&str; 2] = ["audio-separator", "mlx-audio-separator"];
+
+/// The oldest macOS the MLX in Booth.app runs on: its wheels are built for 14,
+/// where demucs beside it runs from 11.
+const MLX_MACOS_MIN: u32 = 14;
 
 /// The RoFormer the voice is taken with when nothing says otherwise.
 ///
@@ -102,7 +121,7 @@ pub struct Config {
 impl Config {
     pub fn new(work_dir: PathBuf) -> Self {
         Self {
-            program: OsString::from("audio-separator"),
+            program: OsString::from(PROGRAMS[0]),
             vocal_model: VOCAL_MODEL.to_string(),
             rest_model: REST_MODEL.to_string(),
             shifts: 2,
@@ -135,6 +154,81 @@ impl Config {
             false => 1,
         }
     }
+}
+
+/// The separator Booth.app carries, where this is running out of the app on a
+/// Mac that can run it.
+///
+/// Worked out once: it asks the system two questions by starting programs, and
+/// Settings asks this on every frame it is open.
+pub fn bundled() -> Option<PathBuf> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| demucs::carried("mlx-audio-separator").filter(|_| macos_runs_mlx()))
+        .clone()
+}
+
+fn macos_runs_mlx() -> bool {
+    Command::new("sw_vers").arg("-productVersion").output().is_ok_and(|out| {
+        major(&String::from_utf8_lossy(&out.stdout)).is_some_and(|major| major >= MLX_MACOS_MIN)
+    })
+}
+
+/// The `14` of `14.6.1`.
+fn major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// The program to run: the one named, or failing a name the one Booth.app
+/// carries, then whichever of [`PROGRAMS`] is installed.
+///
+/// A name that leads nowhere is an error rather than a reason to look further:
+/// somebody who has pointed at one program should not get stems from another.
+pub fn find(named: Option<&Path>) -> Result<PathBuf> {
+    match named.filter(|named| !named.as_os_str().is_empty()) {
+        Some(named) => named_program(&from_home(named)).ok_or_else(|| {
+            anyhow!(
+                "there is no program at {}. Correct the path under Stem separation engine in \
+                 Settings, or --roformer-bin, or leave it empty to have it looked for.",
+                named.display()
+            )
+        }),
+        None => bundled()
+            .or_else(|| PROGRAMS.iter().find_map(|name| install::locate(OsStr::new(name))))
+            .ok_or_else(not_installed),
+    }
+}
+
+/// A program somebody named: the file itself, a bare name on the path, or a
+/// folder with either program in it, such as a virtual environment or its
+/// `bin`.
+fn named_program(named: &Path) -> Option<PathBuf> {
+    if named.is_dir() {
+        return [named.to_path_buf(), named.join("bin")]
+            .iter()
+            .flat_map(|dir| PROGRAMS.map(|name| dir.join(name)))
+            .find(|path| path.is_file());
+    }
+    install::locate(named.as_os_str())
+}
+
+/// `~/x` as a shell would read it. A path typed into a window has had no shell
+/// to do it.
+fn from_home(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn not_installed() -> anyhow::Error {
+    anyhow!(
+        "neither audio-separator nor mlx-audio-separator was found. Install one: \
+         `pipx install --python python3.12 \"audio-separator[cpu]\"` (`[gpu]` on an NVIDIA \
+         card), or on Apple silicon `pipx install --python python3.12 \
+         \"mlx-audio-separator[convert]\"`. If it is installed somewhere else, give its path \
+         under Stem separation engine in Settings, or with --roformer-bin. Or use demucs instead."
+    )
 }
 
 /// The two runs of the program, and what each is for.
@@ -243,7 +337,25 @@ fn command(config: &Config, pass: Pass, input: &Path) -> Command {
     if pass == Pass::Rest {
         command.arg("--demucs_shifts").arg(config.shifts.to_string());
     }
+    if let Some(path) = path_with_ffmpeg() {
+        command.env("PATH", path);
+    }
     command
+}
+
+/// The `PATH` to run the program with, where this one's has no ffmpeg on it
+/// and there is one elsewhere.
+///
+/// audio-separator runs `ffmpeg` by its bare name and will not start without
+/// it. Started from the Finder, Booth has launchd's `PATH`, so one installed
+/// with Homebrew is invisible to it however the program itself was found.
+fn path_with_ffmpeg() -> Option<OsString> {
+    if install::find_executable("ffmpeg").is_some() {
+        return None;
+    }
+    let dir = crate::audio::ffmpeg::find()?.parent()?.to_path_buf();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).chain([dir])).ok()
 }
 
 fn run(config: &Config, pass: Pass, input: &Path, on_progress: &dyn Fn(u8)) -> Result<()> {
@@ -270,28 +382,48 @@ fn run(config: &Config, pass: Pass, input: &Path, on_progress: &dyn Fn(u8)) -> R
     if !status.success() {
         let last = stderr.trim().lines().last().unwrap_or("no output");
         match diagnose(&stderr, config) {
-            Some(hint) => bail!("audio-separator exited with {status}: {last}\n\n{hint}"),
-            None => bail!("audio-separator exited with {status}: {last}"),
+            Some(hint) => bail!("{} exited with {status}: {last}\n\n{hint}", name(config)),
+            None => bail!("{} exited with {status}: {last}", name(config)),
         }
     }
     on_progress(to);
     Ok(())
 }
 
-/// What to say when the program is not there at all.
+/// What to say when the program could not be started.
 fn missing(program: &OsString, e: std::io::Error) -> anyhow::Error {
     if e.kind() != std::io::ErrorKind::NotFound {
         return anyhow!("could not run {program:?}: {e}");
     }
-    anyhow!(
-        "could not run {program:?}: audio-separator is not installed or not on PATH. Install it \
-         with `pipx install \"audio-separator[cpu]\"` — `[gpu]` on an NVIDIA card — and point at \
-         it with --roformer-bin if it lands somewhere else, or use --backend demucs or dsp."
-    )
+    not_installed().context(format!("could not run {program:?}"))
+}
+
+/// What the program calls itself, for a message about it.
+fn name(config: &Config) -> String {
+    Path::new(&config.program).file_name().unwrap_or(&config.program).to_string_lossy().into_owned()
 }
 
 /// Recognise failures whose cause is not obvious from the traceback.
 fn diagnose(stderr: &str, config: &Config) -> Option<String> {
+    // mlx-audio-separator's own words, from its 0.1.20 source. Before the
+    // general case below, because the traceback holds "No module named
+    // 'torch'" as well, and that answer would install the other program.
+    let cannot_convert = [
+        "PyTorch is required to convert",
+        "requires the [convert] extras",
+        "PyTorch 2.6 or newer is required",
+    ]
+    .iter()
+    .any(|sign| stderr.contains(sign));
+    if cannot_convert {
+        return Some(
+            "mlx-audio-separator converts each model the first time it uses it, with a PyTorch \
+             that a plain install leaves out. Install it with that included: \
+             `uv tool install --force --python 3.12 \"mlx-audio-separator[convert]\"`, or \
+             `pipx install --force --python python3.12 \"mlx-audio-separator[convert]\"`."
+                .to_string(),
+        );
+    }
     // Measured, on a Mac whose pipx ran Python 3.14: the RoFormer code checks
     // its own types with beartype, audio-separator pins beartype below 0.19,
     // and that beartype predates 3.14, where `Callable | None` became a
@@ -563,10 +695,71 @@ mod tests {
         config.program = OsString::from("definitely-not-a-real-audio-separator");
         config.models_dir = Some(dir.join("models"));
 
-        let err = separate(&input, &config, &|_| {}).unwrap_err().to_string();
+        let err = format!("{:#}", separate(&input, &config, &|_| {}).unwrap_err());
         assert!(err.contains("audio-separator[cpu]"), "{err}");
-        assert!(err.contains("--backend demucs or dsp"), "{err}");
+        assert!(err.contains("mlx-audio-separator[convert]"), "{err}");
+        assert!(err.contains("use demucs instead"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Something for [`find`] to find: a file, since that is all it asks for.
+    fn program(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn a_program_named_is_the_one_run_whatever_it_is_called() {
+        let dir = scratch("named");
+        let mine = program(&dir.join("my-separator"));
+        assert_eq!(find(Some(&mine)).unwrap(), mine);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_named_gives_whichever_of_the_two_programs_is_in_it() {
+        let dir = scratch("folder");
+        let mlx = program(&dir.join("venv/bin/mlx-audio-separator"));
+        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), mlx, "a virtual environment");
+        assert_eq!(find(Some(&dir.join("venv/bin"))).unwrap(), mlx, "its bin");
+        let original = program(&dir.join("venv/bin/audio-separator"));
+        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), original, "the original first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_leads_nowhere_is_said_rather_than_swapped_for_another_program() {
+        let err = find(Some(Path::new("/nowhere/audio-separator"))).unwrap_err().to_string();
+        assert!(err.contains("/nowhere/audio-separator"), "{err}");
+        assert!(err.contains("Settings"), "{err}");
+    }
+
+    #[test]
+    fn a_tilde_typed_into_a_window_is_the_home_folder() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("no home directory"));
+        assert_eq!(from_home(Path::new("~/bin/x")), home.join("bin/x"));
+        assert_eq!(from_home(Path::new("/opt/x")), PathBuf::from("/opt/x"));
+    }
+
+    #[test]
+    fn the_major_version_of_macos_is_read_off_what_sw_vers_prints() {
+        assert_eq!(major("14.6.1\n"), Some(14));
+        assert_eq!(major("26\n"), Some(26));
+        assert_eq!(major(""), None);
+    }
+
+    #[test]
+    fn an_mlx_program_without_its_converter_is_told_to_install_that_and_not_the_other_program() {
+        // Its traceback carries the ordinary complaint about torch too, which
+        // on its own means the other program without its runtime.
+        let config = Config::new(PathBuf::from("/work"));
+        let stderr = "ModuleNotFoundError: No module named 'torch'\n\
+                      During handling of the above exception, another exception occurred:\n\
+                      ImportError: PyTorch is required to convert checkpoint /m/x.ckpt to MLX format.";
+        let hint = diagnose(stderr, &config).expect("the missing converter was not recognised");
+        assert!(hint.contains("mlx-audio-separator[convert]"), "{hint}");
+        assert!(!hint.contains("[cpu]"), "{hint}");
     }
 
     #[test]

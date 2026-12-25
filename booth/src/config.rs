@@ -264,6 +264,14 @@ pub enum Separator {
     Roformer,
 }
 
+impl Config {
+    /// The program named for the RoFormer, or `None` to have it looked for.
+    pub fn separator_program(&self) -> Option<PathBuf> {
+        let named = self.separator_program.trim();
+        (!named.is_empty()).then(|| PathBuf::from(named))
+    }
+}
+
 impl Separator {
     pub const ALL: [Separator; 2] = [Separator::Demucs, Separator::Roformer];
 
@@ -283,7 +291,7 @@ impl Separator {
 
     pub fn blurb(self) -> &'static str {
         match self {
-            Separator::Demucs => "demucs, installed with pipx — four stems from one model",
+            Separator::Demucs => "demucs — four stems from one model",
             Separator::Roformer => {
                 "audio-separator's BS-RoFormer for the voice, its demucs for the rest — the \
                  cleanest vocal stem, about twice the work, and slow without a GPU or Apple \
@@ -516,6 +524,11 @@ pub struct Config {
     /// Which program renders a stem kit. See [`Separator`].
     #[serde(default)]
     pub separator: Separator,
+    /// The audio-separator or mlx-audio-separator the RoFormer runs through,
+    /// or a folder with one in it. Empty means the one Booth came with, then
+    /// whichever is installed: see [`booth_cli::stems::roformer::find`].
+    #[serde(default)]
+    pub separator_program: String,
     /// How much work a separation is worth.
     pub stem_quality: Quality,
     /// Whether Booth levels a track's loudness, and how. See [`Normalize`].
@@ -1087,6 +1100,7 @@ impl Default for Config {
             length: Length::default(),
             counting: Counting::default(),
             separator: Separator::default(),
+            separator_program: String::new(),
             stem_quality: Quality::default(),
             normalize: Normalize::default(),
             volume_level: DEFAULT_VOLUME_LEVEL,
@@ -1638,6 +1652,7 @@ mod tests {
         config.length = Length::Beats;
         config.stem_quality = Quality::Standard;
         config.separator = Separator::Roformer;
+        config.separator_program = "~/venvs/stems/bin/mlx-audio-separator".into();
         config.sort = crate::rows::Sort { column: crate::rows::Column::Bpm, descending: true };
         config
             .cue_rules

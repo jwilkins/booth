@@ -4116,6 +4116,7 @@ impl App {
             tracks: waiting,
             stems_in: self.config.stems_location(),
             backend: self.config.separator.to_cli(),
+            program: self.config.separator_program(),
             quality: self.config.stem_quality.to_cli(),
         });
     }
@@ -7119,6 +7120,43 @@ struct Checked {
     /// Absent means nobody has touched its row, which leaves it alone: a
     /// choice nobody has made is not a reason to change anything.
     names: std::collections::HashMap<u32, NameEdit>,
+}
+
+/// Where the RoFormer's program is, and which one that comes to, said here
+/// rather than left to a separation that fails. Returns whether it changed.
+fn separator_program(ui: &mut Ui, config: &mut Config) -> bool {
+    let mut changed = false;
+    let edit = ui
+        .add(
+            egui::TextEdit::singleline(&mut config.separator_program)
+                .desired_width(ui.available_width())
+                .hint_text("Path to audio-separator or mlx-audio-separator")
+                .font(theme::mono(11.0)),
+        )
+        .on_hover_text(
+            "Leave empty to use the one Booth comes with, or whichever is installed. A folder \
+             with either program in it works too.",
+        );
+    changed |= edit.changed();
+    match booth_cli::stems::roformer::find(config.separator_program().as_deref()) {
+        Ok(program) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Runs").color(theme::dim()).size(theme::SMALL));
+                path_label(ui, &program, theme::dim());
+            });
+        }
+        Err(_) => {
+            let say = match config.separator_program().is_some() {
+                true => "There is no program there.",
+                false => {
+                    "Neither audio-separator nor mlx-audio-separator was found. Install one, or \
+                     give its path above."
+                }
+            };
+            ui.label(RichText::new(say).color(theme::amber()).size(theme::SMALL));
+        }
+    }
+    changed
 }
 
 /// One row of the check's sheet for a track whose file name disagrees with its
@@ -14232,12 +14270,15 @@ impl App {
                             RichText::new(separator.blurb()).color(theme::dim()).size(theme::SMALL),
                         );
                     }
+                    if self.config.separator == crate::config::Separator::Roformer {
+                        changed |= separator_program(ui, &mut self.config);
+                    }
                     ui.label(
                         RichText::new(
-                            "Neither comes with Booth: `pipx install demucs`, or `pipx install \
-                             \"audio-separator[cpu]\"`, which fetches its models the first time \
-                             it runs. The RoFormer's voice is what the words are read against, \
-                             and stems already made are not made again by changing this.",
+                            "On Apple silicon Booth comes with both; the RoFormer needs macOS \
+                             14. Elsewhere, install demucs or audio-separator yourself. The \
+                             RoFormer downloads about 1 GB of models the first time it runs. \
+                             Changing this does not remake stems you already have.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -20213,6 +20254,7 @@ mod tests {
                         folder: folder.clone(),
                     },
                     backend: booth_cli::stems::Backend::Demucs,
+                    program: None,
                     quality: booth_cli::cli::StemQuality::Standard,
                 });
                 // Past demucs loading its model, and into the separation.

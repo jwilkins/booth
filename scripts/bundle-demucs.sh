@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
 #
-# Build the demucs that Booth.app carries: its own Python, PyTorch and demucs,
-# so separating stems needs nothing installed.
+# Build the separators that Booth.app carries: a Python of its own with PyTorch,
+# demucs and mlx-audio-separator in it, so that separating stems needs nothing
+# installed, whichever of the two Settings asks for.
 #
 #   scripts/bundle-demucs.sh <output-dir>
 #
-# Leaves <output-dir>/bin/demucs, a launcher, and <output-dir>/python, the
+# Leaves two launchers, <output-dir>/bin/demucs and
+# <output-dir>/bin/mlx-audio-separator, and <output-dir>/python, the
 # interpreter with everything installed into it. package-macos.sh hands the
 # directory to make-bundle.sh, which puts it at Contents/Resources/demucs, and
 # the window and booth-cli look there before anywhere else (see
-# `booth_cli::stems::demucs::bundled`).
+# `booth_cli::stems::demucs::bundled` and `booth_cli::stems::roformer::bundled`).
+#
+# mlx-audio-separator rather than audio-separator, which it is a port of: it
+# reads the same models by the same names through the same options, it runs on
+# the GPU through Apple's MLX, and it needs no ffmpeg, which audio-separator
+# will not start without and which this app does not carry. One Python for both,
+# because each needs PyTorch and a second copy is 200 MB. It wants macOS 14,
+# where demucs runs from 11; on an older one the window looks for an installed
+# audio-separator instead.
 #
 # Apple silicon only, and on an Apple silicon Mac only, because it installs and
 # then runs what it built. Intel Macs are left out for two reasons, either of
@@ -25,6 +35,8 @@
 # The model weights are not in here. demucs fetches them from Meta's server the
 # first time a model is used, into ~/.cache/torch, and checks each against the
 # hash in its file name: 80 MB for htdemucs, four times that for htdemucs_ft.
+# mlx-audio-separator uses those same files, and fetches the RoFormer's, 640 MB,
+# into the directory Booth names.
 
 set -euo pipefail
 
@@ -64,13 +76,22 @@ tar -xzf "$work/python.tar.gz" -C "$OUT"
 PYTHON=$OUT/python/bin/python3
 SITE=$OUT/python/lib/python3.12/site-packages
 
-echo "==> installing demucs and PyTorch"
+echo "==> installing demucs, mlx-audio-separator and PyTorch"
+# The platforms are said, in order of preference, rather than left to be this
+# machine's. Some packages publish a wheel per macOS version, pip takes the
+# newest the machine building can run, and the app then needs that version too:
+# numpy has one for 11 and one for 14, and MLX one for 14, 15 and 26. So the
+# one for 11 wherever there is one, and otherwise the one for 14. pip only
+# takes --platform together with --target.
 "$PYTHON" -m pip install --quiet --disable-pip-version-check --no-warn-script-location \
+	--platform macosx_11_0_arm64 --platform macosx_14_0_arm64 --target "$SITE" \
 	--no-deps --only-binary :all: --require-hashes --no-compile -r "$LOCK"
 
 echo "==> leaving out what separating never touches"
 # PyTorch's C++ headers are for compiling extensions against it: 52 MB.
-rm -rf "$SITE/torch/include"
+# MLX's likewise, and the console scripts --target leaves behind, which name
+# an interpreter by the path it had on this machine.
+rm -rf "$SITE/torch/include" "$SITE/mlx/include" "$SITE/bin"
 # Test suites, the Tk toolkit and IDLE, and the installers, which have done
 # their work.
 find "$SITE" -type d -name tests -prune -exec rm -rf {} +
@@ -101,21 +122,28 @@ echo "==> compiling it once, here"
 # which every start of the interpreter imports.
 "$PYTHON" -m compileall -q -f -j 0 --invalidation-mode unchecked-hash "$OUT/python/lib" >/dev/null
 
-cat >"$OUT/bin/demucs" <<'LAUNCHER'
+launcher() {
+	local name=$1 run=$2
+	cat >"$OUT/bin/$name" <<LAUNCHER
 #!/bin/sh
-# demucs, as Booth carries it: its own Python, and nothing of the machine's.
-here=$(cd "$(dirname "$0")/.." && pwd)
-if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != "1" ]; then
-	echo "Booth's own demucs needs Apple silicon. On an Intel Mac, install demucs with pipx." >&2
+# $name, as Booth carries it: its own Python, and nothing of the machine's.
+here=\$(cd "\$(dirname "\$0")/.." && pwd)
+if [ "\$(sysctl -n hw.optional.arm64 2>/dev/null)" != "1" ]; then
+	echo "Booth's own $name needs Apple silicon. On an Intel Mac, install demucs or audio-separator with pipx." >&2
 	exit 1
 fi
 unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-exec "$here/python/bin/python3" -m demucs "$@"
+exec "\$here/python/bin/python3" -m $run "\$@"
 LAUNCHER
-chmod 755 "$OUT/bin/demucs"
+	chmod 755 "$OUT/bin/$name"
+}
+launcher demucs demucs
+launcher mlx-audio-separator mlx_audio_separator.utils.cli
 
 echo "==> checking it runs"
 "$OUT/bin/demucs" --help >/dev/null
+"$OUT/bin/mlx-audio-separator" --help >/dev/null
+"$PYTHON" -c "import mlx.core, mlx_audio_io, mlx_spectro, mlx_audio_separator.core"
 "$PYTHON" -c "import torch, demucs.api; print('torch', torch.__version__, '- mps', torch.backends.mps.is_available())"
 du -sh "$OUT"

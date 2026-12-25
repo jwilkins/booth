@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
 use crate::analysis;
@@ -2201,10 +2201,10 @@ pub fn stems(args: &StemsArgs, reporter: &dyn Reporter) -> Result<()> {
 pub fn stems_files(args: &StemsArgs, files: &[PathBuf], reporter: &dyn Reporter) -> Result<()> {
     let config = dsp::Config::from(&args.dsp);
 
-    // Resolve demucs once, before any work starts. Doing it per file would ask
+    // Resolve the separator once, before any work starts. Doing it per file would ask
     // the same question repeatedly, and finding out that it is missing after
     // separating half a library would be worse still.
-    let demucs_bin = match args.backend {
+    let separator_bin = match args.backend {
         Backend::Demucs => Some(install::ensure_available(
             args.demucs.demucs_bin.as_os_str(),
             args.demucs.install_demucs,
@@ -2213,18 +2213,9 @@ pub fn stems_files(args: &StemsArgs, files: &[PathBuf], reporter: &dyn Reporter)
         // Found rather than installed: a Python program with PyTorch behind
         // it is not something to put on somebody's machine from here, and
         // the error says what to type.
-        Backend::Roformer => Some(
-            install::locate(args.roformer.roformer_bin.as_os_str())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "{} is not installed or not on PATH. Install it with \
-                         `pipx install \"audio-separator[cpu]\"` (`[gpu]` on an NVIDIA card), \
-                         point at it with --roformer-bin, or use --backend demucs or dsp.",
-                        args.roformer.roformer_bin.display()
-                    )
-                })?
-                .into_os_string(),
-        ),
+        Backend::Roformer => {
+            Some(roformer::find(args.roformer.roformer_bin.as_deref())?.into_os_string())
+        }
     };
 
     let encode = EncodeOptions {
@@ -2250,7 +2241,7 @@ pub fn stems_files(args: &StemsArgs, files: &[PathBuf], reporter: &dyn Reporter)
         if progress.cancelled() {
             break;
         }
-        match separate_one(path, args, &config, &encode, demucs_bin.as_deref(), reporter) {
+        match separate_one(path, args, &config, &encode, separator_bin.as_deref(), reporter) {
             Ok(written) => {
                 for line in written {
                     reporter.event(Event::Line(line));
@@ -2271,7 +2262,7 @@ fn separate_one(
     args: &StemsArgs,
     config: &dsp::Config,
     encode: &EncodeOptions,
-    demucs_bin: Option<&std::ffi::OsStr>,
+    separator_bin: Option<&std::ffi::OsStr>,
     reporter: &dyn Reporter,
 ) -> Result<Vec<String>> {
     let track = path
@@ -2302,7 +2293,7 @@ fn separate_one(
             let work_dir = args.out_dir.join(".demucs-work");
             let mut demucs_config = demucs::Config::new(work_dir.clone());
             // Already resolved, and possibly to somewhere not on PATH.
-            demucs_config.program = demucs_bin
+            demucs_config.program = separator_bin
                 .map(|p| p.to_os_string())
                 .unwrap_or_else(|| args.demucs.demucs_bin.clone().into_os_string());
             demucs_config.model = args.model();
@@ -2323,9 +2314,10 @@ fn separate_one(
         Backend::Roformer => {
             let work_dir = args.out_dir.join(".roformer-work");
             let mut config = roformer::Config::new(work_dir.clone());
-            config.program = demucs_bin
-                .map(|p| p.to_os_string())
-                .unwrap_or_else(|| args.roformer.roformer_bin.clone().into_os_string());
+            // Already resolved, before the first file was started.
+            if let Some(program) = separator_bin {
+                config.program = program.to_os_string();
+            }
             config.vocal_model = args.roformer.roformer_model.clone();
             config.rest_model = args.rest_model();
             config.shifts = args.shifts();
