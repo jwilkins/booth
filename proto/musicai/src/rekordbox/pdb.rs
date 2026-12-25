@@ -36,6 +36,15 @@ const PAGE_HEADER_LEN: usize = 0x28;
 const ROW_GROUP_LEN: usize = 0x24;
 const ROWS_PER_GROUP: usize = 16;
 
+/// How much of the end of a page the index of `rows` rows takes.
+const fn index_len(rows: usize) -> usize {
+    let whole = rows / ROWS_PER_GROUP * ROW_GROUP_LEN;
+    match rows % ROWS_PER_GROUP {
+        0 => whole,
+        over => whole + 4 + 2 * over,
+    }
+}
+
 /// Where a track row's string offsets start, and how many there are.
 const TRACK_STRINGS_AT: usize = 0x5e;
 const TRACK_STRINGS: usize = 21;
@@ -272,7 +281,11 @@ impl<'a> File<'a> {
             let mut starts: Vec<usize> = slots.iter().map(|(start, _)| *start).collect();
             starts.sort_unstable();
             starts.dedup();
-            let index_start = page.len() - count.div_ceil(ROWS_PER_GROUP) * ROW_GROUP_LEN;
+            // The last group takes only the offsets it has rows for, and
+            // rekordbox fills a page right up to them. Counted as a whole
+            // group, it covered the last row on two pages of a real stick
+            // (rekordcrate's `pdb/num_rows`), which then could not be added to.
+            let index_start = page.len() - index_len(count);
             for (start, present) in slots {
                 if !present {
                     continue;
@@ -423,6 +436,16 @@ mod tests {
             sample_rate: 44_100,
             ..written::Track::default()
         }
+    }
+
+    #[test]
+    fn the_last_group_of_a_pages_index_takes_only_what_its_rows_need() {
+        // Free space, heap and index add up to the page on a real one: 114
+        // rows, 3792 bytes of heap and 4 free, on page 316 of `num_rows`.
+        assert_eq!(PAGE_HEADER_LEN + 3792 + 4 + index_len(114), 4096);
+        assert_eq!(PAGE_HEADER_LEN + 3652 + 2 + index_len(177), 4096);
+        assert_eq!(index_len(16), ROW_GROUP_LEN);
+        assert_eq!(index_len(0), 0);
     }
 
     #[test]
