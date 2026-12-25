@@ -291,6 +291,72 @@ pub fn add_to(
     playlist: &str,
     analysed_bits: i64,
 ) -> Result<Vec<u8>> {
+    changed(existing, key, |connection| append(connection, tracks, playlist, analysed_bits))
+}
+
+/// A drive's OneLibrary database with the change [`super::keep`] settled on
+/// made to it, and nothing else touched. The partner of [`super::pdb::merge`].
+pub fn merge(
+    existing: &[u8],
+    key: &str,
+    change: &super::keep::Settled,
+    analysed_bits: i64,
+) -> Result<Vec<u8>> {
+    changed(existing, key, |connection| {
+        connection.execute_batch("BEGIN")?;
+        for id in &change.gone_tracks {
+            // Its cues go even when the track is being replaced: they are the
+            // ones from the write before, and what this one says is in the
+            // analysis files.
+            connection.execute(
+                "DELETE FROM hotCueBankList_cue WHERE cue_id IN \
+                 (SELECT cue_id FROM cue WHERE content_id = ?1)",
+                params![id],
+            )?;
+            connection.execute("DELETE FROM cue WHERE content_id = ?1", params![id])?;
+            connection.execute("DELETE FROM content WHERE content_id = ?1", params![id])?;
+            if change.tracks.iter().any(|t| t.id == *id) {
+                continue;
+            }
+            for table in ["playlist_content", "history_content", "myTag_content"] {
+                connection
+                    .execute(&format!("DELETE FROM {table} WHERE content_id = ?1"), params![id])?;
+            }
+            connection.execute(
+                "DELETE FROM recommendedLike WHERE content_id_1 = ?1 OR content_id_2 = ?1",
+                params![id],
+            )?;
+        }
+        for id in &change.gone_playlists {
+            connection
+                .execute("DELETE FROM playlist_content WHERE playlist_id = ?1", params![id])?;
+            connection.execute("DELETE FROM playlist WHERE playlist_id = ?1", params![id])?;
+        }
+        append_tracks(connection, &change.tracks, analysed_bits)?;
+        for playlist in &change.playlists {
+            insert_playlist(connection, playlist)?;
+        }
+        connection
+            .execute("UPDATE property SET numberOfContents = (SELECT count(*) FROM content)", [])?;
+        connection.execute_batch("COMMIT")?;
+        Ok(())
+    })
+}
+
+/// The tracks and playlists in a OneLibrary database held as bytes.
+pub fn library_in(existing: &[u8], key: &str) -> Result<crate::rekordbox::pdb::Library> {
+    let scratch = Scratch::new()?;
+    std::fs::write(&scratch.path, existing)
+        .with_context(|| format!("writing {}", scratch.path.display()))?;
+    crate::rekordbox::onelibrary::library(&crate::rekordbox::open(&scratch.path, key)?)
+}
+
+/// Open a copy of a database, change it, and hand back what it became.
+fn changed(
+    existing: &[u8],
+    key: &str,
+    change: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Vec<u8>> {
     let scratch = Scratch::new()?;
     std::fs::write(&scratch.path, existing)
         .with_context(|| format!("writing {}", scratch.path.display()))?;
@@ -304,7 +370,7 @@ pub fn add_to(
             .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
             .context("the key did not open the drive's OneLibrary database")?;
         connection.execute_batch("PRAGMA journal_mode = DELETE").context("journal mode")?;
-        append(&connection, tracks, playlist, analysed_bits)?;
+        change(&connection)?;
     }
     let bytes = std::fs::read(&scratch.path)
         .with_context(|| format!("reading back {}", scratch.path.display()))?;
@@ -330,51 +396,8 @@ fn append(
     playlist: &str,
     analysed_bits: i64,
 ) -> Result<()> {
-    let today: String = connection.query_row("SELECT date('now')", [], |row| row.get(0))?;
     connection.execute_batch("BEGIN")?;
-
-    for track in tracks {
-        let taken: i64 = connection.query_row(
-            "SELECT count(*) FROM content WHERE content_id = ?1",
-            params![track.id],
-            |row| row.get(0),
-        )?;
-        if taken > 0 {
-            bail!(
-                "track id {} is already in the drive's OneLibrary database, so its two \
-                 databases disagree about what is on it",
-                track.id
-            );
-        }
-        let artist_id = named(connection, "artist", &track.artist, |id, name| {
-            connection.execute(
-                "INSERT INTO artist (artist_id, name, nameForSearch) VALUES (?1, ?2, ?3)",
-                params![id, name, name.to_lowercase()],
-            )
-        })?;
-        let album_id = named(connection, "album", &track.album, |id, name| {
-            connection.execute(
-                "INSERT INTO album (album_id, name, artist_id, image_id, isComplation, \
-                 nameForSearch) VALUES (?1, ?2, ?3, 0, 0, ?4)",
-                params![id, name, artist_id, name.to_lowercase()],
-            )
-        })?;
-        let genre_id = named(connection, "genre", &track.genre, |id, name| {
-            connection
-                .execute("INSERT INTO genre (genre_id, name) VALUES (?1, ?2)", params![id, name])
-        })?;
-        let label_id = named(connection, "label", &track.label, |id, name| {
-            connection
-                .execute("INSERT INTO label (label_id, name) VALUES (?1, ?2)", params![id, name])
-        })?;
-        insert_track(
-            connection,
-            track,
-            &today,
-            Links { artist_id, album_id, genre_id, label_id },
-            analysed_bits,
-        )?;
-    }
+    append_tracks(connection, tracks, analysed_bits)?;
 
     if !tracks.is_empty() {
         let found: Option<i64> = connection
@@ -424,6 +447,53 @@ fn append(
     connection
         .execute("UPDATE property SET numberOfContents = (SELECT count(*) FROM content)", [])?;
     connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+fn append_tracks(connection: &Connection, tracks: &[Track], analysed_bits: i64) -> Result<()> {
+    let today: String = connection.query_row("SELECT date('now')", [], |row| row.get(0))?;
+    for track in tracks {
+        let taken: i64 = connection.query_row(
+            "SELECT count(*) FROM content WHERE content_id = ?1",
+            params![track.id],
+            |row| row.get(0),
+        )?;
+        if taken > 0 {
+            bail!(
+                "track id {} is already in the drive's OneLibrary database, so its two \
+                 databases disagree about what is on it",
+                track.id
+            );
+        }
+        let artist_id = named(connection, "artist", &track.artist, |id, name| {
+            connection.execute(
+                "INSERT INTO artist (artist_id, name, nameForSearch) VALUES (?1, ?2, ?3)",
+                params![id, name, name.to_lowercase()],
+            )
+        })?;
+        let album_id = named(connection, "album", &track.album, |id, name| {
+            connection.execute(
+                "INSERT INTO album (album_id, name, artist_id, image_id, isComplation, \
+                 nameForSearch) VALUES (?1, ?2, ?3, 0, 0, ?4)",
+                params![id, name, artist_id, name.to_lowercase()],
+            )
+        })?;
+        let genre_id = named(connection, "genre", &track.genre, |id, name| {
+            connection
+                .execute("INSERT INTO genre (genre_id, name) VALUES (?1, ?2)", params![id, name])
+        })?;
+        let label_id = named(connection, "label", &track.label, |id, name| {
+            connection
+                .execute("INSERT INTO label (label_id, name) VALUES (?1, ?2)", params![id, name])
+        })?;
+        insert_track(
+            connection,
+            track,
+            &today,
+            Links { artist_id, album_id, genre_id, label_id },
+            analysed_bits,
+        )?;
+    }
     Ok(())
 }
 
@@ -526,24 +596,7 @@ fn fill(
     }
 
     for playlist in &database.playlists {
-        connection.execute(
-            "INSERT INTO playlist (playlist_id, sequenceNo, name, image_id, attribute, \
-             playlist_id_parent) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-            params![
-                playlist.id,
-                playlist.sort_order,
-                playlist.name,
-                i64::from(playlist.is_folder),
-                playlist.parent_id
-            ],
-        )?;
-        for (n, id) in playlist.track_ids.iter().enumerate() {
-            connection.execute(
-                "INSERT INTO playlist_content (playlist_id, content_id, sequenceNo) \
-                 VALUES (?1, ?2, ?3)",
-                params![playlist.id, id, n as i64 + 1],
-            )?;
-        }
+        insert_playlist(connection, playlist)?;
     }
 
     connection.execute(
@@ -552,6 +605,28 @@ fn fill(
         params![device_name, DB_VERSION, database.tracks.len() as i64, today],
     )?;
     connection.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+fn insert_playlist(connection: &Connection, playlist: &super::pdb::Playlist) -> Result<()> {
+    connection.execute(
+        "INSERT INTO playlist (playlist_id, sequenceNo, name, image_id, attribute, \
+             playlist_id_parent) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+        params![
+            playlist.id,
+            playlist.sort_order,
+            playlist.name,
+            i64::from(playlist.is_folder),
+            playlist.parent_id
+        ],
+    )?;
+    for (n, id) in playlist.track_ids.iter().enumerate() {
+        connection.execute(
+            "INSERT INTO playlist_content (playlist_id, content_id, sequenceNo) \
+                 VALUES (?1, ?2, ?3)",
+            params![playlist.id, id, n as i64 + 1],
+        )?;
+    }
     Ok(())
 }
 

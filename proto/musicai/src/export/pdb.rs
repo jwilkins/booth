@@ -502,6 +502,63 @@ impl Database {
 /// The pages themselves are laid out afresh by [`Database::lay_out`], which is
 /// the layout a CDJ-3000 has been shown to accept; only the rows are carried.
 pub fn add_to(existing: &[u8], tracks: &[Track], playlist: &str) -> Result<Vec<u8>> {
+    let mut rows = carried_rows(existing)?;
+    append_tracks(&mut rows, tracks)?;
+    if !tracks.is_empty() {
+        let (tree, entries) = playlist_rows(&rows, tracks, playlist)?;
+        rows.entry(Table::PlaylistTree as u8).or_default().extend(tree);
+        rows.entry(Table::PlaylistEntries as u8).or_default().extend(entries);
+    }
+    finish(rows)
+}
+
+/// A drive's database with the change [`super::keep`] settled on made to it.
+///
+/// Everything the change does not name is carried as it was read, for the
+/// reasons [`add_to`] gives, the history the players recorded included: only
+/// the entries for tracks that are leaving go from it.
+pub fn merge(existing: &[u8], change: &super::keep::Settled) -> Result<Vec<u8>> {
+    let mut rows = carried_rows(existing)?;
+    let staying: std::collections::BTreeSet<u32> = change.tracks.iter().map(|t| t.id).collect();
+    let track_gone = |id: u32| change.gone_tracks.contains(&id);
+    let left = |id: u32| track_gone(id) && !staying.contains(&id);
+    drop_rows(&mut rows, Table::Tracks, |row| Ok(track_gone(word(row, 0x48)?)))?;
+    drop_rows(&mut rows, Table::PlaylistTree, |row| {
+        Ok(change.gone_playlists.contains(&word(row, 0x0c)?))
+    })?;
+    drop_rows(&mut rows, Table::PlaylistEntries, |row| {
+        Ok(change.gone_playlists.contains(&word(row, 8)?) || left(word(row, 4)?))
+    })?;
+    drop_rows(&mut rows, Table::HistoryEntries, |row| Ok(left(word(row, 0)?)))?;
+
+    append_tracks(&mut rows, &change.tracks)?;
+    for playlist in &change.playlists {
+        rows.entry(Table::PlaylistTree as u8)
+            .or_default()
+            .push(RowData::plain(playlist_tree_row(playlist)));
+        rows.entry(Table::PlaylistEntries as u8).or_default().extend(
+            playlist.track_ids.iter().enumerate().map(|(n, track)| {
+                RowData::plain(playlist_entry_row(n as u32 + 1, *track, playlist.id))
+            }),
+        );
+    }
+    finish(rows)
+}
+
+type Rows = BTreeMap<u8, Vec<RowData>>;
+
+fn drop_rows(rows: &mut Rows, table: Table, gone: impl Fn(&[u8]) -> Result<bool>) -> Result<()> {
+    let Some(have) = rows.get_mut(&(table as u8)) else { return Ok(()) };
+    for row in std::mem::take(have) {
+        if !gone(&row.bytes)? {
+            have.push(row);
+        }
+    }
+    Ok(())
+}
+
+/// Every row of a drive's database, as the bytes it was read as.
+fn carried_rows(existing: &[u8]) -> Result<Rows> {
     use crate::rekordbox::pdb::rows_by_table;
 
     let mut rows: BTreeMap<u8, Vec<RowData>> = BTreeMap::new();
@@ -523,6 +580,12 @@ pub fn add_to(existing: &[u8], tracks: &[Track], playlist: &str) -> Result<Vec<u
             .or_default()
             .extend(table.into_iter().map(|bytes| RowData { bytes, index_shift_at: shift }));
     }
+    Ok(rows)
+}
+
+/// Put `tracks` after the carried ones, with a row for each name the drive
+/// does not have yet.
+fn append_tracks(rows: &mut Rows, tracks: &[Track]) -> Result<()> {
     let carried = |table: Table| rows.get(&(table as u8)).map(Vec::as_slice).unwrap_or(&[]);
 
     let mut known_ids = std::collections::BTreeSet::new();
@@ -579,13 +642,10 @@ pub fn add_to(existing: &[u8], tracks: &[Track], playlist: &str) -> Result<Vec<u
     extend(Table::Genres, genres.added(id_and_name_row));
     extend(Table::Labels, labels.added(id_and_name_row));
     extend(Table::Keys, keys.added(key_row));
+    Ok(())
+}
 
-    if !tracks.is_empty() {
-        let (tree, entries) = playlist_rows(&rows, tracks, playlist)?;
-        rows.entry(Table::PlaylistTree as u8).or_default().extend(tree);
-        rows.entry(Table::PlaylistEntries as u8).or_default().extend(entries);
-    }
-
+fn finish(mut rows: Rows) -> Result<Vec<u8>> {
     // The one figure in the history row that is about what is on the drive,
     // and the one a CDJ-3000 shows as Songs.
     let total = rows.get(&(Table::Tracks as u8)).map_or(0, Vec::len) as u32;

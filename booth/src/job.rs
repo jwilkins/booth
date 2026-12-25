@@ -1922,6 +1922,14 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
                 crate::debug!("  carried: {}", path.display());
             }
             args.input = InputArgs { inputs: files, recursive: false };
+            // Asked to take off what something else put on this drive. The
+            // lists that go exist nowhere else that this program knows of, so
+            // a copy of them stays here.
+            if let (Some(root), None) = (&args.drive, &args.keep) {
+                if let Some(kept) = booth_cli::commands::keep_databases_of(root)? {
+                    crate::info!("the databases as they were are kept in {}", kept.display());
+                }
+            }
             // Whatever the players left on the drive, before the write takes
             // it away. Read when the drive turned up too, but a sync can start
             // before the next look at the mounted drives finds it, and a drive
