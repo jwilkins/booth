@@ -35,6 +35,7 @@ mod tags;
 mod tasks;
 mod undo;
 mod update_tags;
+mod versions;
 
 /// What the log window is showing.
 ///
@@ -364,6 +365,8 @@ pub struct App {
     /// The track whose hot cues were last replaced with the ruleset's, the
     /// cues it had, and whether they were being kept as rekordbox's.
     replaced_cues: Option<(u32, Vec<crate::library::CueMark>, bool)>,
+    /// The earlier grids and cues of one track, open to go back to.
+    versions: Option<versions::VersionsSheet>,
     /// Models coming down, each batch on a thread of its own.
     fetching: Vec<Fetching>,
     /// Whether the Downloads window is open. It opens when a download starts
@@ -1050,6 +1053,8 @@ enum Pending {
     FitGrid(u32),
     /// Turn a grid kept beat by beat into a tempo and a downbeat.
     Flatten(u32),
+    /// Open the earlier grids and cues of a track.
+    OpenVersions(u32),
     /// Open a track's words for correcting by hand.
     EditWords(u32),
     /// Keep the words somebody typed.
@@ -1459,6 +1464,7 @@ impl App {
             _ => config.sort,
         };
         let workers = config.workers;
+        let seen = crate::versions::Seen::of(&library);
         let mut app = Self {
             library,
             config,
@@ -1507,6 +1513,7 @@ impl App {
             ruleset_form: None,
             ruleset_previews: Vec::new(),
             replaced_cues: None,
+            versions: None,
             fetching: Vec::new(),
             downloads_open: false,
             downloaded: Vec::new(),
@@ -1598,7 +1605,7 @@ impl App {
             tag_update_run: 0,
             watcher: crate::said::Watcher::new(),
             learned: None,
-            saver: crate::saving::Saver::new(library_path),
+            saver: crate::saving::Saver::new(library_path, seen),
             save_wanted: false,
         };
         app.load_review();
@@ -1784,6 +1791,25 @@ impl App {
                 // The demo's files are WAVs, which hold no tags, so what they
                 // would have said is made up here.
                 "update-tags" => app.show_tag_update(),
+                // Work done and saved a step at a time, as it would have been,
+                // and then an analysis that went over it.
+                "versions" => {
+                    if let Some(id) = app.library.tracks.first().map(|track| track.id) {
+                        app.save_now();
+                        app.fix_grid(id, GridFix::Nudge(crate::grid::SHOVE_MS), None);
+                        app.save_now();
+                        app.place_cue(id, 3, 90_000);
+                        app.save_now();
+                        if let Some(track) = app.library.get_mut(id) {
+                            track.bpm /= 2.0;
+                            track.cues.retain(|cue| cue.letter < 2);
+                        }
+                        app.save_now();
+                        app.selected = Some(id);
+                        app.rebuild();
+                        app.open_versions(id);
+                    }
+                }
                 // The inbox with something of each kind in it, at the spread
                 // of confidences a real batch comes back with: a picture of
                 // three matches at 99% is a picture of nothing to decide.
@@ -7042,6 +7068,9 @@ impl App {
         if self.tag_update.is_some() {
             self.update_tags_sheet(ctx);
         }
+        if self.versions.is_some() {
+            self.versions_sheet(ctx);
+        }
         if self.performance {
             self.performance_window(ctx);
         }
@@ -7603,6 +7632,9 @@ impl App {
     /// screen in — so the answer matches what is actually in front of the eye
     /// rather than the order the fields happen to be declared in.
     fn close_top_sheet(&mut self) -> bool {
+        if self.versions.take().is_some() {
+            return true;
+        }
         if self.tag_update.take().is_some() {
             return true;
         }
@@ -9037,6 +9069,7 @@ impl App {
                     rows::Action::Identify => Pending::Identify(id),
                     // The whole selection when the row is in one, as a drag
                     // from it carries.
+                    rows::Action::Restore => Pending::OpenVersions(id),
                     rows::Action::UpdateTags => match self.marked.contains(&id) {
                         true if chosen.len() > 1 => Pending::UpdateTags(chosen.clone()),
                         _ => Pending::UpdateTags(vec![id]),
@@ -9379,6 +9412,11 @@ impl App {
             if offer(ui, rows::PRECISE_CUES, rows::Action::PreciseCue.about()) {
                 let again = ui.input(|i| i.modifiers.shift);
                 self.pending.push(Pending::PreciseCue(track.id, again));
+            }
+            // Not through `offer`: it reads no audio, so a missing file is no
+            // reason to refuse it.
+            if ui.button(rows::RESTORE).on_hover_text(rows::Action::Restore.about()).clicked() {
+                self.pending.push(Pending::OpenVersions(track.id));
             }
             // Its own entry rather than only a step inside the ones above,
             // because somebody who knows which record this is should be able
@@ -11098,6 +11136,7 @@ impl App {
                         touched = true;
                     }
                 }
+                Pending::OpenVersions(id) => self.open_versions(id),
                 Pending::ReplaceCues(id) => {
                     self.replace_hot_cues(id);
                     touched = true;
