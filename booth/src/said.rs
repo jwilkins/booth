@@ -16,7 +16,7 @@
 //! has its blanks filled and nothing replaced; the rest is for **Update
 //! tags**, which shows both answers and asks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -83,7 +83,7 @@ impl Field {
 
 /// When a file was last written and how long it is, which is how one that has
 /// not been touched is known without reading it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Stamp {
     /// Milliseconds since the epoch.
     pub modified: u64,
@@ -243,7 +243,7 @@ type Wake = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 /// answer.
 pub struct Watcher {
     ask: Option<mpsc::Sender<Asked>>,
-    answers: mpsc::Receiver<(u32, Said)>,
+    answers: mpsc::Receiver<Answer>,
     /// When each file was last asked about, so that a row is not a question a
     /// frame.
     asked: HashMap<PathBuf, Instant>,
@@ -254,6 +254,18 @@ struct Asked {
     id: u32,
     path: PathBuf,
     known: Option<Stamp>,
+    /// The collection does not know how long it plays for.
+    unmeasured: bool,
+}
+
+/// What looking at one track's file found out.
+pub struct Answer {
+    pub id: u32,
+    pub path: PathBuf,
+    /// Its tags, where it has been written since they were last read.
+    pub said: Option<Said>,
+    /// How long its header says it is, where the collection did not know.
+    pub secs: Option<f64>,
 }
 
 impl Default for Watcher {
@@ -269,19 +281,33 @@ impl Watcher {
         let (answer, answers) = mpsc::channel();
         let waking = wake.clone();
         let started = std::thread::Builder::new().name("rereading tags".into()).spawn(move || {
-            while let Ok(Asked { id, path, known }) = questions.recv() {
+            // Files whose headers do not say how long they are, so that one
+            // left on the screen is not opened again every few seconds.
+            let mut silent: HashSet<(PathBuf, Stamp)> = HashSet::new();
+            while let Ok(Asked { id, path, known, unmeasured }) = questions.recv() {
                 let Ok(stamp) = Stamp::of(&path) else { continue };
-                if Some(stamp) == known || !stamp.settled() {
+                if !stamp.settled() {
                     continue;
                 }
-                let said = match Said::read(&path) {
-                    Ok(said) => said,
-                    Err(problem) => {
-                        crate::debug!("rereading {}: {problem:#}", path.display());
-                        continue;
-                    }
+                let said = match Some(stamp) == known {
+                    true => None,
+                    false => Said::read(&path)
+                        .map_err(|e| crate::debug!("rereading {}: {e:#}", path.display()))
+                        .ok(),
                 };
-                if answer.send((id, said)).is_err() {
+                let mut secs = None;
+                // Scrolling past a file must not be what downloads it.
+                let look = unmeasured && !crate::missing::only_online(&path);
+                if look && !silent.contains(&(path.clone(), stamp)) {
+                    secs = booth_cli::audio::decode::header_secs(&path);
+                    if secs.is_none() {
+                        silent.insert((path.clone(), stamp));
+                    }
+                }
+                if said.is_none() && secs.is_none() {
+                    continue;
+                }
+                if answer.send(Answer { id, path, said, secs }).is_err() {
                     break;
                 }
                 if let Some(wake) = waking.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -316,11 +342,12 @@ impl Watcher {
                 id: track.id,
                 path: track.path.clone(),
                 known: known.map(|said| said.stamp),
+                unmeasured: track.duration_secs <= 0.0,
             });
         }
     }
 
-    pub fn answers(&self) -> Vec<(u32, Said)> {
+    pub fn answers(&self) -> Vec<Answer> {
         self.answers.try_iter().collect()
     }
 }

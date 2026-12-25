@@ -582,8 +582,8 @@ inspector.
 
 ## What the columns mean
 
-Artist, Title, BPM, Key, Energy, Genre, Stems, Location. **Click a heading to sort by
-it**; click again to reverse. Names start forwards, measurements start at the
+Artist, Title, Length, BPM, Key, Energy, Genre, Stems, Location. **Click a heading to
+sort by it**; click again to reverse. Names start forwards, measurements start at the
 loud end, and the choice is remembered between runs.
 
 **A playlist opens in its own order.** A set is put together in an order, so in
@@ -596,18 +596,26 @@ collection's sort is left as it was. The collection has no order of its own, so
 the **#** column is not laid out there.
 
 The header stays put when the list is scrolled, and it is where the columns are
-worked. **Drag a boundary between two headings** to make one wider and the one
-beside it narrower; the pair keeps its total, so nothing further along the row
-shuffles under the pointer. **Right-click the header** for which columns there
-are at all: every column is listed whether it is showing or not, so one turned
+worked. **Drag a boundary between two headings** to resize the column on its
+left. The room comes from the columns of names to its right (Artist, Title,
+Genre, Location), nearest first, and the numbers in between slide along at the
+width they had. **Double-click a boundary** to make the column as wide as the
+longest thing in it. **Right-click the header** for which columns there are at
+all: every column is listed whether it is showing or not, so one turned
 off can be turned back on, and **Reset to default** puts the whole lot back.
 The last column cannot be turned off — the menu to undo it lives on the header.
 
 Widths and which columns are on are remembered between runs, alongside the sort
-and the panel sizes. The list always fills the window: what is left over goes to
-the last column, and a window too narrow for the widths scales them all down
-rather than pushing one off the edge, because a column you cannot see is
-indistinguishable from one you turned off.
+and the panel sizes. The list always fills the window: the numbers keep their
+width, because half a tempo is a different tempo, and the names share what is
+left in proportion. When that would cut the names too short to tell apart,
+Stems is left out first, then Location, Genre, Energy, Length and Key, until the
+list is wider. The right-click menu marks those **(no room)**, so one that is
+waiting for space does not look like one you turned off. The Missing list always
+keeps Location.
+
+A length comes from the file's header until the track is analysed, which
+measures it. A few files do not say, and show a dash until then.
 
 A track with nothing in the column always sorts last, whichever way round — an
 ungridded track is not slower than every other track, and reversing a sort must
