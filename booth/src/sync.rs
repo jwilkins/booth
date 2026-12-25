@@ -6,10 +6,11 @@
 //! command, which reads its own output back with a parser that shares no code
 //! with the writer. Neither half is allowed to stand in for the other.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::library::{Drive, Library, Stamp, Track};
+use booth_cli::export::keep::{OnDrive, Others, Put};
 use booth_cli::export::settings::{self, Kind, Step};
 pub use booth_cli::volume::bytes;
 use booth_cli::volume::{free_space, nearest_existing, ANALYSIS_ALLOWANCE};
@@ -87,6 +88,94 @@ impl Plan {
     /// Every track the write would touch, in the order it would touch them.
     pub fn writes(&self) -> Vec<u32> {
         self.add.iter().chain(self.update.iter().map(|(id, _)| id)).copied().collect()
+    }
+}
+
+/// What this collection put on `drive`, so that a sync can tell it from what
+/// something else did.
+///
+/// Worked out for a drive last written before that was recorded: every
+/// playlist the collection has, holding every file it wrote. A playlist it has
+/// since renamed or deleted is then nobody's and stays on the stick, where it
+/// can be taken off by hand. The other mistake would take off a playlist that
+/// exists nowhere else.
+pub fn put_there(library: &Library, drive: &Drive) -> Vec<Put> {
+    if let Some(put) = &drive.put {
+        return put.clone();
+    }
+    let files: Vec<String> = drive
+        .written
+        .iter()
+        .flat_map(|w| w.row.iter().chain(w.stems.iter().map(|(_, row)| row)))
+        .map(|row| row.file_path.clone())
+        .collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    library
+        .playlists
+        .iter()
+        .map(|p| Put { name: p.name.clone(), folder: p.folder.clone(), files: files.clone() })
+        .collect()
+}
+
+/// What a stick has to say about the record this collection keeps of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stick {
+    /// Where the stick was, so that what it said is not taken for another's.
+    pub root: PathBuf,
+    /// What is on it that this collection did not put there, or why that
+    /// could not be read.
+    pub others: Result<Others, String>,
+    /// Tracks this collection put on whose files are still there and which
+    /// the drive's own list no longer names. Another computer syncing the
+    /// stick used to do this.
+    pub unlisted: Vec<u32>,
+    /// Tracks the record says are there and whose files are not.
+    pub absent: Vec<u32>,
+}
+
+/// Set the stick against the collection's record of it.
+pub fn stick(library: &Library, drive: &Drive, key: Option<&str>) -> Stick {
+    let root = &drive.path;
+    let there = |path: &str| root.join(path.trim_start_matches('/')).is_file();
+    let absent: Vec<u32> = drive
+        .written
+        .iter()
+        .filter(|w| {
+            let mut rows = w.row.iter().chain(w.stems.iter().map(|(_, row)| row));
+            rows.any(|row| !there(&row.file_path) || !there(&row.analyze_path))
+        })
+        .map(|w| w.id)
+        .collect();
+    let key = booth_cli::rekordbox::onelibrary_key(key);
+    match OnDrive::read(root, key.as_deref()) {
+        Err(e) => Stick {
+            root: root.clone(),
+            others: Err(format!("{e:#}")),
+            unlisted: Vec::new(),
+            absent,
+        },
+        Ok(on_drive) => {
+            let listed: HashSet<String> =
+                on_drive.tracks().map(|t| t.file_path.to_lowercase()).collect();
+            let unlisted = drive
+                .written
+                .iter()
+                .filter(|w| !absent.contains(&w.id))
+                .filter(|w| {
+                    let row = w.row.as_ref();
+                    row.is_some_and(|row| !listed.contains(&row.file_path.to_lowercase()))
+                })
+                .map(|w| w.id)
+                .collect();
+            Stick {
+                root: root.clone(),
+                others: Ok(on_drive.others(&put_there(library, drive))),
+                unlisted,
+                absent,
+            }
+        }
     }
 }
 
@@ -1122,6 +1211,24 @@ mod tests {
             tracks: ids.clone(),
         });
         (library, ids)
+    }
+
+    #[test]
+    fn a_drive_written_before_playlists_were_recorded_claims_only_the_collections_own() {
+        let mut library = Library::default();
+        library.add_playlist("Peak", "Sat").unwrap();
+        let row = booth_cli::export::pdb::Track {
+            file_path: "/Contents/a.mp3".into(),
+            ..Default::default()
+        };
+        let written = vec![Written { id: 1, row: Some(row), ..Default::default() }];
+        let drive = Drive { written, ..Default::default() };
+        let put = put_there(&library, &drive);
+        assert_eq!(put.len(), 1);
+        assert_eq!((put[0].folder.as_str(), put[0].name.as_str()), ("Sat", "Peak"));
+        assert_eq!(put[0].files, ["/Contents/a.mp3"]);
+        // A stick this computer has never written: nothing on it is its own.
+        assert!(put_there(&library, &Drive::default()).is_empty());
     }
 
     fn drive_for(library: &Library, written: &[u32]) -> Drive {

@@ -2291,8 +2291,8 @@ the stick, a file it will not open (FLAC on a nexus, 96 kHz on a nexus 2), and
 the analysis files it reads that are missing (a CDJ-3000 without the `.2EX` has
 no three-band waveform). It reads drives other programs wrote as well as Booth's
 — rekordbox's own exports are among what it was checked on — and repairs
-neither: for a drive Booth syncs, the next write rebuilds both databases from
-one description, which is the repair. `booth-cli audit /Volumes/USB` is the same
+neither: for a drive only this copy of Booth syncs, the next write rebuilds both
+databases from one description, which is the repair. `booth-cli audit /Volumes/USB` is the same
 from the terminal.
 
 **Include stems** puts each track's vocals, drums and melody on the drive with
@@ -2320,7 +2320,28 @@ analysis is now wrong, and they go on again with it. Anything that cannot be
 carried — a collection written before its rows were kept, a kit re-rendered to
 another format, a write that failed — is simply prepared afresh, which costs a
 decode and is always right. **Rewrite everything** drops the record entirely,
-for a drive something else has been at.
+for a drive something else has been at. What something else put there stays then
+too.
+
+**A stick from another computer keeps what is on it.** Each computer's
+collection knows only what it put on a stick itself. A sync used to make the
+stick's databases from that alone, so one more playlist added from a second
+computer took every other playlist off the player, with the music still there
+and nothing listing it. Now the stick's own databases are read first. Playlists
+and tracks this collection did not put there stay, whether another copy of Booth
+or rekordbox did, and the **Keep** line names them. A playlist of the same name
+in the same folder becomes one: this collection's order, then whatever else was
+in it. What this collection did put there is still its own to change or take
+off, except a track somebody else's playlist uses.
+
+**Take these off the drive** gives the old behaviour for one write. Either way, the databases as they were are copied to
+`~/.cache/booth/drive-databases/` first. A stick whose databases cannot be read
+is not written at all unless **Write without keeping it** is ticked, and one where a different song has
+the same artist folder and file name keeps the song it has.
+
+**Put back** counts tracks this collection put on that the stick still holds
+and no longer lists, which is what a sync from another computer used to leave.
+Writing lists them again without copying anything.
 
 The sheet lists what would happen, then the preflight — every check on it is a
 state that looks fine in a file browser and fails in a booth: 32-bit float

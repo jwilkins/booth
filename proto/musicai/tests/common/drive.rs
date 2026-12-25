@@ -104,6 +104,7 @@ pub fn args_for(inputs: Vec<PathBuf>) -> ExportArgs {
         no_onelibrary: false,
         companions: Vec::new(),
         already: Vec::new(),
+        keep: None,
         prepared: Vec::new(),
         settings: Vec::new(),
     }

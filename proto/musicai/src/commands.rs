@@ -17,6 +17,7 @@ use crate::cli::{
 };
 use crate::discover;
 use crate::export::image::{capacity_for, Destination, DriveImage};
+use crate::export::keep::{OnDrive, Put};
 use crate::export::landing::DriveFault;
 use crate::export::{anlz, pdb, waveform, BeatGrid};
 use crate::loudness::{self, Loudness};
@@ -288,6 +289,26 @@ fn playlist_tree(
     rows
 }
 
+/// The directory and the number of an analysis file, from the path its
+/// track's row gives: `…/00000001/ANLZ0002.DAT` is 2.
+fn numbered_file(analyze_path: &str) -> Option<(&str, u32)> {
+    let (dir, file) = analyze_path.rsplit_once('/')?;
+    let number = file.trim_start_matches("ANLZ").split('.').next()?.parse().unwrap_or(0);
+    Some((dir, number))
+}
+
+/// Count an analysis file already on the drive as taken.
+fn occupy(occupied: &mut HashMap<String, u32>, analyze_path: &str) {
+    if let Some((dir, number)) = numbered_file(analyze_path) {
+        let next = occupied.entry(dir.to_string()).or_insert(0);
+        *next = (*next).max(number + 1);
+    }
+}
+
+fn is_ours(ours: &[Put], file_path: &str) -> bool {
+    ours.iter().flat_map(|put| &put.files).any(|file| file.eq_ignore_ascii_case(file_path))
+}
+
 /// Build a drive: the audio, the analysis files, and the database that indexes
 /// them.
 /// Returns the drive's rows and the files they were made from, so that a
@@ -331,6 +352,18 @@ pub fn export(
     if let (Some(root), false, false) = (&args.drive, args.dry_run, args.no_space_check) {
         room_for(root, &files, reporter)?;
     }
+    // What is on the drive already, read before anything is written to it: a
+    // drive whose databases cannot be read is one whose playlists cannot be
+    // kept, and the time to stop is while it still has them.
+    let onelibrary_key = crate::rekordbox::onelibrary_key(args.onelibrary_key.as_deref());
+    let there = match (&args.drive, &args.keep) {
+        (Some(root), Some(_)) => OnDrive::read(root, onelibrary_key.as_deref()).context(
+            "what is already on this drive cannot be read, so it cannot be kept, and nothing \
+             was written",
+        )?,
+        _ => OnDrive::default(),
+    };
+    let ours: &[Put] = args.keep.as_deref().unwrap_or_default();
     let destination = match args.dry_run {
         true => None,
         false => Some(open_destination(args, &files, reporter)?),
@@ -363,17 +396,9 @@ pub fn export(
     // first. What is already on the drive counts, which is why this starts
     // from the rows being carried.
     let mut occupied: HashMap<String, u32> = HashMap::new();
-    for (_, row) in &args.already {
-        if let Some((dir, file)) = row.analyze_path.rsplit_once('/') {
-            let number = file
-                .trim_start_matches("ANLZ")
-                .split('.')
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-                .unwrap_or(0);
-            let next = occupied.entry(dir.to_string()).or_insert(0);
-            *next = (*next).max(number + 1);
-        }
+    let on_it = args.already.iter().map(|(_, row)| &row.analyze_path);
+    for path in on_it.chain(there.tracks().map(|row| &row.analyze_path)) {
+        occupy(&mut occupied, path);
     }
 
     // The drive failing a write, and the file it failed on. Everything stops
@@ -398,7 +423,29 @@ pub fn export(
         for (path, result) in chunk.iter().zip(prepared) {
             match result {
                 Ok(mut prepared) => {
-                    prepared.place(&mut occupied);
+                    let Some(track) = &prepared.track else { continue };
+                    match there.track(&track.file_path) {
+                        // Another song somebody else put there, whose name
+                        // happens to be the same. Copying this one over it
+                        // would leave their playlists playing it.
+                        Some(row) if row.title != track.title && !is_ours(ours, &row.file_path) => {
+                            failures.push((
+                                path.clone(),
+                                anyhow::anyhow!(
+                                    "the drive already has {:?} at {}, put there by something \
+                                     else, so this was left off rather than copied over it",
+                                    row.title,
+                                    row.file_path
+                                ),
+                            ));
+                            continue;
+                        }
+                        // Written again where it was. A second numbered file
+                        // beside the first would leave the player the old one
+                        // to find.
+                        Some(row) if prepared.place_over(&row.analyze_path) => {}
+                        _ => prepared.place(&mut occupied),
+                    }
                     let Some(track) = &prepared.track else { continue };
                     lines.push(format!(
                         "{} -> {} ({:.2} BPM{}, {} beats, {} phrases, {} cues)",
@@ -487,7 +534,33 @@ pub fn export(
             history: Vec::new(),
         };
         let building = std::time::Instant::now();
-        let bytes = database.to_bytes()?;
+        let analysed = crate::export::onelibrary::analysed_bits(args.analysed_bits);
+        // The drive's own databases with this write put into them, where they
+        // hold anything it did not make. Its rows stay the bytes they were.
+        let merged = there.with(ours, &database, onelibrary_key.as_deref(), analysed)?;
+        if let Some(merged) = &merged {
+            // The ids a track has on the drive, which are the ones the next
+            // write has to carry.
+            for ((_, row), track) in made.iter_mut().zip(&merged.tracks) {
+                row.id = track.id;
+            }
+            let others = there.others(ours);
+            lines.push(format!(
+                "kept what was already on the drive: {} and {}",
+                report::plural(others.playlists.len(), "playlist"),
+                report::plural(others.tracks, "track")
+            ));
+            if let (Some(root), false) = (&args.drive, args.dry_run) {
+                let legacy = there.legacy.as_ref().map(|(b, _)| b.as_slice());
+                let newer = there.newer.as_ref().map(|(b, _)| b.as_slice());
+                let kept = keep_databases(root, legacy, newer)?;
+                lines.push(format!("the databases as they were are kept in {}", kept.display()));
+            }
+        }
+        let bytes = match &merged {
+            Some(merged) => merged.legacy.clone(),
+            None => database.to_bytes()?,
+        };
         report::detail(
             reporter,
             format!(
@@ -506,9 +579,17 @@ pub fn export(
         // looking at the same stick and seeing two different drives, which is
         // the failure that firmware 3.30 turned into a room full of DJs with
         // no playlists. Nothing is written until both are in hand.
-        let onelibrary = match args.no_onelibrary {
-            true => None,
-            false => build_onelibrary(args, &database, reporter)?,
+        let onelibrary = match (args.no_onelibrary, &merged) {
+            (true, _) => None,
+            (false, None) => build_onelibrary(args, &database, reporter)?,
+            // None where the drive has none. One made here would list only
+            // this write's tracks, and a newer player would show those and
+            // hide the rest.
+            (false, Some(merged)) => merged
+                .newer
+                .clone()
+                .zip(onelibrary_key.clone())
+                .map(|(bytes, key)| BuiltOneLibrary { key, bytes }),
         };
 
         match &destination {
@@ -550,6 +631,11 @@ pub fn export(
                 lines.push(match args.no_onelibrary {
                     true => format!(
                         "left {} off the drive, as asked: only the legacy database is on it",
+                        crate::export::onelibrary::DRIVE_PATH
+                    ),
+                    false if merged.is_some() => format!(
+                        "the drive has no {}, so the players that read only that show nothing \
+                         on it, as before",
                         crate::export::onelibrary::DRIVE_PATH
                     ),
                     false => crate::rekordbox::no_onelibrary_key(),
@@ -740,19 +826,7 @@ fn add_to_drive(
     let onelibrary = match newer.is_file() {
         false => None,
         true => {
-            // A write-ahead log beside it holds changes the file does not
-            // have yet. Adding to the file alone and putting it back would
-            // lose them, or leave the log describing a file it no longer
-            // matches.
-            let mut log = newer.clone().into_os_string();
-            log.push("-wal");
-            if std::fs::metadata(PathBuf::from(log)).is_ok_and(|m| m.len() > 0) {
-                bail!(
-                    "{} has a write-ahead log beside it that has not been folded in. Eject the \
-                     drive from rekordbox, plug it back in, and try again",
-                    onelibrary::DRIVE_PATH
-                );
-            }
+            crate::export::keep::nothing_waiting(&newer)?;
             let Some(key) = crate::rekordbox::onelibrary_key(args.onelibrary_key.as_deref()) else {
                 bail!(
                     "the drive has a {} and there is no key to add to it with; adding to {} \
@@ -777,16 +851,7 @@ fn add_to_drive(
         library.tracks.iter().map(|t| t.file_path.to_lowercase()).collect();
     let mut occupied: HashMap<String, u32> = HashMap::new();
     for track in &library.tracks {
-        if let Some((dir, file)) = track.analyze_path.rsplit_once('/') {
-            let number = file
-                .trim_start_matches("ANLZ")
-                .split('.')
-                .next()
-                .and_then(|n| n.parse::<u32>().ok())
-                .unwrap_or(0);
-            let next = occupied.entry(dir.to_string()).or_insert(0);
-            *next = (*next).max(number + 1);
-        }
+        occupy(&mut occupied, &track.analyze_path);
     }
 
     let mut adding = Vec::new();
@@ -840,7 +905,8 @@ fn add_to_drive(
         let sources: Vec<PathBuf> = adding.iter().map(|(source, _)| source.clone()).collect();
         room_for(drive, &sources, reporter)?;
     }
-    let kept = keep_databases(drive, &legacy, onelibrary.as_ref().map(|(b, _)| b.as_slice()))?;
+    let kept =
+        keep_databases(drive, Some(&legacy), onelibrary.as_ref().map(|(b, _)| b.as_slice()))?;
     lines.push(format!("the databases as they were are kept in {}", kept.display()));
 
     let destination = Destination::Directory(drive.to_path_buf());
@@ -926,19 +992,43 @@ fn add_to_drive(
     Ok(lines)
 }
 
+/// Keep a copy of whatever databases a drive has, before a write that takes
+/// off what somebody else put there. Read as bytes and nothing more, because
+/// one that will not parse is exactly the one worth having a copy of. `None`
+/// when the drive has neither.
+pub fn keep_databases_of(drive: &Path) -> Result<Option<PathBuf>> {
+    let read = |at: &str| match std::fs::read(drive.join(at.trim_start_matches('/'))) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {at}")),
+    };
+    let legacy = read(crate::volume::LEGACY_DATABASE)?;
+    let newer = read(crate::export::onelibrary::DRIVE_PATH)?;
+    if legacy.is_none() && newer.is_none() {
+        return Ok(None);
+    }
+    keep_databases(drive, legacy.as_deref(), newer.as_deref()).map(Some)
+}
+
 /// Copy a drive's databases somewhere off the drive before they are replaced.
 ///
-/// Under `~/.cache/booth/drive-databases/<drive>/<seconds>/`. Adding to a
-/// drive is the first thing this program does to one it did not make, and if
-/// the player turns out not to like the result, these are what put it back.
-fn keep_databases(drive: &Path, legacy: &[u8], onelibrary: Option<&[u8]>) -> Result<PathBuf> {
+/// Under `~/.cache/booth/drive-databases/<drive>/<seconds>/`. These are drives
+/// holding what something else put there, and if the player turns out not to
+/// like the result, these are what put it back.
+fn keep_databases(
+    drive: &Path,
+    legacy: Option<&[u8]>,
+    onelibrary: Option<&[u8]>,
+) -> Result<PathBuf> {
     let name = drive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let base = crate::fetch::models_dir()
         .and_then(|models| models.parent().map(Path::to_path_buf))
         .unwrap_or_else(std::env::temp_dir);
     let at = base.join("drive-databases").join(name).join(crate::clock::now().to_string());
     std::fs::create_dir_all(&at).with_context(|| format!("creating {}", at.display()))?;
-    std::fs::write(at.join("export.pdb"), legacy)?;
+    if let Some(bytes) = legacy {
+        std::fs::write(at.join("export.pdb"), bytes)?;
+    }
     if let Some(bytes) = onelibrary {
         std::fs::write(at.join("exportLibrary.db"), bytes)?;
     }
@@ -1016,18 +1106,32 @@ impl Prepared {
     /// for: the second one takes `ANLZ0001`, and the player tells them apart by
     /// the path each file names inside itself.
     fn place(&mut self, occupied: &mut HashMap<String, u32>) {
-        let Some(track) = &mut self.track else { return };
-        let Some(dir) = self
-            .analysis
-            .first()
-            .and_then(|(at, _)| at.rsplit_once('/'))
-            .map(|(dir, _)| dir.to_string())
-        else {
-            return;
-        };
+        let Some(dir) = self.analysis_dir() else { return };
         let next = occupied.entry(dir.clone()).or_insert(0);
-        let names = anlz::analysis_paths(&dir, *next);
+        self.numbered(&dir, *next);
         *next += 1;
+    }
+
+    /// Take the numbered file this track already has on the drive. False when
+    /// that is not in the directory a player looks for it in.
+    fn place_over(&mut self, analyze_path: &str) -> bool {
+        let Some(dir) = self.analysis_dir() else { return false };
+        match numbered_file(analyze_path) {
+            Some((there, number)) if there == dir => {
+                self.numbered(&dir, number);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn analysis_dir(&self) -> Option<String> {
+        self.analysis.first()?.0.rsplit_once('/').map(|(dir, _)| dir.to_string())
+    }
+
+    fn numbered(&mut self, dir: &str, number: u32) {
+        let Some(track) = &mut self.track else { return };
+        let names = anlz::analysis_paths(dir, number);
         for (slot, name) in self.analysis.iter_mut().zip(names.iter()) {
             slot.0.clone_from(name);
         }
