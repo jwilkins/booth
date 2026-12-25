@@ -238,7 +238,7 @@ cargo test --workspace
 `--workspace`, because a plain `cargo test` runs only Booth's own — the same reason a plain
 `cargo build` builds only Booth. Everything is offline: what would talk to AcoustID or
 MusicBrainz is `#[ignore]`d and run on purpose. `.github/workflows/ci.yml` runs the suite,
-clippy with warnings as errors, and a format check on every push.
+clippy with warnings as errors, and a format check on every pull request.
 
 Two sets of tests are about drives in the field rather than drives in the abstract.
 `proto/musicai/tests/field_reports.rs` turns bug reports against rekordbox and against other
