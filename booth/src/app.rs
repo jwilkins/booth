@@ -7127,12 +7127,16 @@ struct Checked {
 fn separator_program(ui: &mut Ui, config: &mut Config) -> bool {
     let mut changed = false;
     let edit = ui
-        .add(
-            egui::TextEdit::singleline(&mut config.separator_program)
-                .desired_width(ui.available_width())
-                .hint_text("Path to audio-separator or mlx-audio-separator")
-                .font(theme::mono(11.0)),
-        )
+        .horizontal(|ui| {
+            ui.label("Program");
+            ui.add(
+                egui::TextEdit::singleline(&mut config.separator_program)
+                    .desired_width(ui.available_width())
+                    .hint_text("Path to audio-separator or mlx-audio-separator")
+                    .font(theme::mono(11.0)),
+            )
+        })
+        .inner
         .on_hover_text(
             "Leave empty to use the one Booth comes with, or whichever is installed. A folder \
              with either program in it works too.",
@@ -19007,6 +19011,35 @@ mod tests {
             harness.run();
             let stopping = &harness.state().fetching[0];
             assert!(stopping.stop.load(std::sync::atomic::Ordering::Relaxed));
+        }
+
+        #[test]
+        fn settings_takes_a_path_for_the_roformers_program_and_says_what_it_will_run() {
+            let mut app = app("settings-separator");
+            let folder = app.library_path().with_file_name("venv");
+            std::fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("mlx-audio-separator");
+            app.config.separator_program = program.display().to_string();
+            app.settings = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 8000.0))
+                .build_state(|ctx, app: &mut App| app.settings_sheet(ctx), app);
+            harness.run();
+            assert!(
+                harness.query_by_label("There is no program there.").is_none(),
+                "demucs is chosen, and the RoFormer's program is no part of that"
+            );
+
+            harness.state_mut().config.separator = crate::config::Separator::Roformer;
+            harness.run();
+            harness.get_by_label("There is no program there.");
+
+            // There now, and named by its folder.
+            std::fs::write(&program, b"").unwrap();
+            harness.state_mut().config.separator_program = folder.display().to_string();
+            harness.run();
+            assert!(harness.query_by_label("There is no program there.").is_none());
+            harness.get_by_label(&program.display().to_string());
         }
 
         #[test]

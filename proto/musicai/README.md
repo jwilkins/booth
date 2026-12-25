@@ -300,7 +300,18 @@ brew install ffmpeg                                        # it shells out to ff
 booth-cli stems --backend roformer track.flac
 ```
 
-`[gpu]` on an NVIDIA card; `[cpu]` is also the Apple Silicon one. Python 3.12 or 3.13, not 3.14: the
+Or its port to Apple's MLX, [mlx-audio-separator](https://github.com/ssmall256/mlx-audio-separator),
+which takes the same models and options, needs no ffmpeg, and is what Booth.app carries on Apple
+silicon with macOS 14:
+
+```sh
+pipx install --python python3.12 "mlx-audio-separator[convert]"   # [convert] is not optional: it reads the models
+```
+
+Without `--roformer-bin`, the one in Booth.app is run, else `audio-separator`, else
+`mlx-audio-separator`, whichever is found first.
+
+For `audio-separator`, `[gpu]` on an NVIDIA card; `[cpu]` is also the Apple Silicon one. Python 3.12 or 3.13, not 3.14: the
 RoFormer code checks its own types with beartype, `audio-separator` pins a beartype that predates
 3.14, and under 3.14 it dies instantiating the model with a message about `stft_window_fn` and a
 type hint beartype does not support. `booth-cli` recognises that failure and says which Python to
@@ -323,7 +334,7 @@ default is under `/tmp`, which is a gigabyte fetched again after every reboot). 
 community-trained and come with no stated licence, which is why nothing here copies them
 anywhere. `--roformer-model` names another of its RoFormers (`audio-separator --list_models`),
 `--roformer-rest-model` another demucs for the rest — `--quality` picks `htdemucs_ft.yaml` or
-`htdemucs.yaml` otherwise — and `--roformer-bin` says where the program is.
+`htdemucs.yaml` otherwise — and `--roformer-bin` says where the program is, or the folder it is in.
 
 Two things it does that are worth knowing. It works at 44.1 kHz whatever it is given, so a record
 at another rate gets its stems brought back to that rate here: a stem keeps its parent's rate.
