@@ -946,6 +946,9 @@ pub fn read_record(id: u32, path: &Path, hashes: bool) -> Track {
     track.protected = matches!(track.format.as_str(), "m4a" | "m4b" | "m4p" | "mp4" | "aac")
         && booth_cli::audio::mp4::is_protected(path);
 
+    // From the header, for the list to show until an analysis measures it.
+    track.duration_secs = booth_cli::audio::decode::header_secs(path).unwrap_or_default();
+
     let metadata = booth_cli::tag::read_metadata(path).unwrap_or_default();
     if let Ok(stamp) = crate::said::Stamp::of(path) {
         let said = crate::said::Said::from_metadata(path, stamp, &metadata);

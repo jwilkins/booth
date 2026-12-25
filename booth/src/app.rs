@@ -8900,6 +8900,7 @@ impl App {
     fn header(&mut self, ui: &mut Ui, total: f32) -> rows::Widths {
         let widths = match self.view {
             View::Playlist => self.config.columns.widths_in_playlist(total),
+            View::Missing => self.config.columns.widths_in_missing(total),
             _ => self.config.columns.widths(total),
         };
         let sort = self.sort_in_view();
@@ -8907,6 +8908,15 @@ impl App {
 
         if head.resized {
             self.layout_moved = true;
+        }
+        if let Some((at, (column, width))) =
+            head.fit.and_then(|at| Some((at, widths.iter().nth(at)?)))
+        {
+            let listed = self.rows.iter().filter_map(|row| row.track(&self.library));
+            // Half the list at most, or one title with everything in it would
+            // push the columns after it down to nothing.
+            let wide = rows::fitting(ui, column, at == 0, listed).min(total / 2.0);
+            self.layout_moved |= self.config.columns.drag_edge(&widths, at, wide - width);
         }
         // One click with one answer, unlike a drag: written now rather than
         // when the pointer next comes up, because there is no stream of them.
@@ -25622,6 +25632,50 @@ mod tests {
                 "the new widths never reached the settings"
             );
             assert_ne!(saved.columns, rows::Layout::default(), "nothing was actually changed");
+        }
+
+        #[test]
+        fn double_clicking_a_boundary_makes_the_column_fit_its_longest_name() {
+            let mut app = app("fit");
+            for (n, title) in
+                ["Short", "A Rather Longer Title Than The Others Have"].iter().enumerate()
+            {
+                let id = app.library.add(std::path::Path::new(&format!("/music/{n}.flac")));
+                app.library.get_mut(id).unwrap().title = title.to_string();
+            }
+            app.rebuild();
+            app.config.columns = rows::Layout::default();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1400.0, 600.0))
+                // The default is a quarter of a second a frame, and two clicks
+                // that far apart are not a double one.
+                .with_step_dt(0.05)
+                .build_ui_state(|ui, app: &mut App| app.browser(ui), app);
+            harness.run();
+
+            let header = harness.get_by_label("columns").rect();
+            let widths = harness.state().config.columns.widths(header.width());
+            let title = widths.of(rows::Column::Title).unwrap();
+            let edge = header.left() + widths.of(rows::Column::Artist).unwrap() + title;
+            let edge = egui::pos2(edge, header.center().y);
+            harness.event(egui::Event::PointerMoved(edge));
+            harness.run();
+            for pressed in [true, false, true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos: edge,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                harness.step();
+            }
+            harness.run();
+
+            let app = harness.state();
+            let fitted = app.config.columns.widths(header.width()).of(rows::Column::Title).unwrap();
+            assert!(fitted < title - 20.0 && fitted > 200.0, "{title} became {fitted}");
+            assert!(app.layout_moved, "it would not be kept");
+            assert_eq!(app.sort, rows::Sort::default(), "it sorted the list as well");
         }
 
         #[test]
