@@ -9,7 +9,8 @@
 # The measurement is the #[ignore]d test in proto/musicai/tests/speed.rs, run
 # in release — a debug build is several times slower and the page says which it
 # was, but a release number is the one worth publishing. The result lands in
-# site/speed.json; commit it and the Pages workflow publishes it.
+# site/speed.json. Merge that file to main and the Pages workflow publishes it,
+# until the Speed workflow next measures: the newest measurement is the one shown.
 set -eu
 
 # Named from where this was run, before the cd below moves away from it.

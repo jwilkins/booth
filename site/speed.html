@@ -161,7 +161,8 @@
   <h2>The number that counts is yours</h2>
   <div class="col">
     <p class="lede">Point the same test at a mounted drive and it measures that drive. The result is
-    the same file this page reads, so committing it publishes it.</p>
+    the same file this page reads. Merged into the repository, it is what this page shows until the
+    speed workflow next measures.</p>
     <pre>scripts/speed.sh /Volumes/STICK          # macOS
 scripts/speed.sh /media/$USER/STICK      # Linux
 BOOTH_SPEED_SIZES=50,500 scripts/speed.sh /Volumes/STICK</pre>
@@ -178,8 +179,8 @@ BOOTH_SPEED_SIZES=50,500 scripts/speed.sh /Volumes/STICK</pre>
 </div></footer>
 
 <script>
-// The numbers come from speed.json, written by the measurement and committed
-// beside this page. With scripting off, or no file yet, the page still says
+// The numbers come from speed.json, written by the measurement and put beside
+// this page when the site is published. With scripting off, or no file yet, the page still says
 // what is measured and how — it just has no figures in it.
 (() => {
   const fmt = (s) => {

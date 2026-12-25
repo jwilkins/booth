@@ -1,21 +1,30 @@
 name: Pages
 
 # The site is plain files — no build step, no generator, no dependencies — so
-# this only assembles the directory and hands it to Pages. The one thing it
-# assembles is the specification page, which lives in docs/ because that is
-# where it is read from the repository, and is copied in rather than duplicated
-# so the two cannot drift apart.
+# this only assembles the directory and hands it to Pages. It brings in two
+# things. The specification page lives in docs/ because that is where it is read
+# from the repository, and is copied in rather than duplicated so the two cannot
+# drift apart. The speed numbers come from the last run of the Speed workflow.
 on:
   push:
     branches: [main]
     paths:
       - "site/**"
       - "docs/booth-spec-page.html"
+      - "scripts/latest-speed.sh"
       - ".github/workflows/pages.yml"
+  # A new measurement is an artifact of the Speed workflow and not a commit, so
+  # no push announces it.
+  workflow_run:
+    workflows: [Speed]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
-# Pages needs these to publish; nothing here writes to the repository.
+# Pages needs these to publish; nothing here writes to the repository. Reading
+# actions is for fetching the measurement.
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -28,6 +37,8 @@ concurrency:
 
 jobs:
   deploy:
+    # A measurement that failed left nothing new to publish.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -41,6 +52,11 @@ jobs:
           # Pages runs Jekyll over an artifact otherwise, which would hide
           # anything whose name begins with an underscore.
           touch site/.nojekyll
+
+      - name: Take the newest speed measurement
+        run: scripts/latest-speed.sh site/speed.json
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       # The first releases of each that run on Node 24, which the runners are
       # moving to: what came before ran on Node 20, and every run said so.
