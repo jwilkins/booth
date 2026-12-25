@@ -571,7 +571,7 @@ pub enum Action {
     QuickCue,
     /// Cue from when each word is heard sung. docs/cue-rules.md 1.2.
     PreciseCue,
-    /// Go back to a grid or cues the track had before.
+    /// Go back to a grid, cues or phrases the track had before.
     Restore,
     CopyIn,
     Reveal,
@@ -590,8 +590,8 @@ pub enum Action {
 pub const QUICK_CUES: &str = "Cue from lyrics";
 /// See [`QUICK_CUES`].
 pub const PRECISE_CUES: &str = "Cue from vocals";
-/// Opens a track's earlier grids and cues, under one name in both places too.
-pub const RESTORE: &str = "Restore grid or cues\u{2026}";
+/// Opens a track's earlier grids, cues and phrases, under one name in both places too.
+pub const RESTORE: &str = "Restore grid, cues or phrases\u{2026}";
 
 impl Action {
     /// What the menu item says, given what the track already has.
@@ -656,7 +656,7 @@ impl Action {
                  to again only with shift held."
             }
             Action::Restore => {
-                "Shows the grids, hot cues and memory cues this track had before, to put any of \
+                "Shows the grids, cues and phrases this track had before, to put any of \
                  them back."
             }
             Action::UpdateTags => {

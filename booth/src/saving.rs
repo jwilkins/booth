@@ -18,7 +18,7 @@
 //! collection rather than half of a new one.
 //!
 //! Each copy is compared with the one before it on the way, to keep what a
-//! grid or a set of cues was before it changed: see [`crate::versions`].
+//! grid, a set of cues or the phrases were before it changed: see [`crate::versions`].
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -78,7 +78,7 @@ impl Saver {
                     let folder = crate::versions::folder(&path);
                     if let Some((count, why)) = seen.keep_changes(&library, &folder) {
                         let _ = fail.send(format!(
-                            "could not keep the earlier grid and cues of {}: {why}",
+                            "could not keep the earlier grid, cues and phrases of {}: {why}",
                             crate::library::plural(count, "track")
                         ));
                     }

@@ -365,7 +365,7 @@ pub struct App {
     /// The track whose hot cues were last replaced with the ruleset's, the
     /// cues it had, and whether they were being kept as rekordbox's.
     replaced_cues: Option<(u32, Vec<crate::library::CueMark>, bool)>,
-    /// The earlier grids and cues of one track, open to go back to.
+    /// The earlier grids, cues and phrases of one track, open to go back to.
     versions: Option<versions::VersionsSheet>,
     /// Models coming down, each batch on a thread of its own.
     fetching: Vec<Fetching>,
@@ -1053,7 +1053,7 @@ enum Pending {
     FitGrid(u32),
     /// Turn a grid kept beat by beat into a tempo and a downbeat.
     Flatten(u32),
-    /// Open the earlier grids and cues of a track.
+    /// Open the earlier grids, cues and phrases of a track.
     OpenVersions(u32),
     /// Open a track's words for correcting by hand.
     EditWords(u32),
@@ -1803,6 +1803,7 @@ impl App {
                         if let Some(track) = app.library.get_mut(id) {
                             track.bpm /= 2.0;
                             track.cues.retain(|cue| cue.letter < 2);
+                            track.phrases.truncate(5);
                         }
                         app.save_now();
                         app.selected = Some(id);

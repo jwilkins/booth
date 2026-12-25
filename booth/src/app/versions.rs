@@ -1,4 +1,4 @@
-//! Going back to an earlier grid or set of cues.
+//! Going back to an earlier grid, set of cues or set of phrases.
 //!
 //! The versions themselves are kept by [`crate::versions`]. This is the sheet
 //! that lists them: how the track is now on the first line, and under it each
@@ -7,7 +7,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use super::{choice, hint, how_long_ago, sheet_frame, sheet_height, time_text, App};
-use crate::library::{CueMark, Track};
+use crate::library::{CueMark, Phrase, Track};
 use crate::theme;
 use crate::versions::{self, Parts, Version};
 
@@ -60,12 +60,22 @@ fn cue_words(cues: &[&CueMark]) -> String {
     said.join("  \u{b7}  ")
 }
 
+fn phrase_words(phrases: &[Phrase]) -> String {
+    if phrases.is_empty() {
+        return "none".into();
+    }
+    let said: Vec<String> =
+        phrases.iter().map(|p| format!("{} {}", time_text(p.start_ms), p.kind)).collect();
+    said.join("  \u{b7}  ")
+}
+
 /// The wanted parts of a version, each by the name its tick has.
 fn words(version: &Version, parts: Parts) -> Vec<(&'static str, String)> {
     [
         (parts.grid, "grid", grid_words(version)),
         (parts.hot, "hot cues", cue_words(&version.hot_cues())),
         (parts.memory, "memory cues", cue_words(&version.memory_cues())),
+        (parts.phrases, "phrases", phrase_words(&version.phrases)),
     ]
     .into_iter()
     .filter(|(wanted, ..)| *wanted)
@@ -101,7 +111,9 @@ fn lines(current: &Version, offered: &[&Version], parts: Parts) -> Vec<choice::L
         }
         .stacked();
         match alike {
-            true => line.context("Only cue colours or thousandths of a second differ."),
+            true => {
+                line.context("Only cue colours, phrase ends or thousandths of a second differ.")
+            }
             false => line,
         }
     }));
@@ -110,7 +122,7 @@ fn lines(current: &Version, offered: &[&Version], parts: Parts) -> Vec<choice::L
 
 impl App {
     pub(super) fn open_versions(&mut self, id: u32) {
-        // A stem's grid and cues are its track's.
+        // A stem's grid, cues and phrases are its track's.
         let id = crate::library::family(id);
         if self.library.get(id).is_some() {
             self.versions = Some(VersionsSheet { id, parts: Parts::ALL, read: None });
@@ -122,14 +134,18 @@ impl App {
         let Some(track) = self.library.get_mut(id) else { return };
         version.put_back(track, parts);
         let title = track.display_title();
-        let what: Vec<&str> =
-            [(parts.grid, "grid"), (parts.hot, "hot cues"), (parts.memory, "memory cues")]
-                .into_iter()
-                .filter_map(|(wanted, name)| wanted.then_some(name))
-                .collect();
+        let what: Vec<&str> = [
+            (parts.grid, "grid"),
+            (parts.hot, "hot cues"),
+            (parts.memory, "memory cues"),
+            (parts.phrases, "phrases"),
+        ]
+        .into_iter()
+        .filter_map(|(wanted, name)| wanted.then_some(name))
+        .collect();
         let what = what.join(", ");
         crate::info!("#{id} {what} restored from {:?}", version.at);
-        self.note(format!("Restored an earlier {what} on {title}."), theme::go());
+        self.note(format!("Restored earlier {what} on {title}."), theme::go());
         // What **Put hot cues back** would put back is not what went last.
         if (parts.hot || parts.memory)
             && self.replaced_cues.as_ref().is_some_and(|(of, ..)| *of == id)
@@ -157,7 +173,7 @@ impl App {
 
         let mut open = true;
         let mut answer = None;
-        choice::sheet(ctx, "versions", "Earlier grids and cues")
+        choice::sheet(ctx, "versions", "Earlier grids, cues and phrases")
             .open(&mut open)
             .resizable(true)
             .default_width(760.0)
@@ -184,7 +200,7 @@ fn body(ui: &mut Ui, track: &Track, sheet: &mut VersionsSheet) -> Option<Answer>
     ui.label(RichText::new(track.display_title()).strong().color(theme::text()));
     hint(
         ui,
-        "Booth keeps a version each time this track's grid or cues change. Restoring one is a \
+        "Booth keeps a version each time this track's grid, cues or phrases change. Restoring one is a \
          change too, so nothing here is lost by trying it.",
     );
     ui.add_space(6.0);
@@ -196,6 +212,8 @@ fn body(ui: &mut Ui, track: &Track, sheet: &mut VersionsSheet) -> Option<Answer>
             .on_hover_text("The cues on the A to H buttons, loops included.");
         ui.checkbox(&mut sheet.parts.memory, "Memory cues")
             .on_hover_text("The unlettered cues, the start marker among them.");
+        ui.checkbox(&mut sheet.parts.phrases, "Phrases")
+            .on_hover_text("The sections on the phrase strip.");
     });
     ui.add_space(6.0);
 

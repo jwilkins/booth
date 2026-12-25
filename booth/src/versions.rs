@@ -1,14 +1,15 @@
-//! Every grid and set of cues a track has had, so an older one can be put back.
+//! Every grid, set of cues and set of phrases a track has had, so an older one
+//! can be put back.
 //!
 //! A grid nudged into place and a cue set by ear are work nothing can measure
-//! again, and there are a dozen ways to lose them: an analysis, a ruleset, a
+//! again, nor are phrases corrected by hand, and there are a dozen ways to lose them: an analysis, a ruleset, a
 //! grid fitted through the wrong marks, a drive's edits taken by mistake, a
 //! slip of the hand. So each state a track's prep has been in is kept, and
 //! any of them can be put back, whole or in part.
 //!
 //! # Where a version comes from
 //!
-//! Not from the places that change a grid or a cue. There are more than twenty
+//! Not from the places that change a grid, a cue or a phrase. There are more than twenty
 //! of those and there will be more, and one that forgot to say so would be the
 //! one that lost somebody's work. It comes from the saving instead: nothing is
 //! kept that is not saved, so comparing each copy of the collection on its way
@@ -40,14 +41,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::library::{now, CueMark, Library, Track, BEATS_PER_BAR};
+use crate::library::{now, CueMark, Library, Phrase, Track, BEATS_PER_BAR};
 
 /// The most versions kept of one track.
 ///
 /// Past it the oldest goes, except the very first, which is what the track had
 /// before anything here was done to it: rekordbox's cues, usually. A version is
-/// about two kilobytes, so this is a fifth of a megabyte for a track worked on
-/// harder than anybody works on one.
+/// about two kilobytes, or nine on a grid that bends, so this is at most a
+/// megabyte for a track worked on harder than anybody works on one.
 const MOST: usize = 100;
 
 /// Slides of a grid no further apart than this many seconds are one change.
@@ -63,17 +64,19 @@ pub struct Parts {
     pub grid: bool,
     pub hot: bool,
     pub memory: bool,
+    pub phrases: bool,
 }
 
 impl Parts {
-    pub const ALL: Self = Self { grid: true, hot: true, memory: true };
+    pub const ALL: Self = Self { grid: true, hot: true, memory: true, phrases: true };
+    pub const NONE: Self = Self { grid: false, hot: false, memory: false, phrases: false };
 
     pub fn any(self) -> bool {
-        self.grid || self.hot || self.memory
+        self.grid || self.hot || self.memory || self.phrases
     }
 }
 
-/// A track's grid and cues, as they were at one time.
+/// A track's grid, cues and phrases, as they were at one time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Version {
     /// When the track came to be like this, in seconds since the epoch. `None`
@@ -97,11 +100,14 @@ pub struct Version {
     /// In the order the track had them, which decides which memory cue is the
     /// start.
     pub cues: Vec<CueMark>,
+    pub phrases: Vec<Phrase>,
     /// Whether an analysis was to leave these alone, as rekordbox's.
     #[serde(default)]
     pub kept_grid: bool,
     #[serde(default)]
     pub kept_cues: bool,
+    #[serde(default)]
+    pub kept_phrases: bool,
 }
 
 impl Version {
@@ -118,8 +124,10 @@ impl Version {
             first_beat_ms: crate::grid::first_beat(track),
             tempo_octave: track.tempo_octave.clone(),
             cues: track.cues.clone(),
+            phrases: track.phrases.clone(),
             kept_grid: track.from_rekordbox.grid,
             kept_cues: track.from_rekordbox.cues,
+            kept_phrases: track.from_rekordbox.phrases,
         }
     }
 
@@ -132,11 +140,12 @@ impl Version {
             && self.downbeat_ms == track.downbeat_ms
             && self.beat_ms == track.beat_ms
             && self.cues == track.cues
+            && self.phrases == track.phrases
     }
 
     /// Whether there is nothing here to go back to.
     fn is_empty(&self) -> bool {
-        !self.has_grid && self.cues.is_empty()
+        !self.has_grid && self.cues.is_empty() && self.phrases.is_empty()
     }
 
     /// Whether the two would look and play the same, in these parts.
@@ -144,6 +153,7 @@ impl Version {
         (!parts.grid || self.same_grid(other))
             && (!parts.hot || same_cues(&self.hot_cues(), &other.hot_cues()))
             && (!parts.memory || same_cues(&self.memory_cues(), &other.memory_cues()))
+            && (!parts.phrases || self.phrases == other.phrases)
     }
 
     fn same_grid(&self, other: &Self) -> bool {
@@ -210,6 +220,10 @@ impl Version {
             track.downbeat_ms = self.downbeat_ms;
             track.tempo_octave = self.tempo_octave.clone();
             track.from_rekordbox.grid = self.kept_grid;
+        }
+        if parts.phrases {
+            track.phrases = self.phrases.clone();
+            track.from_rekordbox.phrases = self.kept_phrases;
         }
         // A grid with no downbeat of its own hangs off the first cue, so one
         // part put back without the other would slide it. Pinned only where it
@@ -347,8 +361,8 @@ impl Seen {
         Self(library.tracks.iter().map(version).collect())
     }
 
-    /// Keep a version of every track whose grid or cues have changed since the
-    /// last copy. Returns how many could not be kept, and why the first was
+    /// Keep a version of every track whose grid, cues or phrases have changed
+    /// since the last copy. Returns how many could not be kept, and why the first was
     /// not; those are tried again with the next copy.
     pub fn keep_changes(&mut self, library: &Library, folder: &Path) -> Option<(usize, String)> {
         let mut failed = None;
@@ -406,6 +420,10 @@ mod tests {
         }
     }
 
+    fn phrase(start_ms: u32, end_ms: u32, kind: &str) -> Phrase {
+        Phrase { start_ms, end_ms, kind: kind.into() }
+    }
+
     /// One track, gridded off its start cue, with two hot cues.
     fn collection() -> Library {
         let mut library = Library::new();
@@ -415,6 +433,7 @@ mod tests {
         track.has_grid = true;
         track.duration_secs = 300.0;
         track.beats = 600;
+        track.phrases = vec![phrase(0, 32_500, "intro"), phrase(32_500, 300_000, "drop")];
         track.cues = vec![cue(0, 500, "Start"), cue(1, 32_500, "Drop"), cue(2, 64_500, "Break")];
         library
     }
@@ -553,6 +572,7 @@ mod tests {
         crate::grid::double(track);
         crate::grid::nudge(track, 40);
         track.cues = vec![cue(3, 9_000, "")];
+        track.phrases.clear();
         track.from_rekordbox.cues = false;
         version.put_back(track, Parts::ALL);
         assert_eq!(*track, before);
@@ -568,19 +588,19 @@ mod tests {
         let after = track.clone();
 
         let mut hot = after.clone();
-        version.put_back(&mut hot, Parts { grid: false, hot: true, memory: false });
+        version.put_back(&mut hot, Parts { hot: true, ..Parts::NONE });
         assert_eq!(hot.bpm, 60.0);
         let letters: Vec<u8> = hot.cues.iter().map(|cue| cue.letter).collect();
         assert_eq!(letters, [0, 1, 2]);
         assert_eq!(hot.cues[0].label, "Moved");
 
         let mut memory = after.clone();
-        version.put_back(&mut memory, Parts { grid: false, hot: false, memory: true });
+        version.put_back(&mut memory, Parts { memory: true, ..Parts::NONE });
         assert_eq!(memory.cues[0].label, "Start");
         assert_eq!(memory.cues[1].label, "New");
 
         let mut grid = after.clone();
-        version.put_back(&mut grid, Parts { grid: true, hot: false, memory: false });
+        version.put_back(&mut grid, Parts { grid: true, ..Parts::NONE });
         assert_eq!((grid.bpm, &grid.cues), (120.0, &after.cues));
     }
 
@@ -593,14 +613,35 @@ mod tests {
         let moved = track.clone();
 
         let mut memory = moved.clone();
-        version.put_back(&mut memory, Parts { grid: false, hot: false, memory: true });
+        version.put_back(&mut memory, Parts { memory: true, ..Parts::NONE });
         assert_eq!(memory.cues[0].time_ms, 500);
         assert_eq!(crate::grid::first_beat(&memory), 1_100, "the grid was not asked for");
 
         let mut grid = moved.clone();
-        version.put_back(&mut grid, Parts { grid: true, hot: false, memory: false });
+        version.put_back(&mut grid, Parts { grid: true, ..Parts::NONE });
         assert_eq!(grid.cues[0].time_ms, 1_100);
         assert_eq!(crate::grid::first_beat(&grid), 500);
+    }
+
+    #[test]
+    fn a_change_to_the_phrases_alone_is_kept_and_goes_back_alone() {
+        let scratch = Scratch::new("phrases");
+        let mut library = collection();
+        library.tracks[0].from_rekordbox.phrases = true;
+        let mut seen = Seen::of(&library);
+        let before = library.tracks[0].phrases.clone();
+        library.tracks[0].phrases = vec![phrase(0, 300_000, "break")];
+        library.tracks[0].from_rekordbox.phrases = false;
+        seen.keep_changes(&library, &scratch.0);
+        let versions = kept(&library, &scratch);
+        assert_eq!(versions.len(), 2);
+
+        let track = &mut library.tracks[0];
+        track.cues.clear();
+        versions[0].put_back(track, Parts { phrases: true, ..Parts::NONE });
+        assert_eq!(track.phrases, before);
+        assert!(track.from_rekordbox.phrases, "or the next analysis would replace them");
+        assert!(track.cues.is_empty(), "the cues were not asked for");
     }
 
     #[test]
@@ -611,7 +652,7 @@ mod tests {
         let version = Version::of(track, None);
         crate::grid::flatten(track);
         assert!(track.beat_ms.is_empty());
-        version.put_back(track, Parts { grid: true, hot: false, memory: false });
+        version.put_back(track, Parts { grid: true, ..Parts::NONE });
         assert_eq!(track.beat_ms, [500, 1_010, 1_490, 2_005]);
     }
 
@@ -643,9 +684,9 @@ mod tests {
             offered(&versions, &current, parts).iter().map(|version| version.at).collect()
         };
         assert_eq!(when(Parts::ALL), [Some(3), Some(2), Some(1)]);
-        assert_eq!(when(Parts { grid: false, hot: true, memory: false }), [Some(3)]);
-        assert_eq!(when(Parts { grid: true, hot: false, memory: false }), [Some(2), Some(1)]);
-        assert!(when(Parts { grid: false, hot: false, memory: true }).is_empty());
-        assert!(when(Parts { grid: false, hot: false, memory: false }).is_empty());
+        assert_eq!(when(Parts { hot: true, ..Parts::NONE }), [Some(3)]);
+        assert_eq!(when(Parts { grid: true, ..Parts::NONE }), [Some(2), Some(1)]);
+        assert!(when(Parts { memory: true, ..Parts::NONE }).is_empty());
+        assert!(when(Parts::NONE).is_empty());
     }
 }
