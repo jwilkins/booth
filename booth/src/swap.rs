@@ -75,7 +75,9 @@ impl Track {
         }
         match self.quality() {
             Some(quality) => quality.low(&self.format),
-            None => booth_cli::quality::low_by_bitrate(&self.format, self.kbps()),
+            // A stream has no file to be poor or to find a better one for.
+            None => booth_cli::quality::low_by_bitrate(&self.format, self.kbps())
+                .filter(|_| !self.path.to_str().is_some_and(crate::missing::is_stream)),
         }
     }
 

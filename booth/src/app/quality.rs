@@ -52,13 +52,15 @@ const SHOWN: usize = 200;
 
 impl App {
     /// The tracks whose sound nobody has judged, and their files. Not one that
-    /// is missing, which cannot be, or bought with a lock on it.
+    /// is missing or was only ever streamed, which cannot be, or bought with a
+    /// lock on it.
     pub(super) fn unheard(&self) -> impl Iterator<Item = &Track> {
         self.own_tracks().filter(|track| {
             track.role == Role::Track
                 && track.quality().is_none()
                 && !track.protected
                 && !self.gone_tracks.contains(&track.id)
+                && !track.path.to_str().is_some_and(crate::missing::is_stream)
         })
     }
 
@@ -790,6 +792,10 @@ mod tests {
         let poor = app.library.add(&window.dir.join("poor.mp3"));
         let track = app.library.get_mut(poor).unwrap();
         (track.format, track.bitrate_kbps) = ("mp3".into(), 128);
+        // A stream, which has no file to judge or to listen to.
+        let stream = app.library.add(std::path::Path::new("tidal:tracks:7"));
+        let track = app.library.get_mut(stream).unwrap();
+        (track.format, track.bitrate_kbps) = ("aac".into(), 96);
         // One that says it is fine and does not sound it.
         let heard = app.library.get_mut(flac).unwrap().heard.as_mut().unwrap();
         heard.quality.cutoff_hz = Some(16_750);

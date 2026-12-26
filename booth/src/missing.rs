@@ -74,7 +74,7 @@ pub struct Wanted {
 /// upload is a copy unless "Move" was chosen, so the original is often where
 /// it was. Only for the cloud: a Beatport or TIDAL stream never had one.
 pub fn cloud_original(from: &booth_cli::rekordbox::master::Track) -> Option<PathBuf> {
-    let cloud = service_of(&from.path.to_string_lossy()) == "rekordbox cloud";
+    let cloud = service_of(&from.path.to_string_lossy()) == CLOUD;
     (cloud && !from.original.as_os_str().is_empty() && from.original.is_file())
         .then(|| from.original.clone())
 }
@@ -116,6 +116,11 @@ impl Wanted {
         }
     }
 
+    /// Whether it is a file uploaded to rekordbox's cloud, rather than a stream.
+    pub fn in_cloud(&self) -> bool {
+        service_of(&self.was) == CLOUD
+    }
+
     /// Whether this is the same record as `other`, for not listing it twice
     /// when a library is imported again.
     pub fn same_as(&self, other: &Wanted) -> bool {
@@ -139,10 +144,35 @@ pub fn service_of(was: &str) -> &'static str {
     } else if lower.starts_with("apple-music:") {
         "Apple Music"
     } else if lower.trim_start_matches('/').starts_with("contents_") {
-        "rekordbox cloud"
+        CLOUD
     } else {
         ""
     }
+}
+
+/// Whether an address is a track that was only ever streamed, and so has no
+/// file to have lost.
+///
+/// Not a rekordbox cloud upload: that was somebody's file, and still is one in
+/// their Dropbox or Google Drive.
+pub fn is_stream(was: &str) -> bool {
+    use booth_cli::rekordbox::master::Source;
+    Source::of(Path::new(was), None) == Source::Streaming && service_of(was) != CLOUD
+}
+
+/// What [`service_of`] calls a rekordbox cloud upload.
+const CLOUD: &str = "rekordbox cloud";
+
+/// How many tracks the collection knows only as streams: the ones waiting in
+/// [`Library::wanted`], and any that are tracks, as every one was when
+/// imported before the two were told apart.
+pub fn streamed_count(library: &Library) -> usize {
+    let tracks = library
+        .tracks
+        .iter()
+        .filter(|t| t.parent.is_none() && t.path.to_str().is_some_and(is_stream));
+    let wanted = library.wanted.iter().filter(|w| !w.in_cloud());
+    tracks.count() + wanted.count()
 }
 
 /// One hole in the collection.
@@ -175,7 +205,7 @@ impl Whereabouts {
     /// What to do about it, in a line.
     pub fn advice(&self) -> String {
         match self {
-            Whereabouts::Streaming { service } if service == "rekordbox cloud" => {
+            Whereabouts::Streaming { service } if service == CLOUD => {
                 "In rekordbox's cloud, in Dropbox or Google Drive. With its app installed and \
                  signed in, search: an online-only file downloads as it is taken."
                     .to_string()
@@ -273,7 +303,8 @@ pub fn drive_copies(
 pub fn whereabouts(was: &str, here: &Here) -> Whereabouts {
     let service = service_of(was);
     let path = Path::new(was);
-    if !service.is_empty() {
+    // A service Booth has no name for is a stream all the same.
+    if !service.is_empty() || is_stream(was) {
         return Whereabouts::Streaming { service: service.to_string() };
     }
     if was.starts_with("/Contents/") {
@@ -330,6 +361,13 @@ pub struct Missing {
     /// read: a file that hashes the same is the same rip, whatever it is
     /// called now and whatever has been typed into its tags since.
     pub audio_hash: String,
+}
+
+impl Missing {
+    /// Whether it was only ever streamed, rather than a file that has gone.
+    pub fn streamed(&self) -> bool {
+        matches!(&self.whereabouts, Whereabouts::Streaming { service } if service != CLOUD)
+    }
 }
 
 /// A track's stars, which live here as a `4★` tag.
@@ -390,7 +428,12 @@ pub fn queue(
             duration_secs: wanted.duration_secs,
             rating: wanted.rating,
             play_count: wanted.play_count,
-            whereabouts: whereabouts(&wanted.was, here),
+            // Wanted at all because it had no file, whatever its address
+            // looks like.
+            whereabouts: match whereabouts(&wanted.was, here) {
+                it @ Whereabouts::Streaming { .. } => it,
+                _ => Whereabouts::Streaming { service: wanted.service.clone() },
+            },
             was: wanted.was.clone(),
             bytes: wanted.bytes,
             original: wanted.original.clone(),
@@ -1816,6 +1859,17 @@ mod tests {
             at("/contents_478273883/x/y.flac"),
             Whereabouts::Streaming { service: "rekordbox cloud".into() }
         );
+        assert_eq!(at("qobuz:tracks:9"), Whereabouts::Streaming { service: String::new() });
+    }
+
+    #[test]
+    fn a_stream_is_told_from_a_file_that_has_gone_and_from_a_cloud_upload() {
+        for was in ["/v4/catalog/tracks/1/", "tidal:tracks:7", "soundcloud:tracks:7", "qobuz:7"] {
+            assert!(is_stream(was), "{was}");
+        }
+        for was in ["/contents_478273883/x/y.flac", "/Volumes/a/b.flac", "C:/Music/b.flac", ""] {
+            assert!(!is_stream(was), "{was}");
+        }
     }
 
     #[test]
