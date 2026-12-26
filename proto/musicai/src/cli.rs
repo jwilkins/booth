@@ -1116,8 +1116,8 @@ pub struct RoformerArgs {
     pub roformer_bin: Option<PathBuf>,
 
     /// The RoFormer model for the voice, by its file name as `audio-separator
-    /// --list_models` gives it. The default is the BS-RoFormer the program
-    /// itself defaults to.
+    /// --list_models` gives it. The default is unwa's BS-RoFormer
+    /// Resurrection.
     #[arg(long, value_name = "FILE", default_value = crate::stems::roformer::VOCAL_MODEL)]
     pub roformer_model: String,
 

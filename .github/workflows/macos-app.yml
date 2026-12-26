@@ -22,7 +22,7 @@ on:
         required: false
         type: string
       separate:
-        description: "Also separate a few seconds with the app's own separators (fetches 1 GB of models)"
+        description: "Also separate a few seconds with the app's own separators (fetches 300 MB of models)"
         required: false
         type: boolean
         default: false

@@ -149,17 +149,16 @@ pub const DEMUCS_WEIGHTS: [(&str, &[Download]); 2] = [
 /// [`crate::stems::roformer`]: the name that program is asked for it by, and
 /// the file.
 ///
-/// From the release the model was first published in, which is where
-/// `mlx-audio-separator` 0.1.20 fetches it and where `audio-separator` falls
-/// back to. Size as GitHub served it on 25 December 2026, and SHA-256 as the
-/// file served that day hashed, which is also the digest `audio-separator`
-/// 0.49.2 carries for it.
+/// From audio-separator's own release, which is where both programs fetch it.
+/// Size as GitHub served it on 26 December 2026, and SHA-256 as the file
+/// served that day hashed, which is also the digest `audio-separator` 0.49.2
+/// carries for it.
 pub const ROFORMER_VOICE: Download = Download {
     name: "the RoFormer's voice model",
-    url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    url: "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/bs_roformer_vocals_resurrection_unwa.ckpt",
     file: crate::stems::roformer::VOCAL_MODEL,
-    bytes: 639_331_213,
-    sha256: "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
+    bytes: 204_510_749,
+    sha256: "9dbfe5cb572e4ed32a15ec727d7bd06c8d7aba97509e6fda5bc008bb1e0b2dd5",
 };
 
 /// The files demucs needs to separate with `model`, or `None` for a model

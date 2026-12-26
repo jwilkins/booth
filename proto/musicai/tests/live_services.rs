@@ -309,10 +309,10 @@ fn demucs_s_standard_model_comes_down_and_hashes_to_what_it_was_catalogued_with(
 }
 
 /// The RoFormer's voice model comes down from the release it was published in
-/// and hashes to the digest it was catalogued with. Measured on 25 December
+/// and hashes to the digest it was catalogued with. Measured on 26 December
 /// 2026.
 #[test]
-#[ignore = "hits github.com and fetches 639 MB"]
+#[ignore = "hits github.com and fetches 205 MB"]
 fn the_roformer_s_voice_model_comes_down_and_hashes_to_what_it_was_catalogued_with() {
     use booth_cli::fetch;
     let dir = std::env::temp_dir().join(format!("booth-live-roformer-{}", std::process::id()));

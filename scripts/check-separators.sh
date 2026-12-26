@@ -9,7 +9,7 @@
 # that booth-cli finds them inside the app with nothing on the path, that the
 # models load in the PyTorch and MLX the bundle pins, and that what comes out is
 # a separation. Asked for by hand (the macOS app workflow's `separate`), because
-# it fetches about a gigabyte of models from other people's servers.
+# it fetches about 300 MB of models from other people's servers.
 
 set -euo pipefail
 

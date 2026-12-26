@@ -1141,7 +1141,7 @@ Two choices in Settings, **demucs** by default:
   with RoFormer chosen: the program, or a folder with it in. Settings says which
   one will run, and a path that leads nowhere is an error rather than a reason
   to run another. Its models
-  are about 1 GB, fetched once, **after asking**, into
+  are about 540 MB, fetched once, **after asking**, into
   `~/.cache/booth/models/audio-separator/`: see *The separators' models* below.
   Measured on the test
   record, its vocal stem is silent — zero — wherever nobody sings, and the
@@ -1182,8 +1182,8 @@ with the hub switched off.
 Where there is no demucs to run at all — an Intel Mac without one installed —
 nothing is asked, and the separation says demucs is missing, as it always has.
 
-**The RoFormer is asked about the same way.** It needs two models: 639 MB for
-the voice, from the GitHub release it was first published in, and the same
+**The RoFormer is asked about the same way.** It needs two models: 205 MB for
+the voice, from audio-separator's own GitHub release, and the same
 demucs weights for the rest. Booth fetches both into
 `~/.cache/booth/models/audio-separator/` and checks them, so its program finds
 them there and fetches nothing but a list of models and a few lines of settings,

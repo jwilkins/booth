@@ -35,7 +35,7 @@
 # The model weights are not in here. demucs fetches them from Meta's server the
 # first time a model is used, into ~/.cache/torch, and checks each against the
 # hash in its file name: 80 MB for htdemucs, four times that for htdemucs_ft.
-# mlx-audio-separator uses those same files, and fetches the RoFormer's, 640 MB,
+# mlx-audio-separator uses those same files, and fetches the RoFormer's, 205 MB,
 # into the directory Booth names.
 
 set -euo pipefail

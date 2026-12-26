@@ -62,7 +62,8 @@
 //! all eight lines within half a second of where they were spoken, at 19
 //! percent of words wrong with `base.en`: the reading the ideal stem gave in
 //! the words measurement, line for line, where the built-in separator's stem
-//! gave two lines, neither in place. The weights came to 640 MB for the
+//! gave two lines, neither in place. That was with viperx's epoch 317 for the
+//! voice, the default at the time. The weights came to 640 MB for the
 //! RoFormer and 340 MB for `htdemucs_ft`. The ignored test `roformer_backend`
 //! is the measurement.
 //!
@@ -101,9 +102,13 @@ const MLX_MACOS_MIN: u32 = 14;
 
 /// The RoFormer the voice is taken with when nothing says otherwise.
 ///
-/// viperx's BS-RoFormer, epoch 317: the model `audio-separator` itself
-/// defaults to, and the one at the top of its own vocal table at 12.9 dB.
-pub const VOCAL_MODEL: &str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt";
+/// unwa's BS-RoFormer Resurrection. It scores 11.34 dB of vocal SDR by the
+/// community guide in audio-separator's repository, against the 10.87 MVSEP
+/// lists for viperx's epoch 317, which both programs default to and this did
+/// until 0.2.7, and it is a third of the size: 205 MB for 639. Two that score
+/// a few hundredths higher, HyperACE v2 and becruily's "deux", are in neither
+/// program's list of models (December 2026).
+pub const VOCAL_MODEL: &str = "bs_roformer_vocals_resurrection_unwa.ckpt";
 
 /// The demucs the rest is split with, at the high quality setting.
 pub const REST_MODEL: &str = "htdemucs_ft.yaml";
@@ -169,7 +174,7 @@ impl Config {
 /// Where the weights both passes need are kept, for finding out which are
 /// missing before either program goes and gets them.
 ///
-/// Both programs download whatever they do not find, without asking: 640 MB
+/// Both programs download whatever they do not find, without asking: 205 MB
 /// for the voice, and demucs's own weights for the rest. So the app puts the
 /// question first and fetches them itself, and the programs, finding a file
 /// under the name they look for, fetch nothing but a list of models and a
@@ -356,7 +361,9 @@ impl Pass {
     /// does not produce costs nothing.
     fn output_names(self) -> &'static str {
         match self {
-            Pass::Voice => r#"{"Vocals": "vocals", "Instrumental": "instrumental"}"#,
+            Pass::Voice => {
+                r#"{"Vocals": "vocals", "Instrumental": "instrumental", "Other": "other", "Drums": "drums"}"#
+            }
             Pass::Rest => {
                 r#"{"Vocals": "vocals", "Drums": "drums", "Bass": "bass", "Other": "other", "Guitar": "guitar", "Piano": "piano"}"#
             }
@@ -400,7 +407,7 @@ pub fn separate(input: &Path, config: &Config, on_progress: &dyn Fn(u8)) -> Resu
     run(config, Pass::Voice, &input, on_progress)?;
     let voice_dir = Pass::Voice.dir(config);
     let vocals = read_stem(&voice_dir, "vocals", "Vocals")?;
-    let instrumental = find_stem(&voice_dir, "instrumental", "Instrumental")?;
+    let instrumental = find_instrumental(&voice_dir)?;
 
     run(config, Pass::Rest, &instrumental, on_progress)?;
     let (drums, melody) = load_rest(&Pass::Rest.dir(config))?;
@@ -603,6 +610,25 @@ fn find_stem(dir: &Path, asked: &str, tag: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("audio-separator produced no {asked} stem in {}", dir.display()))
 }
 
+/// Everything but the voice, from the voice pass.
+///
+/// A model is free to call that what it likes, and they do: viperx's says
+/// "Instrumental" and unwa's Resurrection says "other". But a model with a
+/// stem for each instrument says "other" too, and means only what is left
+/// after them, so it is taken for the band only where there are no drums
+/// beside it.
+fn find_instrumental(dir: &Path) -> Result<PathBuf> {
+    find_stem(dir, "instrumental", "Instrumental").or_else(|missing| {
+        match find_stem(dir, "drums", "Drums") {
+            Ok(_) => Err(missing.context(
+                "this model splits the band into instruments, and one that gives the voice and \
+                 everything else is needed",
+            )),
+            Err(_) => find_stem(dir, "other", "Other").map_err(|_| missing),
+        }
+    })
+}
+
 fn read_stem(dir: &Path, asked: &str, tag: &str) -> Result<Audio> {
     decode_file(&find_stem(dir, asked, tag)?)
 }
@@ -790,6 +816,14 @@ mod tests {
         let own = dir.join("song_(Instrumental)_model_bs_roformer_ep_317_sdr_12.9755.wav");
         wav(&own, &[0.1; 100]);
         assert_eq!(find_stem(&dir, "instrumental", "Instrumental").unwrap(), own);
+        // unwa's Resurrection calls the band "other".
+        std::fs::remove_file(&own).unwrap();
+        wav(&dir.join("other.wav"), &[0.1; 100]);
+        assert_eq!(find_instrumental(&dir).unwrap(), dir.join("other.wav"));
+        // So does a model of six stems, and there it is a part of the band.
+        wav(&dir.join("drums.wav"), &[0.1; 100]);
+        assert!(find_instrumental(&dir).is_err());
+        std::fs::remove_file(dir.join("drums.wav")).unwrap();
         // And a stem that was never written is said to be missing.
         let err = find_stem(&dir, "drums", "Drums").unwrap_err();
         assert!(err.to_string().contains("no drums stem"), "{err}");

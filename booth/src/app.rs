@@ -6556,7 +6556,7 @@ struct Downloaded {
 /// A separator's models, waiting on somebody to say whether to fetch them.
 ///
 /// demucs and the RoFormer's program each fetch their own the first time they
-/// are run, which is three hundred megabytes or a gigabyte nobody was asked
+/// are run, which is hundreds of megabytes nobody was asked
 /// about, behind a separation whose progress bar then jumps about while it
 /// happens. So the separation is held here, the
 /// download is described, and nothing starts until somebody says yes.
@@ -6783,7 +6783,7 @@ impl App {
     /// run now; `None` where there is nothing to ask about.
     ///
     /// That includes there being no such separator on this machine: the
-    /// separation says so, and a gigabyte fetched first would be for nothing.
+    /// separation says so, and models fetched first would be for nothing.
     fn weights_wanted(&self) -> Option<WeightsWanted> {
         let separator = self.config.separator;
         let model = self.config.stem_quality.to_cli().model();
@@ -14463,7 +14463,7 @@ impl App {
                             "On Apple silicon Booth comes with both; the RoFormer needs macOS \
                              14. Elsewhere, install demucs or audio-separator yourself. Each \
                              needs models, and Booth asks before downloading them: up to 340 \
-                             MB for demucs, about 1 GB for the RoFormer. Changing this does not remake stems you already have.",
+                             MB for demucs, 540 MB for the RoFormer. Changing this does not remake stems you already have.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -19455,7 +19455,7 @@ mod tests {
         }
 
         #[test]
-        fn separating_with_the_roformer_asks_before_a_gigabyte_is_fetched() {
+        fn separating_with_the_roformer_asks_before_its_models_are_fetched() {
             let (mut app, id) = with_roformer("roformer-asked");
             app.separate_tracks(&[id]);
             let ahead = app.weights_ahead.as_ref().expect("separated without asking");
@@ -19466,9 +19466,9 @@ mod tests {
                 .with_size(egui::vec2(900.0, 900.0))
                 .build_state(|ctx, app: &mut App| app.weights_sheet(ctx), app);
             harness.run();
-            harness.get_by_label("BS-RoFormer, for the voice: 1 file, 639 MB, from github.com.");
+            harness.get_by_label("BS-RoFormer, for the voice: 1 file, 205 MB, from github.com.");
             harness.get_by_label_contains("htdemucs_ft: 4 files, 337 MB, from Meta's server");
-            harness.get_by_label("Download 976 MB");
+            harness.get_by_label("Download 541 MB");
             harness.get_by_label("Not now").click_accesskit();
             harness.run();
             let app = harness.state();

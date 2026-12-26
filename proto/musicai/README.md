@@ -330,7 +330,7 @@ alone, and slow on a CPU.
 
 `audio-separator` fetches the weights it is asked for the first time it is asked, into
 `~/.cache/booth/models/audio-separator/` (`--roformer-models` to put them elsewhere; its own
-default is under `/tmp`, which is a gigabyte fetched again after every reboot). They are
+default is under `/tmp`, which is all of it fetched again after every reboot). They are
 community-trained and come with no stated licence, which is why nothing here copies them
 anywhere. `--roformer-model` names another of its RoFormers (`audio-separator --list_models`),
 `--roformer-rest-model` another demucs for the rest — `--quality` picks `htdemucs_ft.yaml` or
@@ -349,7 +349,9 @@ single this is a GPU or Apple Silicon feature; the three stems summed back to th
 correlation of 0.997, a tenth of a decibel down; and the vocal stem was digital silence — zero,
 not quiet — wherever nobody spoke, so the words detector found the eight spoken stretches and
 nothing else, where the built-in separator's stem gave it one stretch covering everything. The
-weights are 640 MB for the RoFormer and 340 MB for `htdemucs_ft`. `tests/roformer_backend.rs` is
+weights are 205 MB for the RoFormer and 340 MB for `htdemucs_ft`. (The measurement was made with
+viperx's epoch 317, the RoFormer this used until 0.2.7; `--roformer-model
+model_bs_roformer_ep_317_sdr_12.9755.ckpt` still runs it.) `tests/roformer_backend.rs` is
 the measurement; see [Tests](#tests) for how to run it.
 
 ### The built-in separator (`--backend dsp`)
