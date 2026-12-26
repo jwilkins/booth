@@ -552,7 +552,17 @@ impl App {
     /// Fold in what the files of the rows on screen turned out to say.
     pub(super) fn take_reread(&mut self) {
         let mut updated = Vec::new();
-        for (id, said) in self.watcher.answers() {
+        for crate::said::Answer { id, path, said, secs } in self.watcher.answers() {
+            // A fact about the file and not a name anybody typed, so nothing
+            // below has to be weighed first. An analysis that got there before
+            // it measured the audio, which is surer than a header.
+            if let (Some(secs), Some(track)) = (secs, self.library.get_mut(id)) {
+                if track.path == path && track.duration_secs <= 0.0 {
+                    track.duration_secs = secs;
+                    self.learned.get_or_insert_with(std::time::Instant::now);
+                }
+            }
+            let Some(said) = said else { continue };
             // Read before, during or after Booth's own write to it, and there
             // is no telling which. It is asked again in a few seconds.
             if self.working.iter().any(|work| work.claims.writes.contains(&said.path)) {
@@ -852,5 +862,17 @@ mod tests {
             app.library.get(id).unwrap().file_said.as_ref().unwrap().stamp != stamp
         });
         assert_eq!(genre(&app, id), "Breaks");
+    }
+
+    #[test]
+    fn a_track_never_analysed_has_its_length_read_once_the_list_shows_it() {
+        let (mut app, tracks) = two_folders("length");
+        let (id, path) = tracks[0].clone();
+        let long = booth_cli::audio::decode::header_secs(&path).unwrap();
+        app.library.get_mut(id).unwrap().duration_secs = 0.0;
+        app.library.get_mut(tracks[1].0).unwrap().duration_secs = 99.0;
+        let app = show_the_list(app, &path, |app| app.library.get(id).unwrap().duration_secs > 0.0);
+        assert_eq!(app.library.get(id).unwrap().duration_secs, long);
+        assert_eq!(app.library.get(tracks[1].0).unwrap().duration_secs, 99.0, "one known was read");
     }
 }

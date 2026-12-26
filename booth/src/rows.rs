@@ -22,6 +22,8 @@ pub enum Column {
     Order,
     Artist,
     Title,
+    /// How long it plays for.
+    Length,
     Bpm,
     Key,
     Energy,
@@ -33,10 +35,11 @@ pub enum Column {
 }
 
 impl Column {
-    pub const ALL: [Column; 9] = [
+    pub const ALL: [Column; 10] = [
         Column::Order,
         Column::Artist,
         Column::Title,
+        Column::Length,
         Column::Bpm,
         Column::Key,
         Column::Energy,
@@ -50,6 +53,7 @@ impl Column {
             Column::Order => "#",
             Column::Artist => "Artist",
             Column::Title => "Title",
+            Column::Length => "Length",
             Column::Bpm => "BPM",
             Column::Key => "Key",
             Column::Energy => "Energy",
@@ -61,10 +65,10 @@ impl Column {
 
     /// Which way round the first click sorts.
     ///
-    /// Names read forwards; a measurement is nearly always wanted loudest or
-    /// fastest first, because that is the end of a crate a set is built from.
+    /// Names read forwards; a measurement is nearly always wanted loudest,
+    /// fastest or longest first, because that is the end of a crate a set is built from.
     pub fn starts_descending(self) -> bool {
-        matches!(self, Column::Bpm | Column::Energy)
+        matches!(self, Column::Length | Column::Bpm | Column::Energy)
     }
 
     /// What the column says it is for, in the menu that adds and removes them.
@@ -73,6 +77,7 @@ impl Column {
             Column::Order => "Where it comes in the playlist, shown in a playlist",
             Column::Artist => "Who made it",
             Column::Title => "What it is called",
+            Column::Length => "How long it plays for",
             Column::Bpm => "Tempo, from the grid",
             Column::Key => "Camelot key",
             Column::Energy => "How hard it goes, as a rank",
@@ -85,7 +90,7 @@ impl Column {
     /// How wide the column is before anybody drags it, and what "reset to
     /// default" puts it back to.
     ///
-    /// The five narrow ones are as wide as their contents: a tempo is always
+    /// The narrow ones are as wide as their contents: a tempo is always
     /// six characters, a Camelot key two or three, and the energy column is
     /// wide enough for the letter-spaced word above the meter rather than for
     /// the meter. The three that hold names are wide because names are, and
@@ -98,6 +103,7 @@ impl Column {
             Column::Order => 48.0,
             Column::Artist => 230.0,
             Column::Title => 360.0,
+            Column::Length => 64.0,
             Column::Bpm => 58.0,
             Column::Key => 42.0,
             Column::Energy => 64.0,
@@ -106,7 +112,40 @@ impl Column {
             Column::Location => 230.0,
         }
     }
+
+    /// Whether the column gives and takes width as the list changes size.
+    ///
+    /// The ones that hold names do: a name cut short still says most of what
+    /// it said. A tempo cut short is a different tempo, so the ones that hold
+    /// a measurement keep the width they were left at.
+    fn stretches(self) -> bool {
+        matches!(self, Column::Artist | Column::Title | Column::Genre | Column::Location)
+    }
+
+    /// The least width a column is still worth reading at, for deciding whether
+    /// there is room for it. `width` is what it was left at.
+    ///
+    /// For a name this is a fixed amount, whatever the column was dragged to,
+    /// so that dragging one name's boundary never makes another column come or
+    /// go under the pointer. About ten letters of an artist and fifteen of a
+    /// title: picked by eye, off pictures of the narrowest window.
+    fn readable(self, width: f32) -> f32 {
+        match self {
+            Column::Artist | Column::Location => 80.0,
+            Column::Title => 110.0,
+            Column::Genre => 50.0,
+            _ => width,
+        }
+    }
 }
+
+/// What a list too narrow for its columns does without, first to go first.
+///
+/// The artist, the title and the tempo stay whatever happens. The location
+/// goes early because the little of it that fits says nothing, and the whole
+/// of it is in the row's hover text.
+const GIVES_WAY: [Column; 6] =
+    [Column::Stems, Column::Location, Column::Genre, Column::Energy, Column::Length, Column::Key];
 
 /// The narrowest a column can be dragged.
 ///
@@ -116,7 +155,7 @@ impl Column {
 pub const MIN_WIDTH: f32 = 36.0;
 
 /// How wide the strip is that a column boundary can be grabbed by.
-const GRIP: f32 = 6.0;
+const GRIP: f32 = 10.0;
 
 /// One column as this person has it: how wide they left it, and whether they
 /// want it at all.
@@ -173,16 +212,23 @@ impl Layout {
                 true
             }
         });
-        for column in Column::ALL {
+        // A file from before there was a length was written when a list too
+        // narrow for its columns squeezed all of them, and a drag wrote down
+        // what was squeezed. Those are not widths anybody chose for a tempo,
+        // and nothing would widen them again now that numbers keep theirs.
+        if !seen.contains(&Column::Length) {
+            for slot in self.columns.iter_mut().filter(|slot| !slot.column.stretches()) {
+                slot.width = slot.column.default_width();
+            }
+        }
+        for (at, column) in Column::ALL.into_iter().enumerate() {
             if !seen.contains(&column) {
+                // Beside the column it was added next to, rather than at the
+                // end, where it would come after the file's location.
+                let before = &Column::ALL[..at];
+                let after = self.columns.iter().rposition(|slot| before.contains(&slot.column));
                 let slot = Slot { column, width: column.default_width(), shown: true };
-                // A playlist's order reads first, as a set list's numbers do,
-                // so a settings file from before it had the column gets it at
-                // the front rather than after the file's location.
-                match column {
-                    Column::Order => self.columns.insert(0, slot),
-                    _ => self.columns.push(slot),
-                }
+                self.columns.insert(after.map_or(0, |after| after + 1), slot);
             }
         }
         for slot in &mut self.columns {
@@ -225,59 +271,86 @@ impl Layout {
         }
     }
 
-    /// Move a boundary: `by` points from the column after `at` to the one at
-    /// `at`, counting only the columns that are showing. Says whether it moved.
+    /// Move the boundary after the column at `at` by `by` points from where it
+    /// was in `start`, counting only the columns that are showing. Says whether
+    /// anything changed.
     ///
-    /// Both ends at once, so the pair keeps its total and the columns to the
-    /// right of it do not shuffle along under the pointer. Refused rather than
-    /// clamped when either end would go under the floor: a drag that keeps
-    /// eating into a column already at its narrowest would silently spend the
-    /// next one after it.
+    /// The column on the left is the one being resized. What it gains comes
+    /// from the columns of names to its right, nearest first, and what it loses
+    /// goes to the nearest; the numbers in between slide along at the width
+    /// they had. Taking it from the very next column was the obvious rule, and
+    /// it meant that a title with a tempo beside it could grow by twenty-two
+    /// points and then stuck. Only where there are no names to the right do
+    /// the numbers give way.
     ///
-    /// It works from the widths on screen, and writes them all back as it
-    /// goes. That second half is what makes a drag land where the pointer is:
-    /// a window narrower than the columns were left at shows them all scaled
-    /// down, so writing a dragged width straight into the settings would put
-    /// a number in that the next frame scales again — and the boundary would
-    /// wander off the other way while the pointer pulled it. Taking what is on
-    /// screen as what was meant makes the columns and the settings the same
-    /// numbers, and from there a drag is a drag.
-    pub fn drag_edge(&mut self, widths: &Widths, at: usize, by: f32) -> bool {
-        let shown: Vec<(Column, f32)> = widths.iter().collect();
-        let (Some(&(column, width)), Some(&(next, beside))) = (shown.get(at), shown.get(at + 1))
-        else {
-            return false;
-        };
-        let here = width + by;
-        let there = beside - by;
-        if by == 0.0 || here < MIN_WIDTH || there < MIN_WIDTH {
+    /// It stops at the narrowest a column can be rather than refusing, so a
+    /// quick drag gets as far as a slow one.
+    ///
+    /// `start` is what was on screen when the drag began, and `by` the whole
+    /// of the drag so far, so that pulling a boundary out and back again puts
+    /// every column where it was. All of the widths are written, not only the
+    /// ones that moved: what is on screen may be the settings stretched to
+    /// fit, and only when the two are the same numbers does the boundary land
+    /// under the pointer.
+    pub fn drag_edge(&mut self, start: &Widths, at: usize, by: f32) -> bool {
+        let mut shown = start.shown.clone();
+        if at + 1 >= shown.len() {
             return false;
         }
-        for (which, was) in shown {
-            self.set(which, was);
+        let spare = |width: f32| (width - MIN_WIDTH).max(0.0);
+        let (left, right) = shown.split_at_mut(at + 1);
+        let left = &mut left[at].1;
+        let names = right.iter().any(|(column, _)| column.stretches());
+        let mut others = right.iter_mut().filter(|(column, _)| !names || column.stretches());
+        if by < 0.0 {
+            let given = spare(*left).min(-by);
+            *left -= given;
+            if let Some((_, width)) = others.next() {
+                *width += given;
+            }
+        } else {
+            let mut wanted = by;
+            for (_, width) in others {
+                let taken = spare(*width).min(wanted);
+                *width -= taken;
+                *left += taken;
+                wanted -= taken;
+            }
         }
-        self.set(column, here);
-        self.set(next, there);
-        true
+        let was = self.columns.clone();
+        for (column, width) in shown.into_iter().chain(start.away.iter().copied()) {
+            self.set(column, width);
+        }
+        self.columns != was
     }
 
     /// Lay the shown columns out across the width the list has.
     ///
-    /// The list always fills the window: whatever is left over after the
-    /// stored widths goes to the last column, and if they add up to more than
-    /// there is room for they are all scaled down to fit. Scrolling sideways
-    /// would be the other answer, and it is the wrong one here — a header that
-    /// can be scrolled off is a header that stops saying what a column is.
+    /// The list always fills the window. The columns of names share what the
+    /// numbers leave, in the proportions they were left in, so a window made
+    /// smaller and then larger again comes back to what it was. When that would
+    /// leave the names too short to tell apart, the columns in [`GIVES_WAY`]
+    /// are left out until there is room again, and the header's menu says so.
+    /// Scrolling
+    /// sideways would be the other answer, and it is the wrong one here — a
+    /// header that can be scrolled off is a header that stops saying what a
+    /// column is.
     pub fn widths(&self, total: f32) -> Widths {
-        self.lay_out(total, false)
+        self.lay_out(total, false, None)
+    }
+
+    /// The same, for the list of missing files, which keeps the location
+    /// however narrow it is: where they were is what that list is for.
+    pub fn widths_in_missing(&self, total: f32) -> Widths {
+        self.lay_out(total, false, Some(Column::Location))
     }
 
     /// The same, for a playlist: with its order, where that is turned on.
     pub fn widths_in_playlist(&self, total: f32) -> Widths {
-        self.lay_out(total, true)
+        self.lay_out(total, true, None)
     }
 
-    fn lay_out(&self, total: f32, in_playlist: bool) -> Widths {
+    fn lay_out(&self, total: f32, in_playlist: bool, keep: Option<Column>) -> Widths {
         let mut shown: Vec<(Column, f32)> = self
             .columns
             .iter()
@@ -285,8 +358,27 @@ impl Layout {
             .map(|s| (s.column, s.width))
             .collect();
         if shown.is_empty() {
-            return Widths(shown);
+            return Widths { shown, away: Vec::new() };
         }
+        let mut away: Vec<(Column, f32)> = Vec::new();
+        for column in GIVES_WAY.into_iter().filter(|column| Some(*column) != keep) {
+            let wanted: f32 = shown.iter().map(|(column, width)| column.readable(*width)).sum();
+            if wanted <= total || shown.len() == 1 {
+                break;
+            }
+            if let Some(at) = shown.iter().position(|(which, _)| *which == column) {
+                away.push(shown.remove(at));
+            }
+        }
+        let names = |shown: &[(Column, f32)]| -> f32 {
+            shown.iter().filter(|(column, _)| column.stretches()).map(|(_, width)| width).sum()
+        };
+        let before = names(&shown);
+        if shown.iter().any(|(column, _)| column.stretches()) {
+            share(&mut shown, total);
+        }
+        // Too narrow even with every name at its narrowest, or nothing showing
+        // that stretches.
         let sum: f32 = shown.iter().map(|(_, width)| *width).sum();
         if sum > total && sum > 0.0 {
             let scale = (total / sum).max(0.0);
@@ -296,7 +388,45 @@ impl Layout {
         } else if let Some((_, width)) = shown.last_mut() {
             *width += total - sum;
         }
-        Widths(shown)
+        // The ones left out are scaled with the rest, so that a drag, which
+        // writes everything down, keeps them in proportion for when they are
+        // back.
+        if before > 0.0 {
+            let scale = names(&shown) / before;
+            for (_, width) in away.iter_mut().filter(|(column, _)| column.stretches()) {
+                *width *= scale;
+            }
+        }
+        Widths { shown, away }
+    }
+}
+
+/// Give the columns of names what the others leave of `total`, in proportion
+/// to the widths they came with and none of them under its narrowest.
+fn share(shown: &mut [(Column, f32)], total: f32) {
+    let numbers: f32 = shown.iter().filter(|(c, _)| !c.stretches()).map(|(_, w)| w).sum();
+    let mut room = total - numbers;
+    let mut left: Vec<&mut f32> =
+        shown.iter_mut().filter(|(c, _)| c.stretches()).map(|(_, w)| w).collect();
+    // Holding one at its narrowest leaves less for the rest, which can put
+    // another there, so it goes round until nobody else is.
+    loop {
+        let scale = room / left.iter().map(|w| **w).sum::<f32>();
+        let before = left.len();
+        left.retain_mut(|width| {
+            // One left narrower than a drag allows is not widened to it.
+            let narrowest = MIN_WIDTH.min(**width);
+            let held = **width * scale < narrowest;
+            if held {
+                **width = narrowest;
+                room -= narrowest;
+            }
+            !held
+        });
+        if left.len() == before {
+            left.into_iter().for_each(|width| *width *= scale);
+            return;
+        }
     }
 }
 
@@ -343,20 +473,25 @@ impl Sort {
 ///
 /// Worked out once and handed to both the header and the rows, so the two
 /// cannot drift apart and leave a name over the wrong column.
-pub struct Widths(Vec<(Column, f32)>);
+#[derive(Clone, Debug)]
+pub struct Widths {
+    shown: Vec<(Column, f32)>,
+    /// The columns that are turned on and that there is no room for.
+    away: Vec<(Column, f32)>,
+}
 
 impl Widths {
     pub fn iter(&self) -> impl Iterator<Item = (Column, f32)> + '_ {
-        self.0.iter().copied()
+        self.shown.iter().copied()
     }
 
     /// How wide a column came out, or nothing if it is turned off.
     pub fn of(&self, column: Column) -> Option<f32> {
-        self.0.iter().find(|(which, _)| *which == column).map(|(_, width)| *width)
+        self.shown.iter().find(|(which, _)| *which == column).map(|(_, width)| *width)
     }
 
     pub fn total(&self) -> f32 {
-        self.0.iter().map(|(_, width)| *width).sum()
+        self.shown.iter().map(|(_, width)| *width).sum()
     }
 }
 
@@ -379,6 +514,9 @@ pub struct Head {
     /// A boundary was dragged. Arrives as a stream of sub-point changes, so
     /// what it wants is to be written once the drag is over.
     pub resized: bool,
+    /// The boundary after this column was double-clicked: make it as wide as
+    /// what is in it. The header does not know what that is.
+    pub fit: Option<usize>,
     /// A column was added, removed or put back to its default from the menu.
     /// One click, one answer: worth writing down now.
     pub chosen: bool,
@@ -403,6 +541,8 @@ pub fn header_row(ui: &mut Ui, layout: &mut Layout, widths: &Widths, sort: Sort)
     // list halfway through would be a nasty surprise.
     let shown: Vec<(Column, f32)> = widths.iter().collect();
     let mut grips = Vec::new();
+    // A right-click on a boundary is a right-click on the header.
+    let mut anywhere = response.clone();
     let mut x = rect.left();
     for (at, (_, width)) in shown.iter().enumerate() {
         x += width;
@@ -415,13 +555,30 @@ pub fn header_row(ui: &mut Ui, layout: &mut Layout, widths: &Widths, sort: Sort)
             egui::pos2(x - GRIP / 2.0, rect.top()),
             egui::pos2(x + GRIP / 2.0, rect.bottom()),
         );
-        let handle = ui.interact(grip, ui.id().with(("column-edge", at)), Sense::drag());
+        let id = ui.id().with(("column-edge", at));
+        let handle = ui.interact(grip, id, Sense::click_and_drag());
         if handle.hovered() || handle.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
-        if layout.drag_edge(widths, at, handle.drag_delta().x) {
-            head.resized = true;
+        if handle.drag_started() {
+            ui.data_mut(|data| data.insert_temp(id, widths.clone()));
         }
+        if handle.dragged() {
+            // Measured from where the button went down rather than added up
+            // frame by frame: a drag carried past where the column stops would
+            // otherwise start back before the pointer had returned to it.
+            let (from, now) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+            let start = ui.data(|data| data.get_temp::<Widths>(id));
+            if let (Some(from), Some(now), Some(start)) = (from, now, start) {
+                head.resized |= layout.drag_edge(&start, at, now.x - from.x);
+            }
+        }
+        if handle.double_clicked() {
+            head.fit = Some(at);
+        }
+        anywhere = anywhere.union(handle.clone());
+        let handle =
+            handle.on_hover_text("Drag to resize the column. Double-click to fit what is in it.");
         grips.push((grip, handle.hovered() || handle.dragged()));
     }
     let on_a_grip = grips.iter().any(|(_, lit)| *lit);
@@ -452,7 +609,9 @@ pub fn header_row(ui: &mut Ui, layout: &mut Layout, widths: &Widths, sort: Sort)
         // Over the first column's names rather than over the strip of arrows
         // in front of them.
         let lead = if at == 0 { TWISTY } else { 0.0 };
-        painter.text(
+        // Cut at its own column, so that a narrow one's name does not run into
+        // the next.
+        painter.with_clip_rect(area.intersect(rect)).text(
             egui::pos2(x + lead, rect.center().y),
             egui::Align2::LEFT_CENTER,
             text,
@@ -471,23 +630,23 @@ pub fn header_row(ui: &mut Ui, layout: &mut Layout, widths: &Widths, sort: Sort)
     if pointer.is_some() && !on_a_grip {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    // A boundary is invisible until the pointer finds it, and then it is a
-    // line: enough to say the pointer is on something and that the something
-    // runs the height of the strip.
+    // Every boundary shows, faintly, because one that only appears under the
+    // pointer is one nobody knows can be dragged. The one it is on lights up.
     for (grip, lit) in grips {
-        if lit {
-            painter.line_segment(
-                [grip.center_top(), grip.center_bottom()],
-                egui::Stroke::new(1.0_f32, theme::amber()),
-            );
-        }
+        let (inset, color) = if lit { (0.0, theme::amber()) } else { (4.0, theme::rule()) };
+        // At the end of its column rather than on the first letter of the next.
+        let x = grip.center().x - 4.0;
+        painter.line_segment(
+            [egui::pos2(x, grip.top() + inset), egui::pos2(x, grip.bottom() - inset)],
+            egui::Stroke::new(1.0_f32, color),
+        );
     }
     painter.line_segment(
         [egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
         egui::Stroke::new(1.0_f32, theme::rule()),
     );
 
-    columns_menu(&response, layout, &mut head);
+    columns_menu(&anywhere, layout, widths, &mut head);
     head
 }
 
@@ -495,7 +654,7 @@ pub fn header_row(ui: &mut Ui, layout: &mut Layout, widths: &Widths, sort: Sort)
 ///
 /// Every column is listed whether it is on or off, because a menu that only
 /// lists what is showing is one you cannot use to get a column back.
-fn columns_menu(response: &egui::Response, layout: &mut Layout, head: &mut Head) {
+fn columns_menu(response: &egui::Response, layout: &mut Layout, widths: &Widths, head: &mut Head) {
     response.context_menu(|ui| {
         ui.set_min_width(200.0);
         ui.label(egui::RichText::new("Columns").color(theme::dim()).size(theme::SMALL));
@@ -508,12 +667,20 @@ fn columns_menu(response: &egui::Response, layout: &mut Layout, head: &mut Head)
             // that no longer has anything in it.
             let last = slot.shown && showing == 1;
             let mut on = slot.shown;
-            let item = ui.add_enabled(
-                !last,
-                egui::Checkbox::new(&mut on, egui::RichText::new(slot.column.name())),
-            );
+            // Said here because this is where somebody looks for a column that
+            // is not there, and a bare tick beside it would be a riddle.
+            let no_room = widths.away.iter().any(|(column, _)| *column == slot.column);
+            let name = match no_room {
+                true => format!("{} (no room)", slot.column.name()),
+                false => slot.column.name().to_string(),
+            };
+            let item =
+                ui.add_enabled(!last, egui::Checkbox::new(&mut on, egui::RichText::new(name)));
             let item = match last {
                 true => item.on_disabled_hover_text("The list needs one column"),
+                false if no_room => {
+                    item.on_hover_text("It comes back when the list is wide enough for it")
+                }
                 false => item.on_hover_text(slot.column.about()),
             };
             if item.changed() {
@@ -844,21 +1011,14 @@ pub fn row(
                     text(&painter, rect, x, width, &(at + 1).to_string(), theme::dim(), true);
                 }
             }
-            Column::Artist => {
-                let artist = match indented {
-                    true => format!("↳ {}", track.artist),
-                    false => track.artist.clone(),
-                };
-                text(&painter, rect, x, width, &artist, ink, false);
+            Column::Artist if indented => {
+                text(&painter, rect, x, width, &format!("↳ {}", track.artist), ink, false);
             }
-            Column::Title => text(&painter, rect, x, width, &track.display_title(), ink, false),
-            Column::Bpm => {
-                let bpm = if track.has_grid { format!("{:.2}", track.bpm) } else { "—".into() };
-                text(&painter, rect, x, width, &bpm, ink, true);
+            Column::Artist | Column::Title | Column::Genre => {
+                text(&painter, rect, x, width, &written(column, track), ink, false);
             }
-            Column::Key => {
-                let key = if track.key.is_empty() { "—".to_string() } else { track.key.clone() };
-                text(&painter, rect, x, width, &key, ink, true);
+            Column::Length | Column::Bpm | Column::Key => {
+                text(&painter, rect, x, width, &written(column, track), ink, true);
             }
             // A companion carries the parent's grid, so it does not repeat its
             // energy: a second meter for the same record is a second thing to
@@ -867,11 +1027,6 @@ pub fn row(
                 if !indented {
                     meter(&painter, rect, x, track.energy);
                 }
-            }
-            Column::Genre => {
-                let genre =
-                    if track.genre.is_empty() { "—".to_string() } else { track.genre.clone() };
-                text(&painter, rect, x, width, &genre, ink, false);
             }
             Column::Stems => {
                 if !track.stems.is_empty() || indented {
@@ -1032,6 +1187,7 @@ pub fn compare(a: &Track, b: &Track, sort: Sort) -> std::cmp::Ordering {
         Column::Order => false,
         Column::Artist => track.artist.trim().is_empty(),
         Column::Title => track.title.trim().is_empty(),
+        Column::Length => track.duration_secs <= 0.0,
         Column::Bpm => !track.has_grid || track.bpm <= 0.0,
         Column::Key => track.key.is_empty(),
         Column::Energy => track.energy == 0,
@@ -1050,6 +1206,7 @@ pub fn compare(a: &Track, b: &Track, sort: Sort) -> std::cmp::Ordering {
         Column::Order => Ordering::Equal,
         Column::Artist => text_of(&a.artist).cmp(&text_of(&b.artist)),
         Column::Title => text_of(&a.title).cmp(&text_of(&b.title)),
+        Column::Length => a.duration_secs.total_cmp(&b.duration_secs),
         Column::Bpm => a.bpm.total_cmp(&b.bpm),
         // By the wheel's own order — 1A, 1B, 2A — rather than alphabetically,
         // which would put 10A between 1A and 2A and make the column useless for
@@ -1115,6 +1272,57 @@ pub fn location_of(track: &Track) -> String {
     match home.as_ref().and_then(|home| file.strip_prefix(home).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => file.display().to_string(),
+    }
+}
+
+/// What a column writes on a track's line, and nothing for the ones that draw
+/// something or say where the track is.
+fn written(column: Column, track: &Track) -> String {
+    let or_dash = |has: bool, text: String| if has { text } else { "—".to_string() };
+    match column {
+        Column::Artist => track.artist.clone(),
+        Column::Title => track.display_title(),
+        Column::Length => or_dash(track.duration_secs > 0.0, track.duration_text()),
+        Column::Bpm => or_dash(track.has_grid, format!("{:.2}", track.bpm)),
+        Column::Key => or_dash(!track.key.is_empty(), track.key.clone()),
+        Column::Genre => or_dash(!track.genre.is_empty(), track.genre.clone()),
+        Column::Order | Column::Energy | Column::Stems | Column::Location => String::new(),
+    }
+}
+
+/// How wide a column has to be for the longest thing these tracks put in it.
+///
+/// Never narrower than its default for a column of numbers, which is what its
+/// name and its contents need.
+pub fn fitting<'a>(
+    ui: &Ui,
+    column: Column,
+    first: bool,
+    tracks: impl Iterator<Item = &'a Track>,
+) -> f32 {
+    if matches!(column, Column::Order | Column::Energy | Column::Stems | Column::Location) {
+        return column.default_width();
+    }
+    // Only the ones with the most letters are measured. Letters differ in
+    // width, so the widest is not always the longest, but it is among them,
+    // and laying out a whole collection would hold the window up.
+    let mut longest: Vec<String> = tracks.map(|track| written(column, track)).collect();
+    longest.sort_by_cached_key(|text| std::cmp::Reverse(text.chars().count()));
+    longest.truncate(50);
+    let font = match column.stretches() {
+        true => theme::sans(theme::BODY),
+        false => theme::mono(theme::SMALL),
+    };
+    let widest = longest
+        .into_iter()
+        .map(|text| ui.painter().layout_no_wrap(text, font.clone(), theme::text()).size().x)
+        .fold(0.0, f32::max);
+    // The gap `text` leaves before the next column, and a point so that
+    // rounding does not shave the last letter.
+    let wide = widest + 9.0 + if first { TWISTY } else { 0.0 };
+    match column.stretches() {
+        true => wide.max(MIN_WIDTH),
+        false => wide.max(column.default_width()),
     }
 }
 
@@ -1200,7 +1408,7 @@ mod tests {
         // rule runs across anyway, and over it puts a column half off the
         // edge with no way to reach the rest of it.
         let layout = Layout::default();
-        for total in [1400.0f32, 1072.0, 700.0, 320.0] {
+        for total in [1400.0f32, 1072.0, 700.0] {
             let widths = layout.widths(total);
             assert!(
                 (widths.total() - total).abs() < 0.01,
@@ -1213,36 +1421,108 @@ mod tests {
     }
 
     #[test]
-    fn a_window_too_narrow_for_the_columns_scales_them_rather_than_dropping_one() {
-        // The alternative is a column that is simply not there, which looks
-        // exactly like one that was turned off — and the way to get it back
-        // would be to widen a window nobody knew had to be widened.
-        let widths = Layout::default().widths(300.0);
-        assert_eq!(widths.iter().count(), Column::ALL.len() - 1);
-        for (column, width) in widths.iter() {
-            assert!(width > 0.0, "{} came out {width}", column.name());
+    fn a_list_too_narrow_leaves_columns_out_rather_than_cutting_every_name_to_two_letters() {
+        // 488 is the list at the narrowest the window goes, with the panels as
+        // they open. With everything in it an artist had 36 points.
+        let layout = Layout::default();
+        let widths = layout.widths(488.0);
+        let away: Vec<Column> = widths.away.iter().map(|(column, _)| *column).collect();
+        assert_eq!(away, [Column::Stems, Column::Location]);
+        assert!(widths.of(Column::Artist).unwrap() >= 80.0);
+        assert!(widths.of(Column::Title).unwrap() >= 110.0);
+        assert!((widths.total() - 488.0).abs() < 0.01);
+
+        assert!(layout.widths_in_missing(488.0).of(Column::Location).is_some());
+
+        // However narrow, there is a name and a tempo, and the list is filled.
+        for total in [300.0, 120.0, 20.0] {
+            let widths = layout.widths(total);
+            for column in [Column::Artist, Column::Title, Column::Bpm] {
+                assert!(widths.of(column).is_some_and(|width| width > 0.0));
+            }
+            assert!((widths.total() - total).abs() < 0.01);
         }
     }
 
     #[test]
-    fn what_is_left_over_goes_to_the_last_column() {
-        // So that a window wider than the columns were left at grows the one
-        // thing that can use it — the file path, which is the longest thing in
-        // the row — rather than opening a gap at the right.
+    fn a_drag_while_a_column_is_left_out_keeps_it_in_proportion_for_later() {
+        let mut layout = Layout::default();
+        let small = layout.widths(488.0);
+        layout.drag_edge(&small, 0, 0.0);
+        let (again, was) = (layout.widths(1400.0), Layout::default().widths(1400.0));
+        for (column, width) in was.iter() {
+            assert!(near(again.of(column), Some(width)), "{} was {width}", column.name());
+        }
+    }
+
+    #[test]
+    fn the_only_column_turned_on_is_never_left_out() {
+        let mut layout = Layout::default();
+        for column in Column::ALL.into_iter().filter(|column| *column != Column::Stems) {
+            layout.toggle(column);
+        }
+        assert_eq!(layout.widths(40.0).of(Column::Stems), Some(40.0));
+    }
+
+    /// To a hundredth of a point: a width shared out and added up again need
+    /// not be the same float.
+    fn near(a: Option<f32>, b: Option<f32>) -> bool {
+        a.zip(b).is_some_and(|(a, b)| (a - b).abs() < 0.01)
+    }
+
+    const NUMBERS: [Column; 5] =
+        [Column::Length, Column::Bpm, Column::Key, Column::Energy, Column::Stems];
+
+    #[test]
+    fn numbers_keep_their_width_and_names_share_the_rest_in_proportion() {
+        // 830 is what the window opens with. Every column used to be scaled
+        // there, which cut a tempo to "128." while the location had room.
         let layout = Layout::default();
-        let stored: f32 = layout
-            .columns
-            .iter()
-            .filter(|slot| slot.column != Column::Order)
-            .map(|slot| slot.width)
-            .sum();
-        let widths = layout.widths(stored + 200.0);
-        assert_eq!(widths.of(Column::Bpm), Some(Column::Bpm.default_width()));
-        assert_eq!(
-            widths.of(Column::Location),
-            Some(Column::Location.default_width() + 200.0),
-            "the slack went somewhere else"
-        );
+        for total in [650.0, 830.0, 2000.0] {
+            let widths = layout.widths(total);
+            for column in NUMBERS {
+                let wide = widths.of(column);
+                assert_eq!(wide, Some(column.default_width()), "{} at {total}", column.name());
+            }
+            let (artist, title) =
+                (widths.of(Column::Artist).unwrap(), widths.of(Column::Title).unwrap());
+            assert!((title / artist - 360.0 / 230.0).abs() < 0.01, "{artist} {title} at {total}");
+        }
+    }
+
+    #[test]
+    fn a_window_made_small_and_large_again_comes_back_to_what_it_was_even_after_a_drag() {
+        let mut layout = Layout::default();
+        let wide = layout.widths(1400.0);
+        // A drag in the small window writes down what the small window shows.
+        let small = layout.widths(700.0);
+        assert!(layout.drag_edge(&small, 0, 1.0));
+        let small = layout.widths(700.0);
+        assert!(layout.drag_edge(&small, 0, -1.0));
+        let again = layout.widths(1400.0);
+        for (column, width) in wide.iter() {
+            assert!(near(again.of(column), Some(width)), "{} was {width}", column.name());
+        }
+    }
+
+    #[test]
+    fn a_name_is_not_squeezed_under_its_narrowest_while_another_has_room() {
+        let mut layout = Layout::default();
+        layout.set(Column::Genre, 40.0);
+        let widths = layout.widths(650.0);
+        assert!(near(widths.of(Column::Genre), Some(MIN_WIDTH)));
+        assert!((widths.total() - 650.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn with_no_names_showing_the_numbers_still_fill_the_list() {
+        let mut layout = Layout::default();
+        for column in Column::ALL.into_iter().filter(|column| column.stretches()) {
+            layout.toggle(column);
+        }
+        for total in [40.0, 200.0, 1072.0] {
+            assert!((layout.widths(total).total() - total).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -1303,9 +1583,9 @@ mod tests {
 
         assert!(layout.drag_edge(&before, 0, 40.0), "the drag did nothing");
         let after = layout.widths(1072.0);
-        assert_eq!(after.of(Column::Artist), Some(artist + 40.0));
-        assert_eq!(after.of(Column::Title), Some(title - 40.0));
-        assert_eq!(after.of(Column::Bpm), before.of(Column::Bpm), "a column beyond it moved");
+        assert!(near(after.of(Column::Artist), Some(artist + 40.0)));
+        assert!(near(after.of(Column::Title), Some(title - 40.0)));
+        assert!(near(after.of(Column::Genre), before.of(Column::Genre)), "one beyond it moved");
         assert!((after.total() - 1072.0).abs() < 0.01, "the row stopped filling the window");
     }
 
@@ -1341,16 +1621,97 @@ mod tests {
     }
 
     #[test]
-    fn a_boundary_stops_rather_than_eating_the_column_past_the_next() {
-        // Dragging left with the next column already at its narrowest has to
-        // stop somewhere. Refusing is the honest answer: clamping would leave
-        // the pointer travelling while nothing moved, and taking the rest out
-        // of the column after that would move a boundary nobody grabbed.
+    fn a_title_beside_a_number_grows_by_what_the_names_after_it_can_spare() {
+        // The length is what is next to it, and giving up its own width was
+        // all it could do: twenty-odd points, and then the boundary stuck.
         let mut layout = Layout::default();
-        let widths = layout.widths(1072.0);
-        let title = widths.of(Column::Title).unwrap();
-        assert!(!layout.drag_edge(&widths, 0, title - MIN_WIDTH + 1.0), "it ate past the floor");
-        assert_eq!(layout.widths(1072.0).of(Column::Title), Some(title), "it moved anyway");
+        let start = layout.widths(1072.0);
+        let spare = |column| start.of(column).unwrap() - MIN_WIDTH;
+        let title = start.of(Column::Title).unwrap();
+
+        // Past what the genre has, so the location gives the rest.
+        let by = spare(Column::Genre) + 50.0;
+        assert!(layout.drag_edge(&start, 1, by));
+        let after = layout.widths(1072.0);
+        assert!(near(after.of(Column::Title), Some(title + by)));
+        assert!(near(after.of(Column::Genre), Some(MIN_WIDTH)));
+        for column in NUMBERS {
+            assert!(near(after.of(column), start.of(column)), "{} gave way", column.name());
+        }
+
+        // Further than there is room for gets as far as there is, rather than
+        // being refused and leaving a quick drag short of a slow one.
+        assert!(layout.drag_edge(&start, 1, 5000.0));
+        let all = title + spare(Column::Genre) + spare(Column::Location);
+        assert!(near(layout.widths(1072.0).of(Column::Title), Some(all)));
+
+        // And back to where it was picked up puts every column back.
+        layout.drag_edge(&start, 1, 0.0);
+        for (column, width) in start.iter() {
+            assert!(near(layout.widths(1072.0).of(column), Some(width)), "{}", column.name());
+        }
+    }
+
+    #[test]
+    fn a_column_dragged_shut_stops_at_its_narrowest() {
+        let mut layout = Layout::default();
+        let start = layout.widths(1072.0);
+        assert!(layout.drag_edge(&start, 0, -5000.0));
+        let after = layout.widths(1072.0);
+        assert!(near(after.of(Column::Artist), Some(MIN_WIDTH)));
+        assert!((after.total() - 1072.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn with_no_names_to_its_right_a_boundary_takes_from_the_numbers() {
+        let mut layout = Layout::default();
+        layout.toggle(Column::Genre);
+        layout.toggle(Column::Location);
+        let start = layout.widths(1072.0);
+        assert!(layout.drag_edge(&start, 1, 10.0));
+        let length = start.of(Column::Length).unwrap();
+        assert!(near(layout.widths(1072.0).of(Column::Length), Some(length - 10.0)));
+    }
+
+    #[test]
+    fn settings_from_before_there_was_a_length_get_it_after_the_title_and_whole_numbers() {
+        let mut layout = Layout::default();
+        layout.columns.retain(|slot| slot.column != Column::Length);
+        layout.set(Column::Bpm, 39.5);
+        layout.set(Column::Title, 250.0);
+        layout.repair();
+        let order: Vec<Column> = layout.columns.iter().map(|slot| slot.column).collect();
+        assert_eq!(order, Column::ALL);
+        let wide = |column| layout.columns.iter().find(|s| s.column == column).unwrap().width;
+        assert_eq!(wide(Column::Bpm), Column::Bpm.default_width());
+        assert_eq!(wide(Column::Title), 250.0, "a name's width is somebody's choice");
+
+        // Once only: from then on a number's width is as it was dragged.
+        layout.set(Column::Bpm, 90.0);
+        layout.repair();
+        assert_eq!(layout.widths(1072.0).of(Column::Bpm), Some(90.0));
+    }
+
+    #[test]
+    fn lengths_sort_as_times_with_the_unknown_ones_last() {
+        let timed = |id, title: &str, secs| {
+            let mut track = track(id, "a", title, 128.0, "8A");
+            track.duration_secs = secs;
+            track
+        };
+        let tracks = vec![
+            timed(1, "nine", 540.0),
+            timed(2, "unknown", 0.0),
+            timed(3, "ten", 605.0),
+            timed(4, "two", 121.6),
+        ];
+        let sort = Sort::default().clicked(Column::Length);
+        assert_eq!(order(tracks.clone(), sort), ["ten", "nine", "two", "unknown"]);
+        let sort = sort.clicked(Column::Length);
+        assert_eq!(order(tracks.clone(), sort), ["two", "nine", "ten", "unknown"]);
+        let written: Vec<String> =
+            tracks.iter().map(|track| written(Column::Length, track)).collect();
+        assert_eq!(written, ["9:00", "—", "10:05", "2:02"]);
     }
 
     #[test]
