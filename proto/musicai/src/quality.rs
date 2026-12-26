@@ -36,7 +36,6 @@ use std::path::Path;
 
 use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::audio::Audio;
 
@@ -52,20 +51,23 @@ pub struct Quality {
     /// Where the sound stops, when it stops as sharply as a filter makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutoff_hz: Option<u32>,
-    /// A hash of the decoded samples, for a lossless file: two that agree are
-    /// the same sound to the last bit, whatever they are stored as.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub samples: String,
 }
 
 /// Why a file counts as a low-quality one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Low {
     /// The file says so itself.
-    Bitrate { kbps: u32 },
+    Bitrate {
+        kbps: u32,
+    },
     /// The file says better than it sounds: made from a file of about `kbps`.
-    MadeFrom { kbps: u32, cutoff_hz: u32 },
-    SampleRate { hz: u32 },
+    MadeFrom {
+        kbps: u32,
+        cutoff_hz: u32,
+    },
+    SampleRate {
+        hz: u32,
+    },
 }
 
 impl Low {
@@ -73,7 +75,7 @@ impl Low {
     pub fn short(&self) -> String {
         match self {
             Low::Bitrate { kbps } => format!("{kbps} kbps"),
-            Low::MadeFrom { kbps, .. } => format!("sounds like {kbps} kbps"),
+            Low::MadeFrom { kbps, .. } => format!("sounds like about {kbps} kbps"),
             Low::SampleRate { hz } => format!("{} kHz sample rate", khz(*hz)),
         }
     }
@@ -82,8 +84,8 @@ impl Low {
         match self {
             Low::Bitrate { kbps } => format!("Low bitrate: {kbps} kbps."),
             Low::MadeFrom { kbps, cutoff_hz } => format!(
-                "There is no sound above {} kHz, which is what a {kbps} kbps MP3 leaves. This \
-                 file was probably made from one, so it is no better than that.",
+                "There is no sound above {} kHz, about where a {kbps} kbps MP3 stops. This file \
+                 was probably made from one like that, so it sounds no better.",
                 khz(*cutoff_hz)
             ),
             Low::SampleRate { hz } => {
@@ -137,7 +139,6 @@ impl Quality {
             },
             sample_rate: audio.sample_rate,
             cutoff_hz: cutoff(audio),
-            samples: if lossless { samples_hash(audio) } else { String::new() },
         }
     }
 
@@ -167,7 +168,7 @@ impl Quality {
 
     /// The bitrate it is really worth: what it says, or what it sounds like
     /// when that is less.
-    fn worth(&self) -> u32 {
+    pub fn worth(&self) -> u32 {
         match self.cutoff_hz.map(sounds_like) {
             Some(heard) => heard.min(self.kbps),
             None => self.kbps,
@@ -201,11 +202,6 @@ impl Quality {
         // Reaching further is not enough from a lossy file: an Opus at 96
         // reaches 20 kHz. It has to be worth more bits as well.
         reaches_further && f64::from(self.worth()) >= f64::from(other.worth()) * 1.2
-    }
-
-    /// Whether the two hold the same sound to the last bit.
-    pub fn same_sound(&self, other: &Quality) -> bool {
-        !self.samples.is_empty() && self.samples == other.samples
     }
 }
 
@@ -298,21 +294,101 @@ fn levels(audio: &Audio) -> Option<Vec<f64>> {
     Some(levels.collect())
 }
 
-/// A hash of the sound itself, to 24 bits, with the rate and channel count.
-fn samples_hash(audio: &Audio) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(audio.sample_rate.to_le_bytes());
-    hasher.update((audio.channels() as u32).to_le_bytes());
-    let mut block = Vec::with_capacity(64 * 1024);
-    for plane in &audio.planes {
-        for chunk in plane.chunks(16 * 1024) {
-            block.clear();
-            for sample in chunk {
-                let whole = (f64::from(*sample) * 8_388_608.0).round() as i32;
-                block.extend_from_slice(&whole.to_le_bytes());
-            }
-            hasher.update(&block);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::encode::{write_file, Codec, EncodeOptions};
+    use std::path::PathBuf;
+
+    /// Hiss under a tune, which has something at every frequency for an
+    /// encoder to cut off.
+    fn bright(secs: usize) -> Audio {
+        let mut state = 7u32;
+        let plane: Vec<f32> = (0..44_100 * secs)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let hiss = state as f32 / u32::MAX as f32 * 2.0 - 1.0;
+                (i as f32 * 0.05).sin() * 0.3 + hiss * 0.05
+            })
+            .collect();
+        Audio::new(44_100, vec![plane.clone(), plane]).unwrap()
     }
-    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+
+    fn folder(name: &str) -> PathBuf {
+        let at = std::env::temp_dir().join(format!("booth-quality-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        at
+    }
+
+    fn write(at: PathBuf, audio: &Audio, kbps: u32) -> (PathBuf, Quality) {
+        let opts = EncodeOptions { mp3_bitrate: kbps, ..Default::default() };
+        write_file(&at, audio, Codec::from_path(&at).unwrap(), &opts).unwrap();
+        let quality = Quality::of(&at, &crate::audio::decode::decode_file(&at).unwrap());
+        (at, quality)
+    }
+
+    #[test]
+    fn a_flac_or_a_320_made_from_a_128_is_found_out_and_a_real_one_is_not() {
+        let dir = folder("fakes");
+        let audio = bright(6);
+        let (real, whole) = write(dir.join("real.flac"), &audio, 320);
+        assert_eq!((whole.cutoff_hz, whole.low("flac")), (None, None));
+        assert!(whole.lossless);
+
+        let (small, poor) = write(dir.join("small.mp3"), &audio, 128);
+        assert!(matches!(poor.low("mp3"), Some(Low::Bitrate { kbps: 127..=129 })), "{poor:?}");
+
+        let from_it = crate::audio::decode::decode_file(&small).unwrap();
+        for (name, extension) in [("fake.flac", "flac"), ("fake.mp3", "mp3")] {
+            let (_, fake) = write(dir.join(name), &from_it, 320);
+            let low = fake.low(extension);
+            assert!(matches!(low, Some(Low::MadeFrom { kbps: 128, .. })), "{name}: {fake:?}");
+            assert!(whole.better_than(&fake) && !fake.better_than(&whole));
+            assert!(!fake.better_than(&poor), "{name} is no better than what it was made from");
+        }
+
+        let (_, good) = write(dir.join("good.mp3"), &audio, 320);
+        assert_eq!(good.low("mp3"), None, "{good:?}");
+        let (_, fake) = write(dir.join("fake.flac"), &from_it, 320);
+        assert!(good.better_than(&fake), "a real 320 beats a FLAC made from a 128");
+        assert!(whole.better_than(&good) && !good.better_than(&whole));
+        assert!(real.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_flac_that_stops_where_an_mp3_does_is_not_called_better_than_it() {
+        let mp3 =
+            Quality { kbps: 320, sample_rate: 44_100, cutoff_hz: Some(20_250), lossless: false };
+        let flac = Quality { kbps: 950, lossless: true, ..mp3.clone() };
+        assert!(!flac.better_than(&mp3) && !mp3.better_than(&flac));
+    }
+
+    #[test]
+    fn reaching_higher_on_fewer_bits_is_not_better() {
+        let mp3 =
+            Quality { kbps: 192, sample_rate: 44_100, cutoff_hz: Some(18_750), lossless: false };
+        let opus =
+            Quality { kbps: 96, sample_rate: 48_000, cutoff_hz: Some(20_250), lossless: false };
+        assert!(!opus.better_than(&mp3));
+        assert!(Quality { kbps: 320, ..opus }.better_than(&mp3));
+    }
+
+    #[test]
+    fn a_recording_with_nothing_up_high_is_not_taken_for_a_filtered_one() {
+        // A sine and its hum: all of it under 3 kHz, and then silence.
+        let plane: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.2).sin() * 0.5).collect();
+        assert_eq!(cutoff(&Audio::new(44_100, vec![plane]).unwrap()), None);
+        assert_eq!(cutoff(&Audio::new(44_100, vec![vec![0.0; 44_100]]).unwrap()), None);
+    }
+
+    #[test]
+    fn a_round_bitrate_is_not_low_for_coming_out_a_little_under() {
+        assert_eq!(low_by_bitrate("mp3", 189), None);
+        assert!(low_by_bitrate("mp3", 160).is_some());
+        assert_eq!(low_by_bitrate("mp3", 0), None, "not known is not low");
+        assert_eq!(low_by_bitrate("flac", 100), None);
+    }
 }

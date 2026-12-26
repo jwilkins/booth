@@ -142,6 +142,11 @@ pub enum Job {
     /// in the collection before it did — without it, a library built before
     /// hashing existed can never be checked for copies at all.
     Hash(Vec<(u32, PathBuf)>),
+    /// Listen to files for how good they are, and nothing else. What each came
+    /// to is sent as it is known, so one stopped half-way has done half.
+    Listen(Vec<(u32, PathBuf)>),
+    /// Look for a better file of a recording among these. See [`crate::swap`].
+    FindSwaps(Vec<crate::swap::Copy>),
     /// Read both databases off a drive and say what each player sees on it.
     /// See `booth_cli::audit`.
     Audit { drive: PathBuf, key: Option<String> },
@@ -393,6 +398,7 @@ impl Job {
             | Job::Audit { .. }
             | Job::DriveChanges(_)
             | Job::LookForFiles { .. }
+            | Job::FindSwaps(_)
             | Job::Verify { deep: false, .. } => Queue::Quick,
             Job::Analyze { .. }
             | Job::Draw(_)
@@ -403,6 +409,7 @@ impl Job {
             | Job::FindMissingIn { .. }
             | Job::Verify { deep: true, .. }
             | Job::Hash(_)
+            | Job::Listen(_)
             | Job::Transcribe { .. }
             | Job::Sync { .. }
             | Job::Keep { .. } => Queue::Long,
@@ -431,9 +438,11 @@ impl Job {
             Job::GuessGenre { tracks, .. }
             | Job::ReadTags { tracks, .. }
             | Job::Hash(tracks)
+            | Job::Listen(tracks)
             | Job::Identify { tracks, .. }
             | Job::Regrid(tracks, _) => read(&mut claims, tracks.iter().map(|(_, p)| p)),
             Job::Adopt { tracks, .. } => read(&mut claims, tracks.iter().map(|t| &t.path)),
+            Job::FindSwaps(copies) => read(&mut claims, copies.iter().map(|copy| &copy.path)),
             Job::Convert(tracks) => read(&mut claims, tracks.iter().map(|t| &t.path)),
             // Written in place when it is ReplayGain tags or a copy an earlier
             // run made, and read whole to be measured either way.
@@ -508,6 +517,8 @@ impl Job {
             Job::StemEnvelopes { .. } => "measuring stems",
             Job::Identify { .. } => "identifying",
             Job::Hash(_) => "checking for copies",
+            Job::Listen(_) => LISTENING,
+            Job::FindSwaps(_) => FINDING_SWAPS,
             Job::Audit { .. } => "checking what each player sees",
             Job::Verify { .. } => "checking the collection",
             Job::Analyze { .. } => "analysing",
@@ -743,6 +754,15 @@ pub enum Update {
         /// was above what a player takes.
         rate: u32,
     },
+    /// How good a track's file is. The path, because the track may have been
+    /// given another since.
+    Heard {
+        id: u32,
+        path: PathBuf,
+        heard: Box<crate::swap::Heard>,
+    },
+    /// Every swap worth offering. See [`crate::swap`].
+    Swaps(Vec<crate::swap::Offer>),
     /// A file the import walked to, and the record read out of it.
     Imported(Box<Track>),
     /// One track, listened to.
@@ -935,6 +955,8 @@ pub struct Analyzed {
     /// picture either way; the difference is that zooming in has something to
     /// find. About 135 kB for a five-minute track, against 30 MB for its stems.
     pub bands: Vec<u8>,
+    /// How good the file is, since it was decoded anyway.
+    pub heard: Option<Box<crate::swap::Heard>>,
 }
 
 /// Read what a file says about itself, without decoding it.
@@ -1210,6 +1232,15 @@ pub fn analyze_file(
         sample_rate: audio.sample_rate,
         channels: audio.channels() as u16,
         bands: waveform.band_detail,
+        // Beside the point of an analysis, so one that fails costs nothing
+        // but itself.
+        heard: match crate::swap::hear(path, &audio) {
+            Ok(heard) => Some(Box::new(heard)),
+            Err(e) => {
+                crate::warn!("#{id}: could not judge how good its file is: {e:#}");
+                None
+            }
+        },
     })
 }
 
@@ -1839,6 +1870,14 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         }
         Job::Identify { tracks, key } => identify(&tracks, &key, reporter),
         Job::Hash(tracks) => hash_all(&tracks, reporter),
+        Job::Listen(tracks) => listen_all(&tracks, reporter),
+        Job::FindSwaps(copies) => {
+            if let Some(offers) = crate::swap::find(copies, &|| reporter.cancelled()) {
+                let _ = reporter.tx.send(Update::Swaps(offers));
+                (reporter.wake)();
+            }
+            Ok(())
+        }
         Job::Audit { drive, key } => {
             let audit = booth_cli::audit::audit(&drive, key.as_deref());
             let _ = reporter.tx.send(Update::Audited {
@@ -2179,6 +2218,42 @@ fn hash_all(tracks: &[(u32, PathBuf)], reporter: &Channel) -> anyhow::Result<()>
         let _ = reporter.tx.send(Update::Hashed { id: *id, file, audio });
         let now = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let _ = reporter.tx.send(Update::Progress { done: now, total });
+        (reporter.wake)();
+    });
+    Ok(())
+}
+
+/// What a [`Job::Listen`] is called while it runs, and how the window knows
+/// that one has ended.
+pub const LISTENING: &str = "listening for quality";
+/// The same for a [`Job::FindSwaps`].
+pub const FINDING_SWAPS: &str = "looking for better files";
+
+/// Listen to how good each file is. A second or so a track, nearly all of it
+/// decoding.
+fn listen_all(tracks: &[(u32, PathBuf)], reporter: &Channel) -> anyhow::Result<()> {
+    use rayon::prelude::*;
+    use std::sync::atomic::AtomicUsize;
+
+    let done = AtomicUsize::new(0);
+    tracks.par_iter().for_each(|(id, path)| {
+        if reporter.cancelled() {
+            return;
+        }
+        match decode_file(path).and_then(|audio| crate::swap::hear(path, &audio)) {
+            Ok(heard) => {
+                crate::debug!("{}: {:?}", path.display(), heard.quality);
+                let (path, heard) = (path.clone(), Box::new(heard));
+                let _ = reporter.tx.send(Update::Heard { id: *id, path, heard });
+            }
+            Err(e) => {
+                let _ = reporter
+                    .tx
+                    .send(Update::Failed { path: path.clone(), message: format!("{e:#}") });
+            }
+        }
+        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = reporter.tx.send(Update::Progress { done, total: tracks.len() });
         (reporter.wake)();
     });
     Ok(())

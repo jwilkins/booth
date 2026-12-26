@@ -170,13 +170,15 @@ pub fn is_lossless(path: &Path) -> bool {
     match extension.as_str() {
         "wav" | "wave" | "aif" | "aiff" | "flac" => true,
         "m4a" | "m4b" | "mp4" | "ogg" | "oga" => (|| {
-            let stream = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+            let stream =
+                MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
             let mut hint = Hint::new();
             hint.with_extension(&extension);
             let format = symphonia::default::get_probe()
                 .probe(&hint, stream, Default::default(), Default::default())
                 .ok()?;
-            let codec = format.default_track(TrackType::Audio)?.codec_params.as_ref()?.audio()?.codec;
+            let codec =
+                format.default_track(TrackType::Audio)?.codec_params.as_ref()?.audio()?.codec;
             Some(codec == CODEC_ID_ALAC || codec == CODEC_ID_FLAC)
         })()
         .unwrap_or(false),
