@@ -350,7 +350,7 @@ correlation of 0.997, a tenth of a decibel down; and the vocal stem was digital 
 not quiet — wherever nobody spoke, so the words detector found the eight spoken stretches and
 nothing else, where the built-in separator's stem gave it one stretch covering everything. The
 weights are 205 MB for the RoFormer and 340 MB for `htdemucs_ft`. (The measurement was made with
-viperx's epoch 317, the RoFormer this used until 0.2.7; `--roformer-model
+viperx's epoch 317, the RoFormer this used until 0.2.8; `--roformer-model
 model_bs_roformer_ep_317_sdr_12.9755.ckpt` still runs it. The one it uses now is run with a
 corrected config, from a `booth` folder under the models one.) `tests/roformer_backend.rs` is
 the measurement; see [Tests](#tests) for how to run it.

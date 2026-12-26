@@ -103,7 +103,7 @@ const MLX_MACOS_MIN: u32 = 14;
 /// The RoFormer the voice is taken with when nothing says otherwise.
 ///
 /// unwa's BS-RoFormer Resurrection, a third of the size of viperx's epoch 317
-/// (205 MB for 639), which both programs default to and this did until 0.2.7.
+/// (205 MB for 639), which both programs default to and this did until 0.2.8.
 ///
 /// Neither program runs it properly by itself. Its published config gives the
 /// hop between spectra as 441 samples where the model was trained at 512, and
@@ -235,7 +235,7 @@ impl Weights {
     }
 
     /// The other folders demucs's weights may be in already: torch's, and the
-    /// one the programs kept them in themselves until 0.2.7.
+    /// one the programs kept them in themselves until 0.2.8.
     fn elsewhere(&self) -> impl Iterator<Item = &Path> {
         self.torch.as_deref().into_iter().chain(self.models.parent())
     }
