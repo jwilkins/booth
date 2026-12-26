@@ -30,12 +30,15 @@ pub enum Column {
     /// What kind of record it is, as the genre model heard it.
     Genre,
     Stems,
+    /// How good its file is: what the format and bitrate say, or what it
+    /// sounds like where that is worse.
+    Quality,
     /// Where the file is.
     Location,
 }
 
 impl Column {
-    pub const ALL: [Column; 10] = [
+    pub const ALL: [Column; 11] = [
         Column::Order,
         Column::Artist,
         Column::Title,
@@ -45,6 +48,7 @@ impl Column {
         Column::Energy,
         Column::Genre,
         Column::Stems,
+        Column::Quality,
         Column::Location,
     ];
 
@@ -59,6 +63,7 @@ impl Column {
             Column::Energy => "Energy",
             Column::Genre => "Genre",
             Column::Stems => "Stems",
+            Column::Quality => "Quality",
             Column::Location => "Location",
         }
     }
@@ -83,6 +88,7 @@ impl Column {
             Column::Energy => "How hard it goes, as a rank",
             Column::Genre => "What kind of record it is, as the genre model heard it",
             Column::Stems => "Whether it has stems",
+            Column::Quality => "How good its file is, by bitrate and by how it sounds",
             Column::Location => "The file it plays from",
         }
     }
@@ -109,6 +115,8 @@ impl Column {
             Column::Energy => 64.0,
             Column::Genre => 120.0,
             Column::Stems => 88.0,
+            // "FLAC, sounds like 128 kbps", which is the most it has to say.
+            Column::Quality => 176.0,
             Column::Location => 230.0,
         }
     }
@@ -137,6 +145,13 @@ impl Column {
             _ => width,
         }
     }
+
+    /// Whether the list has it before anybody asks for it.
+    fn shown_at_first(self) -> bool {
+        // It says the same of most of a good collection. The list of
+        // low-quality files has it whatever is chosen.
+        self != Column::Quality
+    }
 }
 
 /// What a list too narrow for its columns does without, first to go first.
@@ -144,8 +159,15 @@ impl Column {
 /// The artist, the title and the tempo stay whatever happens. The location
 /// goes early because the little of it that fits says nothing, and the whole
 /// of it is in the row's hover text.
-const GIVES_WAY: [Column; 6] =
-    [Column::Stems, Column::Location, Column::Genre, Column::Energy, Column::Length, Column::Key];
+const GIVES_WAY: [Column; 7] = [
+    Column::Stems,
+    Column::Location,
+    Column::Quality,
+    Column::Genre,
+    Column::Energy,
+    Column::Length,
+    Column::Key,
+];
 
 /// The narrowest a column can be dragged.
 ///
@@ -182,7 +204,11 @@ impl Default for Layout {
     fn default() -> Self {
         let columns = Column::ALL
             .iter()
-            .map(|&column| Slot { column, width: column.default_width(), shown: true })
+            .map(|&column| Slot {
+                column,
+                width: column.default_width(),
+                shown: column.shown_at_first(),
+            })
             .collect();
         Self { columns }
     }
@@ -227,7 +253,8 @@ impl Layout {
                 // end, where it would come after the file's location.
                 let before = &Column::ALL[..at];
                 let after = self.columns.iter().rposition(|slot| before.contains(&slot.column));
-                let slot = Slot { column, width: column.default_width(), shown: true };
+                let slot =
+                    Slot { column, width: column.default_width(), shown: column.shown_at_first() };
                 self.columns.insert(after.map_or(0, |after| after + 1), slot);
             }
         }
@@ -343,6 +370,16 @@ impl Layout {
     /// however narrow it is: where they were is what that list is for.
     pub fn widths_in_missing(&self, total: f32) -> Widths {
         self.lay_out(total, false, Some(Column::Location))
+    }
+
+    /// The same, for the list of low-quality files, which has the column that
+    /// says why whether or not the collection does.
+    pub fn widths_in_low_quality(&self, total: f32) -> Widths {
+        let mut layout = self.clone();
+        for slot in &mut layout.columns {
+            slot.shown |= slot.column == Column::Quality;
+        }
+        layout.lay_out(total, false, Some(Column::Quality))
     }
 
     /// The same, for a playlist: with its order, where that is turned on.
@@ -1039,6 +1076,15 @@ pub fn row(
                     );
                 }
             }
+            Column::Quality => {
+                if !indented {
+                    let color = match track.low_quality() {
+                        Some(_) => theme::alert(),
+                        None => theme::dim(),
+                    };
+                    text(&painter, rect, x, width, &written(column, track), color, false);
+                }
+            }
             // The whole path from its beginning, which is the part that says
             // which drive or folder it came from.
             Column::Location => {
@@ -1193,6 +1239,7 @@ pub fn compare(a: &Track, b: &Track, sort: Sort) -> std::cmp::Ordering {
         Column::Energy => track.energy == 0,
         Column::Genre => track.genre.is_empty(),
         Column::Stems => track.stems.is_empty(),
+        Column::Quality => track.quality_rank() == 0,
         Column::Location => track.path.as_os_str().is_empty(),
     };
     match (missing(a), missing(b)) {
@@ -1215,6 +1262,7 @@ pub fn compare(a: &Track, b: &Track, sort: Sort) -> std::cmp::Ordering {
         Column::Energy => a.energy.cmp(&b.energy),
         Column::Genre => text_of(&a.genre).cmp(&text_of(&b.genre)),
         Column::Stems => a.stems.is_complete().cmp(&b.stems.is_complete()),
+        Column::Quality => a.quality_rank().cmp(&b.quality_rank()),
         Column::Location => a.path.cmp(&b.path),
     };
     let order = match sort.descending {
@@ -1286,6 +1334,7 @@ fn written(column: Column, track: &Track) -> String {
         Column::Bpm => or_dash(track.has_grid, format!("{:.2}", track.bpm)),
         Column::Key => or_dash(!track.key.is_empty(), track.key.clone()),
         Column::Genre => or_dash(!track.genre.is_empty(), track.genre.clone()),
+        Column::Quality => track.quality_text(),
         Column::Order | Column::Energy | Column::Stems | Column::Location => String::new(),
     }
 }
@@ -1415,8 +1464,9 @@ mod tests {
                 "{total} wide came out {}",
                 widths.total()
             );
-            // Every one but a playlist's order, which the collection has none of.
-            assert_eq!(widths.iter().count(), Column::ALL.len() - 1, "a column went missing");
+            // Every one but a playlist's order, which the collection has none
+            // of, and the quality, which is off until it is asked for.
+            assert_eq!(widths.iter().count(), Column::ALL.len() - 2, "a column went missing");
         }
     }
 
@@ -1456,10 +1506,21 @@ mod tests {
     }
 
     #[test]
+    fn the_list_of_low_quality_files_says_why_whatever_columns_are_on() {
+        let layout = Layout::default();
+        assert_eq!(layout.widths(1072.0).of(Column::Quality), None);
+        for total in [1072.0, 488.0] {
+            let widths = layout.widths_in_low_quality(total);
+            assert!(widths.of(Column::Quality).is_some_and(|width| width >= 170.0), "{total}");
+            assert!((widths.total() - total).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn the_only_column_turned_on_is_never_left_out() {
         let mut layout = Layout::default();
-        for column in Column::ALL.into_iter().filter(|column| *column != Column::Stems) {
-            layout.toggle(column);
+        for slot in &mut layout.columns {
+            slot.shown = slot.column == Column::Stems;
         }
         assert_eq!(layout.widths(40.0).of(Column::Stems), Some(40.0));
     }
@@ -1531,12 +1592,12 @@ mod tests {
         layout.toggle(Column::Location);
         let widths = layout.widths(1072.0);
         assert_eq!(widths.of(Column::Location), None, "a hidden column was still laid out");
-        assert_eq!(widths.iter().count(), Column::ALL.len() - 2);
+        assert_eq!(widths.iter().count(), Column::ALL.len() - 3);
         assert!((widths.total() - 1072.0).abs() < 0.01, "the row stopped filling the window");
 
         // And comes back where it was, at the width it had.
         layout.toggle(Column::Location);
-        assert_eq!(layout.widths(1072.0).iter().count(), Column::ALL.len() - 1);
+        assert_eq!(layout.widths(1072.0).iter().count(), Column::ALL.len() - 2);
     }
 
     #[test]

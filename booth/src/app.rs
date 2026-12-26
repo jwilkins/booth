@@ -31,6 +31,7 @@ mod find;
 mod guide;
 mod inbox;
 mod performance;
+mod quality;
 mod returned;
 mod rulesets;
 mod tags;
@@ -240,6 +241,8 @@ enum View {
     Attention,
     /// Tracks whose file is not where the collection says.
     Missing,
+    /// Tracks whose file is not good enough: see [`Track::low_quality`].
+    LowQuality,
     /// A playlist, by name.
     Playlist,
 }
@@ -441,6 +444,8 @@ pub struct App {
     duplicates: Option<Dupes>,
     /// Which of the copies in that sheet is being heard.
     hearing: duplicates::Hearing,
+    /// Better files on offer in that sheet, and the swaps made.
+    swaps: quality::Swaps,
     /// A track being decoded that is to start at its beginning when it lands,
     /// rather than at the playhead, which is a place in the selected track.
     from_the_top: Option<u32>,
@@ -1563,6 +1568,7 @@ impl App {
             naming: None,
             help: false,
             duplicates: None,
+            swaps: quality::Swaps::default(),
             hearing: Default::default(),
             from_the_top: None,
             checked: None,
@@ -1711,6 +1717,9 @@ impl App {
         #[cfg(feature = "screenshot")]
         if std::env::var_os("BOOTH_OPEN_DUPES").is_some() {
             app.duplicates = Some(Dupes::default());
+            // Now rather than as a job, since the picture is of the first frame.
+            let copies = crate::swap::copies(&app.library, &app.config.library_path);
+            app.take_offers(crate::swap::find(copies, &|| false).unwrap_or_default());
             if let Ok(also) = std::env::var("BOOTH_ALSO_KEEP") {
                 if let Ok(id) = also.parse::<u32>() {
                     app.duplicates.as_mut().unwrap().keeping.insert(id);
@@ -1742,6 +1751,10 @@ impl App {
                     let gone = files_of(&app.library.tracks).filter(|p| !p.exists());
                     app.gone = Some(gone.cloned().collect());
                     app.view = View::Missing;
+                    app.rebuild();
+                }
+                "low-quality" => {
+                    app.view = View::LowQuality;
                     app.rebuild();
                 }
                 "find" => {
@@ -2089,6 +2102,7 @@ impl App {
     fn centre(&mut self, ui: &mut Ui) {
         self.undo_line(ui);
         self.returned_line(ui);
+        self.quality_line(ui);
         self.guide(ui);
         match (self.is_out(Pane::Browser), self.is_out(Pane::Prep)) {
             (false, false) => self.browser(ui),
@@ -2280,6 +2294,7 @@ impl App {
                 View::Unprepared => track.unprepared(),
                 View::Attention => track.needs_attention().is_some(),
                 View::Missing => self.gone_tracks.contains(&track.id),
+                View::LowQuality => track.low_quality().is_some(),
                 View::Playlist => playlist.is_some_and(|p| p.tracks.contains(&track.id)),
             })
             .filter(|track| {
@@ -5476,7 +5491,10 @@ impl App {
                         checked.troubles.push(*report);
                     }
                 }
-                Update::Orphans(paths) => {
+                Update::Orphans(mut paths) => {
+                    // An old file kept for undoing a swap is not a stray, and
+                    // adding it back would make a duplicate of it.
+                    paths.retain(|path| !self.left_by_a_swap(path));
                     if let Some(checked) = &mut self.checked {
                         checked.orphans = paths;
                     }
@@ -5494,6 +5512,11 @@ impl App {
                     }
                     self.audited = Some((label, lines, clean));
                 }
+                Update::Heard { id, path, heard } => {
+                    self.take_heard(id, &path, *heard);
+                    changed = true;
+                }
+                Update::Swaps(offers) => self.take_offers(offers),
                 Update::Hashed { id, file, audio } => {
                     if let Some(track) = self.library.get_mut(id) {
                         track.file_hash = file;
@@ -5604,6 +5627,9 @@ impl App {
                         // Everything measured came off the old file, so it is
                         // measured again rather than assumed to carry over.
                         track.analyzed = false;
+                        // Of the old file, like the rest.
+                        track.file_hash.clear();
+                        track.audio_hash.clear();
                     }
                     self.remeasured.remove(&id);
                     changed = true;
@@ -5612,7 +5638,7 @@ impl App {
                     self.genre_guessed(id, heard, &tagged);
                     changed = true;
                 }
-                Update::Analyzed(analyzed) => {
+                Update::Analyzed(mut analyzed) => {
                     crate::debug!(
                         "analysed #{}: {:.2} BPM (confidence {:.1}), key {}, {} beats, {} phrases, {} cues, genre {}",
                         analyzed.id,
@@ -5640,6 +5666,9 @@ impl App {
                         analyzed.genre_confidence,
                         &analyzed.tagged_genre,
                     );
+                    if let Some(heard) = analyzed.heard.take() {
+                        self.take_heard(analyzed.id, &analyzed.path, *heard);
+                    }
                     // An analysis replaces the grid, the cues and the phrases,
                     // which is exactly what a player can also change.
                     self.prep_changed(analyzed.id);
@@ -5805,6 +5834,9 @@ impl App {
                             if name != job::DRIVE_CHANGES {
                                 self.status = "done".into();
                                 self.job_ended(name, began_with);
+                                if name == job::LISTENING {
+                                    self.look_for_swaps();
+                                }
                             }
                         }
                         Err(message) => {
@@ -8496,6 +8528,12 @@ impl App {
             "Tracks whose file is not where the collection says: moved, deleted, or on a \
              drive that is not plugged in.",
         );
+        let low = self.own_tracks().filter(|t| t.low_quality().is_some()).count();
+        self.view_row(ui, View::LowQuality, "Low quality", Some(low), theme::amber())
+            .on_hover_text(
+                "Files with a low bitrate, and files that sound as if they were made from one. \
+             Better than nothing, and worth replacing when a better one turns up.",
+            );
         self.review_row_in_sidebar(ui);
 
         // Offered when there is either something to show or something to look
@@ -8504,9 +8542,9 @@ impl App {
         // that never appears because nothing has been hashed yet is a feature
         // with no way in, which is worse — that is the case the question mark
         // is for.
-        let copies = self.library.duplicate_count();
+        let copies = self.library.duplicate_count() + self.offered();
         let unchecked = self.library.unhashed().len();
-        if copies > 0 || unchecked > 0 {
+        if copies > 0 || unchecked > 0 || self.any_swaps() || self.unheard().next().is_some() {
             ui.horizontal(|ui| {
                 if ui
                     .add(
@@ -8526,6 +8564,7 @@ impl App {
                     .clicked()
                 {
                     self.duplicates = Some(Dupes::default());
+                    self.look_for_swaps();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Not a bare count while there is anything left to scan:
@@ -9270,6 +9309,7 @@ impl App {
         let widths = match self.view {
             View::Playlist => self.config.columns.widths_in_playlist(total),
             View::Missing => self.config.columns.widths_in_missing(total),
+            View::LowQuality => self.config.columns.widths_in_low_quality(total),
             _ => self.config.columns.widths(total),
         };
         let sort = self.sort_in_view();
@@ -9459,6 +9499,8 @@ impl App {
                     "Looking for missing files…"
                 } else if self.view == View::Missing && self.gone_tracks.is_empty() {
                     "No missing files."
+                } else if self.view == View::LowQuality && self.query.terms.is_empty() {
+                    "No low-quality files."
                 } else {
                     "Nothing matches."
                 };
@@ -13034,6 +13076,8 @@ impl App {
         let mut over = None;
         let mut pressed = None;
         let mut on_screen: Vec<u32> = Vec::new();
+        let mut swapping = None;
+        let mut toggled = Vec::new();
 
         choice::sheet(ctx, "duplicates", "Duplicates")
             .open(&mut open)
@@ -13048,6 +13092,7 @@ impl App {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
+                swapping = self.swaps_section(ui, &mut toggled, &mut over, &mut pressed);
                 // What has not been looked at yet, said before anything else:
                 // "nothing is in here twice" means something quite different
                 // when half the collection has never been read.
@@ -13476,6 +13521,9 @@ impl App {
             }
         }
         self.hear_copies(ctx, over, pressed);
+        for from in toggled {
+            self.toggle_offer(from);
+        }
 
         if delete {
             // The picks travel with the ids: by the time this runs the sheet is
@@ -13523,6 +13571,9 @@ impl App {
         }
         if look {
             self.hash_unchecked();
+        }
+        if let Some(act) = swapping {
+            self.act_on_swaps(act);
         }
     }
 
@@ -26476,11 +26527,11 @@ mod tests {
                 !layout.columns.iter().any(|s| s.column == rows::Column::Location && s.shown),
                 "the location column is still showing"
             );
-            // Location off, and a playlist's order, which the collection never
-            // lays out.
+            // Location off, a playlist's order, which the collection never
+            // lays out, and the quality, which is off until it is asked for.
             assert_eq!(
                 harness.state().config.columns.widths(900.0).iter().count(),
-                rows::Column::ALL.len() - 2
+                rows::Column::ALL.len() - 3
             );
 
             right_click(&mut harness, at);

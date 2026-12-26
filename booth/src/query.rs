@@ -56,6 +56,9 @@ pub enum Test {
     InPlaylist(String),
     Format(String),
     Bitrate(Compare),
+    /// `quality:low` — files that are not good enough, by their bitrate or by
+    /// how they sound. See [`Track::low_quality`].
+    LowQuality,
     Energy(Compare),
     /// `dupes:title+artist` — tracks whose named fields are shared with another.
     Duplicates(Vec<DupeKey>),
@@ -381,6 +384,7 @@ impl Term {
                 .any(|(playlist, ids)| matches_name(playlist, name) && ids.contains(&track.id)),
             Test::Format(extension) => track.format.eq_ignore_ascii_case(extension),
             Test::Bitrate(compare) => compare.holds(track.bitrate_kbps as f64),
+            Test::LowQuality => track.low_quality().is_some(),
             Test::Energy(compare) => compare.holds(track.energy as f64),
             Test::Duplicates(_) => context.duplicates.contains(&track.id),
         }
@@ -470,6 +474,7 @@ pub const HELP: &[(&str, &[Help])] = &[
             },
             Help { example: "format:flac", means: "by file type — also mp3, wav, m4a" },
             Help { example: "bitrate:<256", means: "under 256 kbps" },
+            Help { example: "quality:low", means: "a low bitrate, or sounds like one" },
         ],
     ),
     (
@@ -661,6 +666,7 @@ fn parse_field(field: &str, value: &str) -> Test {
         },
         "format" | "type" => Test::Format(value.trim_start_matches('.').to_string()),
         "bitrate" => compare(value).map(Test::Bitrate).unwrap_or(Test::Invalid),
+        "quality" if value.eq_ignore_ascii_case("low") => Test::LowQuality,
         "energy" => compare(value).map(Test::Energy).unwrap_or(Test::Invalid),
         "dupes" | "duplicates" => {
             let keys: Option<Vec<DupeKey>> = value.split('+').map(DupeKey::parse).collect();
