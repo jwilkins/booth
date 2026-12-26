@@ -26,6 +26,7 @@ use crate::theme;
 use crate::wave;
 
 mod choice;
+mod duplicates;
 mod find;
 mod guide;
 mod inbox;
@@ -422,6 +423,11 @@ pub struct App {
     /// Whether the duplicates sheet is open, and what has been decided in it
     /// so far.
     duplicates: Option<Dupes>,
+    /// Which of the copies in that sheet is being heard.
+    hearing: duplicates::Hearing,
+    /// A track being decoded that is to start at its beginning when it lands,
+    /// rather than at the playhead, which is a place in the selected track.
+    from_the_top: Option<u32>,
     /// What checking the collection against its files found, while the sheet
     /// showing it is open.
     checked: Option<Checked>,
@@ -1527,6 +1533,8 @@ impl App {
             naming: None,
             help: false,
             duplicates: None,
+            hearing: Default::default(),
+            from_the_top: None,
             checked: None,
             gone_watch: None,
             gone: None,
@@ -5179,7 +5187,8 @@ impl App {
                     );
                     if let Some(player) = &mut self.player {
                         player.load(id, sound);
-                        if let Some(ms) = self.playhead_ms {
+                        let from_the_top = self.from_the_top.take() == Some(id);
+                        if let Some(ms) = self.playhead_ms.filter(|_| !from_the_top) {
                             player.seek_secs(ms as f64 / 1000.0);
                         }
                         if let Some((_, start, end)) =
@@ -7026,6 +7035,11 @@ impl App {
         }
         if self.duplicates.is_some() {
             self.duplicates_sheet(ctx);
+        }
+        // Asked after the sheet rather than where it shuts: Escape, its close
+        // button and the trash each shut it their own way.
+        if self.duplicates.is_none() {
+            self.stop_hearing_copies();
         }
         if self.importing.is_some() {
             self.import_sheet(ctx);
@@ -9473,6 +9487,12 @@ impl App {
 
     /// Play a track, decoding it first if it is not the one already loaded.
     fn audition(&mut self, id: u32, from_secs: Option<f64>) {
+        self.audition_from(id, from_secs, true);
+    }
+
+    /// Play a track. `copy_in` is whether that counts as reaching for it, and
+    /// so may have it copied into the library folder.
+    fn audition_from(&mut self, id: u32, from_secs: Option<f64>, copy_in: bool) {
         let Some(player) = &self.player else { return };
         // `row` rather than `get`: a stem companion has an id of its own so it
         // can be selected, but it is not in the collection — it is made when
@@ -9524,9 +9544,10 @@ impl App {
         // was asked, and the wait is silence rather than the wrong record.
         player.pause();
 
-        if track.role == crate::library::Role::Track {
+        if copy_in && track.role == crate::library::Role::Track {
             self.ensure_local(&[id]);
         }
+        self.from_the_top = None;
         self.loading = Some((id, true));
         self.start(Job::Decode { id, sources });
         if let Some(secs) = from_secs {
@@ -12625,6 +12646,11 @@ impl App {
         let mut delete = false;
         let mut look = false;
         let mut tidy = false;
+        // The copy under the pointer, the one whose button was pressed, and
+        // those on the screen.
+        let mut over = None;
+        let mut pressed = None;
+        let mut on_screen: Vec<u32> = Vec::new();
 
         choice::sheet(ctx, "duplicates", "Duplicates")
             .open(&mut open)
@@ -12758,38 +12784,90 @@ impl App {
                                             false => state.keeping.remove(id),
                                         };
                                     }
+                                    let play = self.copy_play_button(ui, *id);
+                                    if play.clicked() {
+                                        pressed = Some(*id);
+                                    }
                                     ui.vertical(|ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            path_label(
-                                                ui,
-                                                &path,
-                                                match kept {
-                                                    true => theme::go(),
-                                                    false => theme::dim(),
-                                                },
-                                            );
-                                            let (note, color) = match (kept, same, answered) {
-                                                (true, _, _) => ("keep".to_string(), theme::go()),
-                                                (false, true, _) => {
-                                                    ("identical".to_string(), theme::dim())
-                                                }
-                                                (false, false, false) => (
-                                                    format!(
-                                                        "disagrees about {}",
-                                                        plan.conflicts
-                                                            .iter()
-                                                            .map(|c| c.field.name())
-                                                            .collect::<Vec<_>>()
-                                                            .join(", ")
+                                        let ids: Vec<u32> =
+                                            group.members.iter().map(|(id, ..)| *id).collect();
+                                        let length =
+                                            duplicates::length_of(track, &ids, &self.library);
+                                        let said = ui.scope(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                path_label(
+                                                    ui,
+                                                    &path,
+                                                    match kept {
+                                                        true => theme::go(),
+                                                        false => theme::dim(),
+                                                    },
+                                                );
+                                                let (note, color) = match (kept, same, answered) {
+                                                    (true, _, _) => {
+                                                        ("keep".to_string(), theme::go())
+                                                    }
+                                                    (false, true, _) => {
+                                                        ("identical".to_string(), theme::dim())
+                                                    }
+                                                    (false, false, false) => (
+                                                        format!(
+                                                            "disagrees about {}",
+                                                            plan.conflicts
+                                                                .iter()
+                                                                .map(|c| c.field.name())
+                                                                .collect::<Vec<_>>()
+                                                                .join(", ")
+                                                        ),
+                                                        theme::alert(),
                                                     ),
-                                                    theme::alert(),
-                                                ),
-                                                (false, false, true) => {
-                                                    (plan.summary(), theme::amber())
-                                                }
-                                            };
+                                                    (false, false, true) => {
+                                                        (plan.summary(), theme::amber())
+                                                    }
+                                                };
+                                                ui.label(
+                                                    RichText::new(note)
+                                                        .size(theme::SMALL)
+                                                        .color(color),
+                                                );
+                                            });
                                             ui.label(
-                                                RichText::new(note).size(theme::SMALL).color(color),
+                                                RichText::new(duplicates::file_line(
+                                                    track,
+                                                    length.as_deref(),
+                                                ))
+                                                .font(theme::mono(10.0))
+                                                .color(theme::text()),
+                                            );
+                                        });
+
+                                        // Laid over the two lines, because a
+                                        // label takes the pointer for itself so
+                                        // that its text can be selected. Not
+                                        // over the tags and the questions
+                                        // below: somebody answering those has
+                                        // not asked to hear anything.
+                                        let row = ui.interact(
+                                            said.response.rect,
+                                            ui.id().with(("copy", *id)),
+                                            egui::Sense::hover(),
+                                        );
+                                        if ui.is_rect_visible(row.rect) {
+                                            on_screen.push(*id);
+                                        }
+                                        if row.contains_pointer() || play.contains_pointer() {
+                                            over = Some(*id);
+                                        }
+                                        let into = (*id != group.into)
+                                            .then(|| self.library.get(group.into))
+                                            .flatten();
+                                        row.on_hover_ui(|ui| {
+                                            duplicates::details_popup(
+                                                ui,
+                                                track,
+                                                length.as_deref(),
+                                                into,
+                                                &self.library,
                                             );
                                         });
 
@@ -13006,6 +13084,15 @@ impl App {
                     }
                 });
             });
+
+        // As the list does for its rows: a file written since it was last read
+        // is read again.
+        for id in on_screen {
+            if let Some(track) = self.library.get(id) {
+                self.watcher.shown(track);
+            }
+        }
+        self.hear_copies(ctx, over, pressed);
 
         if delete {
             // The picks travel with the ids: by the time this runs the sheet is
@@ -26732,6 +26819,61 @@ mod tests {
             assert!(harness.query_by_label("tagged  warmup  peak").is_some());
             assert!(harness.query_by_label("tagged  peak").is_some());
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn every_copy_in_the_duplicates_sheet_can_be_played_and_says_how_long_it_is() {
+            let (mut app, dir, keep, _) = two_copies("dupe-lines");
+            // Only one of them measured: the audio is the same, so the other
+            // is as long.
+            app.library.get_mut(keep).unwrap().duration_secs = 402.0;
+            app.duplicates = Some(Dupes::default());
+            let mut harness = Harness::new_ui_state(
+                |ui, app: &mut App| {
+                    let ctx = ui.ctx().clone();
+                    app.duplicates_sheet(&ctx);
+                },
+                app,
+            );
+            harness.run();
+            assert_eq!(harness.query_all_by_label("\u{25B6}").count(), 2);
+            assert_eq!(harness.query_all_by_label_contains("6:42 \u{00B7} FLAC").count(), 2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn resting_on_a_copy_shows_what_is_known_about_it() {
+            let (mut app, dir, _, other) = two_copies("dupe-popup");
+            app.library.get_mut(other).unwrap().genre = "Dubstep".into();
+            app.duplicates = Some(Dupes::default());
+            let mut harness = Harness::new_ui_state(
+                |ui, app: &mut App| {
+                    let ctx = ui.ctx().clone();
+                    app.duplicates_sheet(&ctx);
+                },
+                app,
+            );
+            harness.run();
+            assert!(harness.query_by_label("Dubstep").is_none(), "it was there before the pointer");
+            harness.get_by_label_contains("copy.flac").hover();
+            for _ in 0..90 {
+                harness.step();
+            }
+            assert!(harness.query_by_label("Dubstep").is_some(), "no pop-up");
+            assert!(harness.query_by_label_contains("In colour").is_some());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn hearing_a_copy_that_is_outside_the_library_does_not_ask_to_copy_it_in() {
+            let (mut app, dir, _, other) = two_copies("dupe-stay");
+            app.config.on_external = OnExternal::Ask;
+            assert_eq!(app.external(&[other]), vec![other], "the copy should be outside");
+            // Only a machine with speakers gets as far as the policy.
+            app.player = Player::open().ok();
+            app.hear_copies(&egui::Context::default(), Some(other), Some(other));
+            assert!(app.asking.is_empty(), "listening to a copy asked about making another");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
