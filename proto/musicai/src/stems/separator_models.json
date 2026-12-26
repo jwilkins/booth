@@ -1,0 +1,25 @@
+{
+  "vr_download_list": {},
+  "mdx_download_list": {},
+  "mdx_download_vip_list": {},
+  "mdx23c_download_list": {},
+  "mdx23c_download_vip_list": {},
+  "demucs_download_list": {
+    "Demucs v4: htdemucs_ft": {
+      "f7e0c4bc-ba3fe64a.th": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/f7e0c4bc-ba3fe64a.th",
+      "d12395a8-e57c48e6.th": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/d12395a8-e57c48e6.th",
+      "92cfc3b6-ef3bcb9c.th": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/92cfc3b6-ef3bcb9c.th",
+      "04573f0d-f3cf25b2.th": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/04573f0d-f3cf25b2.th",
+      "htdemucs_ft.yaml": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/htdemucs_ft.yaml"
+    },
+    "Demucs v4: htdemucs": {
+      "955717e8-8726e21a.th": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th",
+      "htdemucs.yaml": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/htdemucs.yaml"
+    }
+  },
+  "roformer_download_list": {
+    "Roformer Model: BS Roformer | Resurrection, as Booth runs it": {
+      "booth_bs_roformer_resurrection.ckpt": "booth_bs_roformer_resurrection.yaml"
+    }
+  }
+}

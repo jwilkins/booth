@@ -1142,7 +1142,7 @@ Two choices in Settings, **demucs** by default:
   one will run, and a path that leads nowhere is an error rather than a reason
   to run another. Its models
   are about 540 MB, fetched once, **after asking**, into
-  `~/.cache/booth/models/audio-separator/`: see *The separators' models* below.
+  `~/.cache/booth/models/audio-separator/booth/`: see *The separators' models* below.
   Measured on the test
   record, its vocal stem is silent — zero — wherever nobody sings, and the
   words read off the record cut by it came back line for line.
@@ -1182,12 +1182,17 @@ with the hub switched off.
 Where there is no demucs to run at all — an Intel Mac without one installed —
 nothing is asked, and the separation says demucs is missing, as it always has.
 
+**The voice's model is Resurrection, with one setting corrected.** The config
+published beside it, which `audio-separator` and `mlx-audio-separator` both use,
+has the wrong hop between spectra, and run that way it drops the low end of the
+voice: about 4 to 6 dB worse on real songs than run with the right one. Booth
+keeps its own copy of the config, and so a folder of its own.
+
 **The RoFormer is asked about the same way.** It needs two models: 205 MB for
 the voice, from audio-separator's own GitHub release, and the same
 demucs weights for the rest. Booth fetches both into
-`~/.cache/booth/models/audio-separator/` and checks them, so its program finds
-them there and fetches nothing but a list of models and a few lines of settings,
-some thirty kilobytes. demucs's weights are not fetched twice: ones already
+`~/.cache/booth/models/audio-separator/booth/` and checks them, so its program
+finds them there and fetches nothing but the line that names demucs's parts. demucs's weights are not fetched twice: ones already
 there for demucs are used, and only the voice's model is asked about. The
 voice's model is community-trained and comes without a stated licence, which
 the sheet says, and which is a reason it is fetched from where its author put

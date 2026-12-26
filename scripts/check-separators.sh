@@ -83,7 +83,9 @@ def like(a, b):
     return float(a[:n] @ b[:n] / max(np.linalg.norm(a[:n]) * np.linalg.norm(b[:n]), 1e-9))
 found = {name: like(stem(name), voice) for name in ("vocals", "melody", "drums")}
 print(backend, "likeness to the voice:", {k: round(v, 3) for k, v in found.items()})
-assert found["vocals"] > 0.8, "the voice is not in the vocal stem"
+# 0.996 for demucs and 1.000 for viperx's RoFormer; 0.946 is what Resurrection
+# gives when it is run with its published config, which has the wrong hop.
+assert found["vocals"] > 0.98, "the voice is not all in the vocal stem"
 assert max(found["melody"], found["drums"]) < 0.4, "the voice is in the other stems"
 PY
 done
@@ -95,8 +97,8 @@ if find "${HF_HOME:-$HOME/.cache/huggingface}" -iname '*htdemucs*' 2>/dev/null |
 	echo "demucs fetched its weights again, from the Hugging Face hub" >&2
 	exit 1
 fi
-if ! [ "$torch/$weights" -ef "$HOME/.cache/booth/models/audio-separator/$weights" ]; then
-	ls -li "$torch" "$HOME/.cache/booth/models/audio-separator" >&2
+if ! [ "$torch/$weights" -ef "$HOME/.cache/booth/models/audio-separator/booth/$weights" ]; then
+	ls -li "$torch" "$HOME/.cache/booth/models/audio-separator/booth" >&2
 	echo "the RoFormer fetched demucs's weights again" >&2
 	exit 1
 fi

@@ -146,9 +146,9 @@ pub const DEMUCS_WEIGHTS: [(&str, &[Download]); 2] = [
 ];
 
 /// The RoFormer the voice is taken with, for the backend in
-/// [`crate::stems::roformer`]: the name that program is asked for it by, and
-/// the file.
+/// [`crate::stems::roformer`].
 ///
+/// Kept under a name of Booth's own: see [`crate::stems::roformer::RESURRECTION`].
 /// From audio-separator's own release, which is where both programs fetch it.
 /// Size as GitHub served it on 26 December 2026, and SHA-256 as the file
 /// served that day hashed, which is also the digest `audio-separator` 0.49.2
@@ -156,7 +156,7 @@ pub const DEMUCS_WEIGHTS: [(&str, &[Download]); 2] = [
 pub const ROFORMER_VOICE: Download = Download {
     name: "the RoFormer's voice model",
     url: "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/bs_roformer_vocals_resurrection_unwa.ckpt",
-    file: crate::stems::roformer::VOCAL_MODEL,
+    file: crate::stems::roformer::RESURRECTION,
     bytes: 204_510_749,
     sha256: "9dbfe5cb572e4ed32a15ec727d7bd06c8d7aba97509e6fda5bc008bb1e0b2dd5",
 };

@@ -102,13 +102,44 @@ const MLX_MACOS_MIN: u32 = 14;
 
 /// The RoFormer the voice is taken with when nothing says otherwise.
 ///
-/// unwa's BS-RoFormer Resurrection. It scores 11.34 dB of vocal SDR by the
-/// community guide in audio-separator's repository, against the 10.87 MVSEP
-/// lists for viperx's epoch 317, which both programs default to and this did
-/// until 0.2.7, and it is a third of the size: 205 MB for 639. Two that score
-/// a few hundredths higher, HyperACE v2 and becruily's "deux", are in neither
-/// program's list of models (December 2026).
+/// unwa's BS-RoFormer Resurrection, a third of the size of viperx's epoch 317
+/// (205 MB for 639), which both programs default to and this did until 0.2.7.
+///
+/// Neither program runs it properly by itself. Its published config gives the
+/// hop between spectra as 441 samples where the model was trained at 512, and
+/// at 441 it drops the low end of the voice. Vocal SDR on the first three
+/// audible test tracks of the MUSDB18 seven-second sample, audio-separator
+/// 0.49.2, 26 December 2026:
+///
+/// | | epoch 317 | as published, 441 | at 512 |
+/// |---|---|---|---|
+/// | AM Contra, Heart Peripheral | 13.7 | 9.5 | 13.8 |
+/// | Al James, Schoolboy Facination | 11.8 | 7.9 | 12.1 |
+/// | Angels In Amplifiers, I'm Alright | 15.1 | 7.9 | 14.2 |
+///
+/// So asked for by this name it is run with [`RESURRECTION_CONFIG`], from
+/// [`own_dir`].
 pub const VOCAL_MODEL: &str = "bs_roformer_vocals_resurrection_unwa.ckpt";
+
+/// The files Booth keeps [`VOCAL_MODEL`] under. Names of its own, because
+/// audio-separator checks a file it knows the name of against a digest, and
+/// would put the published config back over the corrected one.
+pub const RESURRECTION: &str = "booth_bs_roformer_resurrection.ckpt";
+const RESURRECTION_CONFIG: (&str, &str) =
+    ("booth_bs_roformer_resurrection.yaml", include_str!("resurrection.yaml"));
+
+/// The list of models the programs read, with the ones Booth asks for in it
+/// and nothing else. Both fetch the full list from its author only when there
+/// is no file of this name, and refuse a model that is not in it.
+const CATALOGUE: (&str, &str) = ("download_checks.json", include_str!("separator_models.json"));
+
+/// The folder under a models folder that Booth fills itself.
+///
+/// Apart from the rest, so that the short list there does not hide every other
+/// model from somebody who names one with `--roformer-model`.
+fn own_dir(models: &Path) -> PathBuf {
+    models.join("booth")
+}
 
 /// The demucs the rest is split with, at the high quality setting.
 pub const REST_MODEL: &str = "htdemucs_ft.yaml";
@@ -161,6 +192,11 @@ impl Config {
         self.models_dir.clone().or_else(Self::default_models_dir)
     }
 
+    /// [`Self::rest_model`] by the name demucs has for it.
+    fn demucs(&self) -> &str {
+        self.rest_model.trim_end_matches(".yaml")
+    }
+
     /// How many progress bars the demucs pass draws. See
     /// [`super::demucs::Config::passes`].
     fn rest_passes(&self) -> u32 {
@@ -177,11 +213,11 @@ impl Config {
 /// Both programs download whatever they do not find, without asking: 205 MB
 /// for the voice, and demucs's own weights for the rest. So the app puts the
 /// question first and fetches them itself, and the programs, finding a file
-/// under the name they look for, fetch nothing but a list of models and a
-/// few lines of settings for each, some thirty kilobytes in all.
+/// under the name they look for, fetch nothing but the two lines that name
+/// demucs's parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Weights {
-    /// Where the program is told to keep its models.
+    /// Where Booth has the program keep them: see [`own_dir`].
     pub models: PathBuf,
     /// Where torch keeps the weights demucs fetches: see
     /// [`fetch::torch_checkpoints_dir`].
@@ -191,14 +227,24 @@ pub struct Weights {
 impl Weights {
     /// Where they are kept when nothing says otherwise.
     pub fn usual() -> Option<Self> {
-        Some(Self { models: Config::default_models_dir()?, torch: fetch::torch_checkpoints_dir() })
+        Some(Self::under(&Config::default_models_dir()?))
+    }
+
+    fn under(models: &Path) -> Self {
+        Self { models: own_dir(models), torch: fetch::torch_checkpoints_dir() }
+    }
+
+    /// The other folders demucs's weights may be in already: torch's, and the
+    /// one the programs kept them in themselves until 0.2.7.
+    fn elsewhere(&self) -> impl Iterator<Item = &Path> {
+        self.torch.as_deref().into_iter().chain(self.models.parent())
     }
 
     /// The files a separation still needs, with `demucs` for the rest, or
     /// `None` for a demucs this does not know.
     ///
-    /// demucs's weights already where torch keeps them are not missing,
-    /// because [`Self::share`] puts them where the program looks. And a file
+    /// demucs's weights already somewhere else are not missing, because
+    /// [`Self::share`] puts them where the program looks. And a file
     /// of the wrong length is missing: `mlx-audio-separator` writes a download
     /// straight to its final name, so one that was cut off looks finished to
     /// everything but its size.
@@ -206,7 +252,7 @@ impl Weights {
         let rest = fetch::demucs_weights(demucs)?;
         let voice = [&fetch::ROFORMER_VOICE].into_iter().filter(|file| !whole(file, &self.models));
         let rest = rest.iter().filter(|file| {
-            !whole(file, &self.models) && !self.torch.as_ref().is_some_and(|dir| whole(file, dir))
+            !whole(file, &self.models) && !self.elsewhere().any(|dir| whole(file, dir))
         });
         Some(voice.chain(rest).collect())
     }
@@ -222,16 +268,36 @@ impl Weights {
     ///
     /// A failure stops nothing: the program fetches what it does not find.
     fn share(&self, demucs: &str) {
-        let (Some(torch), Some(files)) = (&self.torch, fetch::demucs_weights(demucs)) else {
-            return;
-        };
-        for file in files {
-            for (from, to) in [(&self.models, torch), (torch, &self.models)] {
-                if whole(file, from) && !whole(file, to) {
+        for file in fetch::demucs_weights(demucs).unwrap_or_default() {
+            let all = || self.elsewhere().chain([self.models.as_path()]);
+            let Some(from) = all().find(|dir| whole(file, dir)) else { continue };
+            for to in [Some(self.models.as_path()), self.torch.as_deref()].into_iter().flatten() {
+                if !whole(file, to) {
                     let _ = place(&from.join(file.file), &to.join(file.file));
                 }
             }
         }
+    }
+
+    /// Put what the voice pass reads in place: the list, the corrected config,
+    /// and the model where nothing has fetched it yet.
+    ///
+    /// The app has asked and fetched by the time this runs. The command line
+    /// has not, and the program cannot do it, since the name is Booth's.
+    fn ready_the_voice(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.models)
+            .with_context(|| format!("creating {}", self.models.display()))?;
+        for (name, text) in [CATALOGUE, RESURRECTION_CONFIG] {
+            let path = self.models.join(name);
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+                std::fs::write(&path, text)
+                    .with_context(|| format!("writing {}", path.display()))?;
+            }
+        }
+        if !whole(&fetch::ROFORMER_VOICE, &self.models) {
+            fetch::fetch(&fetch::ROFORMER_VOICE, &self.models, &mut |_, _| {}, &|| false)?;
+        }
+        Ok(())
     }
 }
 
@@ -342,9 +408,21 @@ enum Pass {
 impl Pass {
     fn model(self, config: &Config) -> &str {
         match self {
+            Pass::Voice if config.vocal_model == VOCAL_MODEL => RESURRECTION,
             Pass::Voice => &config.vocal_model,
             Pass::Rest => &config.rest_model,
         }
+    }
+
+    /// Where the program keeps this pass's model: Booth's own folder for one
+    /// Booth knows, and the models folder for any other.
+    fn models_dir(self, config: &Config) -> Option<PathBuf> {
+        let models = config.models_dir()?;
+        let known = match self {
+            Pass::Voice => config.vocal_model == VOCAL_MODEL,
+            Pass::Rest => fetch::demucs_weights(config.demucs()).is_some(),
+        };
+        Some(if known { own_dir(&models) } else { models })
     }
 
     /// Where this pass writes, under the work directory.
@@ -400,8 +478,15 @@ pub fn separate(input: &Path, config: &Config, on_progress: &dyn Fn(u8)) -> Resu
     if let Some(models) = config.models_dir() {
         std::fs::create_dir_all(&models)
             .with_context(|| format!("creating {}", models.display()))?;
-        Weights { models, torch: fetch::torch_checkpoints_dir() }
-            .share(config.rest_model.trim_end_matches(".yaml"));
+        // Before a model is fetched for a program that is not there to use it.
+        if install::locate(&config.program).is_none() {
+            return Err(missing(&config.program, std::io::ErrorKind::NotFound.into()));
+        }
+        let weights = Weights::under(&models);
+        if config.vocal_model == VOCAL_MODEL {
+            weights.ready_the_voice()?;
+        }
+        weights.share(config.demucs());
     }
 
     run(config, Pass::Voice, &input, on_progress)?;
@@ -434,7 +519,7 @@ fn command(config: &Config, pass: Pass, input: &Path) -> Command {
         .arg("WAV")
         .arg("--custom_output_names")
         .arg(pass.output_names());
-    if let Some(models) = config.models_dir() {
+    if let Some(models) = pass.models_dir(config) {
         command.arg("--model_file_dir").arg(models);
     }
     if pass == Pass::Rest {
@@ -684,6 +769,48 @@ mod tests {
         args.iter().position(|arg| arg == flag).and_then(|at| args.get(at + 1)).map(String::as_str)
     }
 
+    #[test]
+    fn a_model_somebody_names_is_run_from_the_programs_own_list_and_not_booths() {
+        let mut config = Config::new(PathBuf::from("/work"));
+        config.models_dir = Some(PathBuf::from("/models"));
+        config.vocal_model = "vocals_mel_band_roformer.ckpt".into();
+        config.rest_model = "hdemucs_mmi.yaml".into();
+        for (pass, model) in
+            [(Pass::Voice, "vocals_mel_band_roformer.ckpt"), (Pass::Rest, "hdemucs_mmi.yaml")]
+        {
+            let args = args_of(&command(&config, pass, Path::new("/song.flac")));
+            assert_eq!(after(&args, "--model_filename"), Some(model));
+            assert_eq!(after(&args, "--model_file_dir"), Some("/models"));
+        }
+    }
+
+    #[test]
+    fn the_list_the_programs_read_has_every_model_booth_asks_them_for() {
+        let list: serde_json::Value = serde_json::from_str(CATALOGUE.1).unwrap();
+        let voice = &list["roformer_download_list"];
+        let voice = voice.as_object().unwrap().values().next().unwrap();
+        assert_eq!(voice[RESURRECTION], RESURRECTION_CONFIG.0);
+        for (model, files) in fetch::DEMUCS_WEIGHTS {
+            let entry = &list["demucs_download_list"][format!("Demucs v4: {model}")];
+            assert!(entry[format!("{model}.yaml")].is_string(), "{model}");
+            for file in files {
+                assert_eq!(entry[file.file], file.url);
+            }
+        }
+    }
+
+    #[test]
+    fn resurrection_is_run_with_the_hop_it_was_trained_at() {
+        // The published config says 441, and its own chunk says otherwise.
+        let config = RESURRECTION_CONFIG.1;
+        let number = |key: &str| -> u32 {
+            let line = config.lines().find_map(|line| line.trim().strip_prefix(key)).unwrap();
+            line.trim_start_matches(':').trim().parse().unwrap()
+        };
+        assert_eq!(number("stft_hop_length"), 512);
+        assert_eq!(number("chunk_size"), number("stft_hop_length") * (number("dim_t") - 1));
+    }
+
     /// Two empty folders, for the models and for torch's.
     fn weights(name: &str) -> Weights {
         let root = std::env::temp_dir().join(format!("booth-rofo-{name}-{}", std::process::id()));
@@ -713,6 +840,16 @@ mod tests {
     }
 
     #[test]
+    fn demucs_s_weights_from_before_booth_had_a_folder_of_its_own_are_used() {
+        let weights = weights("before");
+        let file = &fetch::demucs_weights("htdemucs").unwrap()[0];
+        sized(weights.models.parent().unwrap(), file, file.bytes);
+        assert_eq!(weights.missing("htdemucs").unwrap(), [&fetch::ROFORMER_VOICE]);
+        weights.share("htdemucs");
+        assert!(whole(file, &weights.models) && whole(file, weights.torch.as_ref().unwrap()));
+    }
+
+    #[test]
     fn demucs_s_weights_in_either_folder_are_put_in_both_and_a_cut_off_one_in_neither() {
         let weights = weights("share");
         let torch = weights.torch.clone().unwrap();
@@ -737,10 +874,10 @@ mod tests {
         let args = args_of(&command(&config, Pass::Voice, Path::new("/music/song.flac")));
 
         assert_eq!(args[0], "/music/song.flac");
-        assert_eq!(after(&args, "--model_filename"), Some(VOCAL_MODEL));
+        assert_eq!(after(&args, "--model_filename"), Some(RESURRECTION));
         assert_eq!(after(&args, "--output_dir"), Some("/work/voice"));
         assert_eq!(after(&args, "--output_format"), Some("WAV"));
-        assert_eq!(after(&args, "--model_file_dir"), Some("/models"));
+        assert_eq!(after(&args, "--model_file_dir"), Some("/models/booth"));
         let names = after(&args, "--custom_output_names").expect("the stems were not named");
         assert!(names.contains(r#""Vocals": "vocals""#), "{names}");
         assert!(names.contains(r#""Instrumental": "instrumental""#), "{names}");
