@@ -1,5 +1,44 @@
 # Working on Booth
 
+## What Booth is for
+
+**Booth improves the quality of a collection. Always improving, never
+degrading.** These are the owner's rules, and a change that breaks one is wrong
+however well it works.
+
+**Any copy is better than a missing file.** A missing track is replaced with
+the best copy that can be found, even a YouTube rip, and flagged as low quality
+so that a better one can take its place later.
+
+**A track is its audio.** Its signature, meaning its length and the hash of the
+audio, says which track it is. The file name, the tags and the file size are
+details about it. Never decide that two files are the same track, or different
+ones, from those alone.
+
+**Details can change in Booth or on a stick, and both count.** Take changes
+from either side. Where both have changed the same thing, ask.
+
+**A format conversion is the same track.** The hash changes; the length stays
+the same and so, very nearly, does the spectrum. One file may stand in for
+another as long as no quality is lost: a FLAC for the WAV it was made from, or
+a better MP3 for a FLAC that was made from a low-bitrate one. What counts is
+the quality of the sound and not the format it is kept in.
+
+**Booth makes things easier for the people who use it, not harder.** Take the
+step for them where it is safe to, and ask only what they alone can answer.
+
+**No change without an undo.** Anything Booth changes can be put back, and a
+feature that changes something is not finished until its undo works.
+
+**Nothing destructive without informed consent.** Where something cannot be put
+back, say what will be lost before asking, in words that somebody who has never
+seen the code would understand. Silence, a default or a setting chosen for
+something else is not consent.
+
+**The library is the owner's.** Never rename a file without permission, and
+change the library only with approval: asked for at the time, or given by
+choosing a setting that says what it does.
+
 ## A branch per set of work
 
 **Start a new branch for each set of work, and open the pull request when that
