@@ -20,6 +20,7 @@ pub mod fetch;
 pub mod hash;
 pub mod loudness;
 pub mod normalize;
+pub mod quality;
 pub mod recording;
 pub mod rekordbox;
 pub mod report;

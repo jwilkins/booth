@@ -23,8 +23,9 @@ with a free key.
 ## What it does
 
 - **Holds a collection.** Import files or a whole rekordbox library, browse them in one window,
-  edit tags in place, find duplicates by the sound rather than the name, and check the collection
-  against the files it describes.
+  edit tags in place, find duplicates by the sound rather than the name, swap a file for a better
+  one of the same recording, flag files that are low quality or only look like good ones, and check
+  the collection against the files it describes.
 - **Listens to every track.** Tempo, beat grid, key, phrases, cue points and the colour waveforms
   a player draws, all measured locally. No analysis step on the player, no waiting in the booth.
   A record at one tempo is gridded at one tempo, on its kick — eight beats from anywhere in it are
