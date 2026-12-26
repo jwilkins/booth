@@ -537,6 +537,11 @@ pub struct Config {
     /// the order it was put together in. By name, as the sidebar knows them.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub playlist_sorts: std::collections::BTreeMap<String, crate::rows::Sort>,
+    /// The playlist folders left open in the sidebar, by name. The open ones
+    /// rather than the closed, so that a folder nobody has touched, a new one
+    /// or one an import brought, starts closed.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub open_folders: std::collections::BTreeSet<String>,
     /// Which columns the browser shows, and how wide each was left. Also a
     /// preference: it says how this person reads a list, not what is in it.
     #[serde(default)]
@@ -1127,6 +1132,7 @@ impl Default for Config {
             on_drive_changes: OnDriveChanges::default(),
             sort: crate::rows::Sort::default(),
             playlist_sorts: std::collections::BTreeMap::new(),
+            open_folders: std::collections::BTreeSet::new(),
             columns: crate::rows::Layout::default(),
             popped: Vec::new(),
             panels: Panels::default(),
@@ -1520,6 +1526,26 @@ mod tests {
 
     fn config_in(dir: &Path) -> Config {
         Config { library_path: dir.join("library"), ..Config::default() }
+    }
+
+    #[test]
+    fn a_folder_left_open_is_kept_across_a_restart_and_the_rest_start_closed() {
+        let dir = scratch("open-folders");
+        let path = dir.join("settings.json");
+
+        // A settings file from before folders closed names none of them.
+        config_in(&dir).save(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("open_folders"), "{written}");
+        assert!(Config::load(&path).open_folders.is_empty());
+
+        let mut config = config_in(&dir);
+        config.open_folders.insert("Nights".into());
+        config.save(&path).unwrap();
+        let open = Config::load(&path).open_folders;
+        assert!(open.contains("Nights") && open.len() == 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
