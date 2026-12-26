@@ -308,8 +308,8 @@ silicon with macOS 14:
 pipx install --python python3.12 "mlx-audio-separator[convert]"   # [convert] is not optional: it reads the models
 ```
 
-Without `--roformer-bin`, the one in Booth.app is run, else `audio-separator`, else
-`mlx-audio-separator`, whichever is found first.
+Without `--roformer-bin`, the one in Booth.app is run, else `mlx-audio-separator`,
+else `audio-separator`, whichever is found first.
 
 For `audio-separator`, `[gpu]` on an NVIDIA card; `[cpu]` is also the Apple Silicon one. Python 3.12 or 3.13, not 3.14: the
 RoFormer code checks its own types with beartype, `audio-separator` pins a beartype that predates

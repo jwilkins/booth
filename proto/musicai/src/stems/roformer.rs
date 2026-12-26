@@ -88,10 +88,12 @@ use super::{demucs, install, StemSet};
 
 /// The names the program is installed under, in the order they are looked for.
 ///
-/// The original first: where somebody has both, it is the one that works
-/// whatever it was installed with, while the MLX port converts each model
-/// with a PyTorch that a plain install of it leaves out.
-pub const PROGRAMS: [&str; 2] = ["audio-separator", "mlx-audio-separator"];
+/// The MLX port first: it runs only on Apple silicon, so where it is
+/// installed at all it is the faster of the two, and it needs no ffmpeg. What
+/// that costs is somebody with both whose port was installed without its
+/// `[convert]` extra: it stops at the first model, and [`diagnose`] says what
+/// to install.
+pub const PROGRAMS: [&str; 2] = ["mlx-audio-separator", "audio-separator"];
 
 /// The oldest macOS the MLX in Booth.app runs on: its wheels are built for 14,
 /// where demucs beside it runs from 11.
@@ -129,7 +131,7 @@ pub struct Config {
 impl Config {
     pub fn new(work_dir: PathBuf) -> Self {
         Self {
-            program: OsString::from(PROGRAMS[0]),
+            program: OsString::from("audio-separator"),
             vocal_model: VOCAL_MODEL.to_string(),
             rest_model: REST_MODEL.to_string(),
             shifts: 2,
@@ -860,11 +862,11 @@ mod tests {
     #[test]
     fn a_folder_named_gives_whichever_of_the_two_programs_is_in_it() {
         let dir = scratch("folder");
-        let mlx = program(&dir.join("venv/bin/mlx-audio-separator"));
-        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), mlx, "a virtual environment");
-        assert_eq!(find(Some(&dir.join("venv/bin"))).unwrap(), mlx, "its bin");
         let original = program(&dir.join("venv/bin/audio-separator"));
-        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), original, "the original first");
+        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), original, "a virtual environment");
+        assert_eq!(find(Some(&dir.join("venv/bin"))).unwrap(), original, "its bin");
+        let mlx = program(&dir.join("venv/bin/mlx-audio-separator"));
+        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), mlx, "the MLX port first");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
