@@ -11,6 +11,81 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.9 — 26 December 2026
+
+Changes made on a USB stick imported when it is plugged in, better files offered
+for the tracks that have poor ones, duplicates you can listen to, and the
+RoFormer stem separator inside the app.
+
+**USB sticks**
+
+- Plug in a stick this collection has synced, and what was changed there and not
+  here is imported: the grid, hot cues, memory cues, phrases, title, artist,
+  album, genre, key and rating. A line above the list says how many tracks, with
+  **See changes…** and **Undo import**. Your music files aren't touched.
+- It does this without asking first. To be asked, set **Settings ▸ Changes made
+  on a drive** to **Ask me first**.
+- Something changed in both places is asked about, and a sync leaves the stick's
+  version alone until you answer.
+- A sync now writes the collection's title, artist, album, year and rating, where
+  it used to take the names from the file's tags and leave ratings out. The first
+  sync with this version may list many tracks as changed because of it. Most need
+  no audio prepared again.
+- A track filed on the stick under another name is recognised by its sound.
+- A file another program put on the stick is compared by its audio before a sync
+  writes over it. A different song with the same title used to be overwritten.
+- A grid slid by hand in Booth is now written to the stick as you left it.
+
+**Better files and low quality**
+
+- **Duplicates** opens with **Better files**: other copies of the same recording
+  that sound better, or sound the same in less space, such as a FLAC for a WAV.
+  Both can be played. Nothing changes until you press **Swap**, grids and cues
+  move with the audio, and a swap can be undone, even after a restart.
+- A swap leaves the old file where it is. Moving it to the trash is a separate
+  button that says what you lose and asks first.
+- Where the two files don't line up to the millisecond, the track's stems are
+  dropped and have to be made again. Undoing the swap brings them back.
+- **Low quality**, in the sidebar, lists tracks with a low bitrate or sample
+  rate, and those that sound like less than they claim: "FLAC, sounds like 128
+  kbps". A **Quality** column says why, and `quality:low` finds them in the search
+  box.
+
+**Duplicates**
+
+- Every copy has a play button, its length, format and size. Rest the pointer on
+  one to hear it and to see its tags, cues, playlists and the rest, with what
+  differs from the copy being kept in amber.
+
+**Stems**
+
+- On Apple silicon with macOS 14, Booth.app carries what the **RoFormer** runs
+  through, so it needs nothing installed. The download is about 70 MB bigger.
+- `mlx-audio-separator` is found as well as `audio-separator`, and Settings has a
+  **Program** field for one kept somewhere else.
+- The voice is separated with a newer model, a 205 MB download where the old one
+  was 639 MB. On three short test songs it did about as well.
+- The app asks before it downloads the RoFormer's models, and no longer downloads
+  demucs's model a second time.
+- Programs installed with Homebrew are found when Booth is opened from the Finder.
+
+**The list and the sidebar**
+
+- A drive's copy of a track the collection already has on this computer is no
+  longer listed beside it, or counted as missing when the drive is out.
+  **Duplicates** still shows both.
+- Tracks that were only ever streamed have a **Streamed** list of their own, and
+  no longer count as missing.
+- Playlist folders open and close with a click. They start closed, and stay as
+  you left them. Hold a dragged track over a closed one to open it.
+
+**Speed**
+
+- Identify, lyrics lookups and tag writing each work on four tracks at once.
+- An analysis running on its own uses every core, where it used half of them.
+- Tags can be written to a track as soon as its analysis is finished, without
+  waiting for the rest.
+
 ## 0.2.8 — 25 December 2026
 
 A sync that keeps the playlists another computer put on a USB drive, earlier
