@@ -434,6 +434,11 @@ pub struct App {
     /// The playlist name being typed on the actions strip.
     /// A playlist or folder name being typed in the sidebar, if one is.
     naming: Option<Naming>,
+    /// The closed playlist folder a dragged row is being held over, and when it
+    /// got there, in egui's seconds. See [`App::hold_over_folder`].
+    drag_over: Option<(String, f64)>,
+    /// The folders this drag has opened, until it ends.
+    drag_opened: std::collections::HashSet<String>,
     /// Whether the query language's help is showing.
     help: bool,
     /// Whether the duplicates sheet is open, and what has been decided in it
@@ -1561,6 +1566,8 @@ impl App {
             pick: None,
             focus_bar: false,
             naming: None,
+            drag_over: None,
+            drag_opened: std::collections::HashSet::new(),
             help: false,
             duplicates: None,
             hearing: Default::default(),
@@ -6356,6 +6363,10 @@ impl App {
     }
 }
 
+/// How long a dragged row is held over a closed playlist folder before the
+/// folder opens.
+const HOLD_TO_OPEN_SECS: f64 = 0.5;
+
 /// A name being typed in the sidebar, and what it is for.
 ///
 /// One state for four jobs, because they are the same job: collect a name and
@@ -8615,17 +8626,45 @@ impl App {
         let folders: Vec<String> =
             tree.iter().map(|(f, _)| f.clone()).filter(|f| !f.is_empty()).collect();
 
+        // A folder a drag opened closes again when the drag is over: it was
+        // opened to reach a playlist, not to be left open.
+        if !egui::DragAndDrop::has_payload_of_type::<rows::Dragged>(ui.ctx()) {
+            self.drag_over = None;
+            self.drag_opened.clear();
+        }
+
         for (folder, lists) in tree {
+            let open = folder.is_empty()
+                || self.config.open_folders.contains(&folder)
+                || self.drag_opened.contains(&folder);
             if !folder.is_empty() {
                 if self.renaming_folder(&folder) {
                     self.name_field(ui);
                 } else {
-                    let response = ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("\u{25be} {folder}")).color(theme::text()),
+                    // Closed over the playlist being shown, it is lit in that
+                    // playlist's place, so the sidebar still says where the
+                    // list came from.
+                    let holds_shown = self.view == View::Playlist
+                        && lists.iter().any(|(name, _)| *name == self.playlist);
+                    let color = if holds_shown && !open { theme::amber() } else { theme::text() };
+                    let arrow = if open { "\u{25be}" } else { "\u{25b8}" };
+                    let response = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!("{arrow} {folder}")).color(color),
+                            )
+                            .sense(egui::Sense::click()),
                         )
-                        .sense(egui::Sense::click()),
-                    );
+                        .on_hover_text(format!(
+                            "{} {folder} \u{2014} {}. Right-click to rename or delete it.",
+                            if open { "Close" } else { "Open" },
+                            plural(lists.len(), "playlist")
+                        ));
+                    if response.clicked() {
+                        self.toggle_folder(&folder);
+                    }
+                    let over = response.dnd_hover_payload::<rows::Dragged>().is_some();
+                    self.hold_over_folder(ui, &folder, over && !open);
                     response.context_menu(|ui| {
                         if ui
                             .button("Rename\u{2026}")
@@ -8644,11 +8683,18 @@ impl App {
                             .clicked()
                         {
                             self.library.remove_folder(&folder);
+                            // Or a later folder of the same name starts open.
+                            if self.config.open_folders.remove(&folder) {
+                                let _ = self.config.save(&self.config_path);
+                            }
                             self.pending_save = true;
                             ui.close();
                         }
                     });
                 }
+            }
+            if !open {
+                continue;
             }
             for (name, count) in lists {
                 if self.renaming_playlist(&name) {
@@ -8742,6 +8788,43 @@ impl App {
         }
     }
 
+    /// Open a closed folder or close an open one, and remember which it is.
+    fn toggle_folder(&mut self, folder: &str) {
+        if !self.config.open_folders.remove(folder) {
+            self.config.open_folders.insert(folder.to_string());
+        }
+        if let Err(e) = self.config.save(&self.config_path) {
+            crate::warn!("could not save which folders are open: {e:#}");
+        }
+    }
+
+    /// Open a closed folder that a dragged row is held over, for as long as the
+    /// drag lasts. `over` is whether it is over this one now.
+    ///
+    /// Rows are dropped on playlists, and one inside a closed folder is not
+    /// there to be dropped on. After a wait rather than at once, so that a drag
+    /// crossing the sidebar does not open everything it passes.
+    fn hold_over_folder(&mut self, ui: &Ui, folder: &str, over: bool) {
+        let since = match &self.drag_over {
+            Some((held, since)) if held == folder => Some(*since),
+            _ => None,
+        };
+        if !over {
+            if since.is_some() {
+                self.drag_over = None;
+            }
+            return;
+        }
+        let now = ui.input(|i| i.time);
+        let since = since.unwrap_or(now);
+        if now - since >= HOLD_TO_OPEN_SECS {
+            self.drag_opened.insert(folder.to_string());
+        }
+        self.drag_over = Some((folder.to_string(), since));
+        // A pointer held still asks for no frames, and the wait has to end.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_TO_OPEN_SECS / 4.0));
+    }
+
     fn renaming_playlist(&self, name: &str) -> bool {
         matches!(&self.naming, Some(n) if n.what == What::RenamePlaylist && n.subject == name)
     }
@@ -8809,6 +8892,13 @@ impl App {
                             self.config.playlist_sorts.insert(name, sort);
                             let _ = self.config.save(&self.config_path);
                         }
+                    }
+                    // A folder stays open under its new name.
+                    if naming.what == What::RenameFolder
+                        && self.config.open_folders.remove(&naming.subject)
+                    {
+                        self.config.open_folders.insert(naming.text.trim().to_string());
+                        let _ = self.config.save(&self.config_path);
                     }
                     // Whatever the name was asked for on behalf of.
                     if !naming.holding.is_empty() {
@@ -29196,6 +29286,83 @@ mod tests {
                 app.rows.iter().filter(|row| !row.indented()).map(|row| row.id).collect();
             assert_eq!(showing.len(), 3, "the list did not follow the drops: {showing:?}");
             assert_eq!(showing, ids);
+        }
+
+        /// A collection with "Warm up" in the folder "Nights", and the sidebar
+        /// showing it.
+        fn a_folder_in_the_sidebar(name: &str) -> Harness<'static, App> {
+            let mut app = app(name);
+            app.config_path =
+                std::env::temp_dir().join(format!("booth-{name}-{}.json", std::process::id()));
+            app.library.add_folder("Nights").unwrap();
+            app.library.add_playlist("Warm up", "Nights").unwrap();
+            Harness::builder()
+                .with_size(egui::vec2(240.0, 300.0))
+                .build_ui_state(|ui, app: &mut App| app.playlist_tree(ui), app)
+        }
+
+        #[test]
+        fn a_folder_starts_closed_and_a_click_opens_it_until_the_next_click() {
+            let mut harness = a_folder_in_the_sidebar("folder-click");
+            harness.run();
+            assert!(harness.query_by_label("Warm up").is_none(), "it started open");
+
+            harness.get_by_label("\u{25b8} Nights").click();
+            harness.run();
+            harness.get_by_label("Warm up");
+            let path = harness.state().config_path.clone();
+            assert!(Config::load(&path).open_folders.contains("Nights"), "not written down");
+
+            harness.get_by_label("\u{25be} Nights").click();
+            harness.run();
+            assert!(harness.query_by_label("Warm up").is_none(), "it did not close");
+            assert!(Config::load(&path).open_folders.is_empty());
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn a_renamed_folder_stays_open() {
+            let mut harness = a_folder_in_the_sidebar("folder-rename");
+            harness.state_mut().config.open_folders.insert("Nights".into());
+            harness.state_mut().naming = Some(Naming::rename_folder("Nights"));
+            harness.run();
+            harness.state_mut().naming.as_mut().unwrap().text = "Saturdays".into();
+            harness.key_press(egui::Key::Enter);
+            harness.run();
+            harness.get_by_label("\u{25be} Saturdays");
+            harness.get_by_label("Warm up");
+            let app = harness.state();
+            assert!(!app.config.open_folders.contains("Nights"));
+            let _ = std::fs::remove_file(&app.config_path);
+        }
+
+        #[test]
+        fn a_row_held_over_a_closed_folder_opens_it_until_the_drag_ends() {
+            let mut harness = a_folder_in_the_sidebar("folder-drag");
+            harness.step();
+            let folder = harness.get_by_label("\u{25b8} Nights").rect().center();
+            harness.event(egui::Event::PointerMoved(folder));
+            harness.event(egui::Event::PointerButton {
+                pos: folder,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            egui::DragAndDrop::set_payload(&harness.ctx, rows::Dragged(vec![1]));
+            harness.step();
+            harness.step();
+            assert!(harness.query_by_label("Warm up").is_none(), "opened by only passing over");
+
+            for _ in 0..20 {
+                harness.step();
+            }
+            harness.get_by_label("Warm up");
+            assert!(harness.state().config.open_folders.is_empty(), "a drag is not a choice");
+
+            egui::DragAndDrop::clear_payload(&harness.ctx);
+            harness.step();
+            harness.step();
+            assert!(harness.query_by_label("Warm up").is_none(), "it was left open");
         }
 
         #[test]
