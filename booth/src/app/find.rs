@@ -45,6 +45,12 @@ impl FindSheet {
     pub fn missing(&self) -> Option<usize> {
         self.queue.as_ref().map(Vec::len)
     }
+
+    /// How many of those were only ever streamed. Looked for with the rest,
+    /// because one may have been bought since.
+    fn streamed(&self) -> usize {
+        self.queue.iter().flatten().filter(|m| m.streamed()).count()
+    }
 }
 
 impl App {
@@ -71,13 +77,25 @@ impl App {
             if ui
                 .button("Missing tracks\u{2026}")
                 .on_hover_text(
-                    "Tracks with no file on this computer \u{2014} moved, on a drive that is \
-                     not plugged in, or only ever streamed \u{2014} most played first, with \
-                     where to find each or buy it again.",
+                    "Tracks with no file on this computer \u{2014} moved, deleted, or on a \
+                     drive that is not plugged in \u{2014} most played first, with where to \
+                     find each or buy it again.",
                 )
                 .clicked()
             {
                 self.look_for_files(job::Looking::Missing);
+                ui.close();
+            }
+            if self.streamed > 0
+                && ui
+                    .button("Streamed tracks\u{2026}")
+                    .on_hover_text(
+                        "Tracks that were only ever streamed, so there was never a file to \
+                         lose, with where to buy each.",
+                    )
+                    .clicked()
+            {
+                self.look_for_files(job::Looking::Streamed);
                 ui.close();
             }
         })
@@ -128,7 +146,13 @@ impl App {
                 .same("tracks", plural(tracks, "track"))
                 .same(
                     "with no file",
-                    sheet.missing().map_or("counting\u{2026}".to_string(), |n| n.to_string()),
+                    match (sheet.missing(), sheet.streamed()) {
+                        (None, _) => "counting\u{2026}".to_string(),
+                        (Some(n), 0) => n.to_string(),
+                        (Some(n), streamed) => {
+                            format!("{} missing, {streamed} only ever streamed", n - streamed)
+                        }
+                    },
                 )
                 .context("Nothing is looked at, and nothing changes."),
             choice::Line::change(
@@ -340,6 +364,12 @@ impl App {
             }
         }
         let relinked = self.relink_confident();
+        // Opened for these finds, so on the list that has them.
+        let (missing, streamed) =
+            self.missing.as_ref().map_or((0, 0), |sheet| sheet.finds_by_list());
+        if let (false, Some(sheet)) = (was_open, &mut self.missing) {
+            sheet.streamed = missing == 0 && streamed > 0;
+        }
         let left = self.missing.as_ref().map_or(0, |sheet| sheet.found.len());
         // Opened for these finds and every one of them settled: nothing in it
         // is waiting, and a sheet that only says so is one more to close.
@@ -355,7 +385,12 @@ impl App {
         // that found nothing.
         let hidden = self.hidden_finds();
         if left > hidden {
-            said.push(format!("{} to look at in Missing tracks", left - hidden));
+            let list = match (missing, streamed) {
+                (_, 0) => "Missing tracks",
+                (0, _) => "Streamed tracks",
+                _ => "Missing tracks and Streamed tracks",
+            };
+            said.push(format!("{} to look at in {list}", left - hidden));
         }
         if hidden > 0 {
             said.push(format!("{hidden} too unsure to show"));
