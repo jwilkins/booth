@@ -24,8 +24,20 @@ another as long as no quality is lost: a FLAC for the WAV it was made from, or
 a better MP3 for a FLAC that was made from a low-bitrate one. What counts is
 the quality of the sound and not the format it is kept in.
 
+**Booth makes things easier for the people who use it, not harder.** Take the
+step for them where it is safe to, and ask only what they alone can answer.
+
+**No change without an undo.** Anything Booth changes can be put back, and a
+feature that changes something is not finished until its undo works.
+
+**Nothing destructive without informed consent.** Where something cannot be put
+back, say what will be lost before asking, in words that somebody who has never
+seen the code would understand. Silence, a default or a setting chosen for
+something else is not consent.
+
 **The library is the owner's.** Never rename a file without permission, and
-change the library only with approval.
+change the library only with approval: asked for at the time, or given by
+choosing a setting that says what it does.
 
 ## A branch per set of work
 
