@@ -1,0 +1,318 @@
+//! How good a file really is, which is not always what its name says.
+//!
+//! A FLAC made from a 128 kbps MP3 is as big as any other FLAC and as good as
+//! that MP3. The container cannot say so, but the sound can: a lossy encoder
+//! filters out everything above a frequency that depends on its bitrate, and
+//! nothing done to the file afterwards puts it back. So a file is judged by
+//! where its sound stops ([`Quality::cutoff_hz`]) as well as by its format.
+//!
+//! # What was measured
+//!
+//! Eight half-minute mixes with sound up to 21 kHz, through ffmpeg's encoders,
+//! the level at the top of the spectrum averaged over the file. Every encoder
+//! that filters leaves a cliff: the level falls by 40 dB or more inside a
+//! kilohertz and stays down. The unencoded mixes never fell by more than
+//! 12 dB in a kilohertz below 20.4 kHz.
+//!
+//! | made with | sound stops at |
+//! |---|---|
+//! | MP3 128 | 16.5 kHz |
+//! | MP3 160, AAC 128 | 17.25 kHz |
+//! | MP3 192, V2 | 18.5 kHz |
+//! | MP3 256 | 19.5 kHz |
+//! | MP3 320, Opus 128 | 20 kHz |
+//! | MP3 V0, AAC 256 | no cliff |
+//!
+//! Turning the 128 into a 320 or into a FLAC left the cliff where it was.
+//!
+//! # What this cannot tell
+//!
+//! A FLAC made from a V0 MP3, a 256 kbps AAC or an Ogg has no cliff, and one
+//! made from a 320 has one where some mastering puts its own. So no cliff is
+//! never proof that a file is as good as it looks; a low one is proof that it
+//! is not.
+
+use std::path::Path;
+
+use realfft::RealFftPlanner;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::audio::Audio;
+
+/// What was measured of one file.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quality {
+    /// Whether the format keeps every sample it is given. Not whether what it
+    /// was given was any good.
+    pub lossless: bool,
+    /// Of the sound alone: a cover picture in the file is not bitrate.
+    pub kbps: u32,
+    pub sample_rate: u32,
+    /// Where the sound stops, when it stops as sharply as a filter makes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_hz: Option<u32>,
+    /// A hash of the decoded samples, for a lossless file: two that agree are
+    /// the same sound to the last bit, whatever they are stored as.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub samples: String,
+}
+
+/// Why a file counts as a low-quality one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Low {
+    /// The file says so itself.
+    Bitrate { kbps: u32 },
+    /// The file says better than it sounds: made from a file of about `kbps`.
+    MadeFrom { kbps: u32, cutoff_hz: u32 },
+    SampleRate { hz: u32 },
+}
+
+impl Low {
+    /// In a few words, for a column.
+    pub fn short(&self) -> String {
+        match self {
+            Low::Bitrate { kbps } => format!("{kbps} kbps"),
+            Low::MadeFrom { kbps, .. } => format!("sounds like {kbps} kbps"),
+            Low::SampleRate { hz } => format!("{} kHz sample rate", khz(*hz)),
+        }
+    }
+
+    pub fn long(&self) -> String {
+        match self {
+            Low::Bitrate { kbps } => format!("Low bitrate: {kbps} kbps."),
+            Low::MadeFrom { kbps, cutoff_hz } => format!(
+                "There is no sound above {} kHz, which is what a {kbps} kbps MP3 leaves. This \
+                 file was probably made from one, so it is no better than that.",
+                khz(*cutoff_hz)
+            ),
+            Low::SampleRate { hz } => {
+                format!("Recorded at {} kHz, so its highs are missing.", khz(*hz))
+            }
+        }
+    }
+}
+
+fn khz(hz: u32) -> String {
+    let text = format!("{:.1}", f64::from(hz) / 1000.0);
+    text.trim_end_matches(".0").to_string()
+}
+
+/// Under this an MP3 counts as low. 192 itself does not: it is what a lot of
+/// old promos are, and a list of every one of those is not a list to act on.
+const LOW_MP3_KBPS: u32 = 192;
+
+/// The same for AAC, Vorbis and Opus, which do more with less.
+const LOW_KBPS: u32 = 160;
+
+/// An encoder set to a round bitrate comes out a little to either side of it.
+const SHORT_OF: f64 = 0.96;
+
+/// Why a file of this format and bitrate is low before anybody has listened
+/// to it. `kbps` of 0 is not known, and is not low.
+pub fn low_by_bitrate(extension: &str, kbps: u32) -> Option<Low> {
+    let least = match extension.to_ascii_lowercase().as_str() {
+        "mp3" => LOW_MP3_KBPS,
+        // An .m4a may be ALAC, whose bitrate is never this low for a record
+        // with anything in it.
+        "aac" | "m4a" | "m4b" | "mp4" | "ogg" | "oga" | "opus" | "wma" => LOW_KBPS,
+        _ => return None,
+    };
+    (kbps > 0 && f64::from(kbps) < f64::from(least) * SHORT_OF).then_some(Low::Bitrate { kbps })
+}
+
+impl Quality {
+    /// Judge a file from its decoded sound.
+    pub fn of(path: &Path, audio: &Audio) -> Self {
+        let lossless = crate::audio::decode::is_lossless(path);
+        let bytes = crate::hash::audio_bytes(path)
+            .or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        let secs = audio.duration_secs();
+        Self {
+            lossless,
+            kbps: match secs > 0.0 {
+                true => (bytes as f64 * 8.0 / 1000.0 / secs).round() as u32,
+                false => 0,
+            },
+            sample_rate: audio.sample_rate,
+            cutoff_hz: cutoff(audio),
+            samples: if lossless { samples_hash(audio) } else { String::new() },
+        }
+    }
+
+    /// Why it is a low-quality file, if it is one.
+    pub fn low(&self, extension: &str) -> Option<Low> {
+        let by_bitrate = match self.lossless {
+            true => None,
+            false => low_by_bitrate(extension, self.kbps),
+        };
+        if by_bitrate.is_some() {
+            return by_bitrate;
+        }
+        // Under CD rate the file's own limit is the news, not a filter's.
+        if self.sample_rate > 0 && self.sample_rate < 44_100 {
+            return Some(Low::SampleRate { hz: self.sample_rate });
+        }
+        let cutoff_hz = self.cutoff_hz?;
+        let kbps = sounds_like(cutoff_hz);
+        // A 192 that sounds like a 192 is what it says it is. A lossless file
+        // that does is not.
+        let made_from = match self.lossless {
+            true => kbps <= 192,
+            false => kbps < 192,
+        };
+        made_from.then_some(Low::MadeFrom { kbps, cutoff_hz })
+    }
+
+    /// The bitrate it is really worth: what it says, or what it sounds like
+    /// when that is less.
+    fn worth(&self) -> u32 {
+        match self.cutoff_hz.map(sounds_like) {
+            Some(heard) => heard.min(self.kbps),
+            None => self.kbps,
+        }
+    }
+
+    /// Whether this is a better recording than `other`, for sure.
+    ///
+    /// Two files of the same recording are taken for granted. What cannot be
+    /// told apart is not better: this decides whether somebody's file is
+    /// offered to be replaced, and a swap that only might be an improvement is
+    /// not worth making.
+    pub fn better_than(&self, other: &Quality) -> bool {
+        // An encoder's filter is only as sharp as it is, and two decoders do
+        // not quite agree about its edge.
+        const CLEARLY: u32 = 1_000;
+        if self.sample_rate < other.sample_rate.min(44_100) {
+            return false;
+        }
+        let reaches_further = match (self.cutoff_hz, other.cutoff_hz) {
+            (None, Some(_)) => true,
+            (Some(mine), Some(theirs)) => mine >= theirs + CLEARLY,
+            (_, None) => false,
+        };
+        if self.lossless {
+            // A lossless file with a filter's edge no higher than a lossy
+            // one's may well have been made from it.
+            return reaches_further
+                || (!other.lossless && self.cutoff_hz.is_none() && other.cutoff_hz.is_none());
+        }
+        // Reaching further is not enough from a lossy file: an Opus at 96
+        // reaches 20 kHz. It has to be worth more bits as well.
+        reaches_further && f64::from(self.worth()) >= f64::from(other.worth()) * 1.2
+    }
+
+    /// Whether the two hold the same sound to the last bit.
+    pub fn same_sound(&self, other: &Quality) -> bool {
+        !self.samples.is_empty() && self.samples == other.samples
+    }
+}
+
+/// The MP3 bitrate that leaves sound up to here. See the table at the top.
+fn sounds_like(cutoff_hz: u32) -> u32 {
+    match cutoff_hz {
+        ..15_800 => 96,
+        15_800..17_000 => 128,
+        17_000..18_000 => 160,
+        18_000..19_250 => 192,
+        19_250..19_800 => 256,
+        _ => 320,
+    }
+}
+
+/// How many samples each look at the spectrum takes, a tenth of a second.
+const WINDOW: usize = 4_096;
+
+/// How wide a slice of the spectrum is averaged into one level.
+const BAND_HZ: f64 = 250.0;
+
+/// Where a cutoff is looked for. Under 10 kHz a record with nothing above its
+/// bass looks filtered and was only made that way; above 20.4 kHz it is what
+/// a converter or a mastering engineer does to perfectly good recordings.
+const FROM_HZ: f64 = 10_000.0;
+const TO_HZ: f64 = 20_400.0;
+
+/// How far the level has to fall within a kilohertz, and stay, to be a
+/// filter's doing: well over the 12 dB that music did by itself and under the
+/// 22 dB left of the cliff in the quietest 16-bit file.
+const CLIFF_DB: f64 = 18.0;
+
+/// Where the sound stops, when something cut it off.
+pub fn cutoff(audio: &Audio) -> Option<u32> {
+    let levels = levels(audio)?;
+    let band = |hz: f64| (hz / BAND_HZ) as usize;
+    let kilohertz = band(1_000.0);
+    // A file at 44.1 kHz says nothing about the last half kilohertz, which its
+    // own converter filtered.
+    let top = band(f64::from(audio.sample_rate) / 2.0 - 500.0).min(levels.len());
+    let edge = (band(FROM_HZ)..=band(TO_HZ)).find(|&i| {
+        let above = levels.get(i + kilohertz..top).unwrap_or_default();
+        !above.is_empty()
+            && above.iter().fold(f64::MIN, |a, &b| a.max(b)) <= levels[i] - CLIFF_DB
+            // Silence next to silence is not an edge.
+            && levels[i] > -120.0
+    })?;
+    // That is up to a kilohertz short of it: follow the sound to its end.
+    let last = (edge..edge + kilohertz).rev().find(|&i| levels[i] > levels[edge] - CLIFF_DB)?;
+    let hz = (last + 1) as f64 * BAND_HZ;
+    (hz <= TO_HZ).then_some(hz as u32)
+}
+
+/// The average level of each slice of the spectrum, in dB, over every channel:
+/// a mono sum would lose what is only at the sides.
+fn levels(audio: &Audio) -> Option<Vec<f64>> {
+    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(WINDOW);
+    let mut time = fft.make_input_vec();
+    let mut freq = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+    // Hann, whose leakage is far below any cliff within a slice or two.
+    let window: Vec<f32> = (0..WINDOW)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / WINDOW as f32).cos())
+        .collect();
+    let mut power = vec![0f64; freq.len()];
+    let mut looks = 0usize;
+    for plane in &audio.planes {
+        for chunk in plane.chunks_exact(WINDOW) {
+            for ((into, sample), w) in time.iter_mut().zip(chunk).zip(&window) {
+                *into = sample * w;
+            }
+            fft.process_with_scratch(&mut time, &mut freq, &mut scratch).ok()?;
+            for (sum, bin) in power.iter_mut().zip(&freq) {
+                *sum += f64::from(bin.norm_sqr());
+            }
+            looks += 1;
+        }
+    }
+    if looks == 0 || audio.sample_rate == 0 {
+        return None;
+    }
+    let bin_hz = f64::from(audio.sample_rate) / WINDOW as f64;
+    let scale = looks as f64 * (WINDOW * WINDOW) as f64 / 8.0;
+    let bands = (f64::from(audio.sample_rate) / 2.0 / BAND_HZ) as usize;
+    let levels = (0..bands).map(|band| {
+        let at = |band: usize| (band as f64 * BAND_HZ / bin_hz) as usize;
+        let bins = &power[at(band)..at(band + 1).max(at(band) + 1)];
+        10.0 * (bins.iter().sum::<f64>() / bins.len() as f64 / scale + 1e-20).log10()
+    });
+    Some(levels.collect())
+}
+
+/// A hash of the sound itself, to 24 bits, with the rate and channel count.
+fn samples_hash(audio: &Audio) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(audio.sample_rate.to_le_bytes());
+    hasher.update((audio.channels() as u32).to_le_bytes());
+    let mut block = Vec::with_capacity(64 * 1024);
+    for plane in &audio.planes {
+        for chunk in plane.chunks(16 * 1024) {
+            block.clear();
+            for sample in chunk {
+                let whole = (f64::from(*sample) * 8_388_608.0).round() as i32;
+                block.extend_from_slice(&whole.to_le_bytes());
+            }
+            hasher.update(&block);
+        }
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}

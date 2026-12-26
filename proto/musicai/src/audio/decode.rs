@@ -159,6 +159,31 @@ pub fn header_secs(path: &Path) -> Option<f64> {
     (secs > 0.0).then_some(secs)
 }
 
+/// Whether a file's format keeps every sample it is given, from its headers.
+///
+/// An .m4a has to be opened to know, because it may hold AAC or ALAC. What
+/// cannot be told is not lossless.
+pub fn is_lossless(path: &Path) -> bool {
+    use symphonia::core::codecs::audio::well_known::{CODEC_ID_ALAC, CODEC_ID_FLAC};
+
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+    match extension.as_str() {
+        "wav" | "wave" | "aif" | "aiff" | "flac" => true,
+        "m4a" | "m4b" | "mp4" | "ogg" | "oga" => (|| {
+            let stream = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+            let mut hint = Hint::new();
+            hint.with_extension(&extension);
+            let format = symphonia::default::get_probe()
+                .probe(&hint, stream, Default::default(), Default::default())
+                .ok()?;
+            let codec = format.default_track(TrackType::Audio)?.codec_params.as_ref()?.audio()?.codec;
+            Some(codec == CODEC_ID_ALAC || codec == CODEC_ID_FLAC)
+        })()
+        .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// The longest a single Opus packet decodes to: 120 ms at 48 kHz.
 const OPUS_MAX_FRAMES: usize = 5_760;
 
