@@ -20,6 +20,13 @@ use anyhow::{bail, Context, Result};
 /// time these clients were tested. Keying on the host makes that impossible.
 static LAST_REQUEST: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 
+/// Until when each host asked to be left alone, shared for the same reason.
+///
+/// Several lookups can be under way at once, and a service that turns one
+/// away with a `Retry-After` means the program, not that request: without
+/// this the others would go on asking while the one it answered waited.
+static HELD_UNTIL: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
 /// How many times to retry a request the service asked us to back off from.
 const MAX_RETRIES: u32 = 3;
 
@@ -66,7 +73,14 @@ impl Http {
             let wait = {
                 let mut last_request = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
+                let held = HELD_UNTIL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&host)
+                    .and_then(|until| until.checked_duration_since(now))
+                    .filter(|left| !left.is_zero());
                 match last_request.get(&host) {
+                    _ if held.is_some() => held.unwrap_or_default(),
                     Some(last) if now.duration_since(*last) < self.min_interval => {
                         self.min_interval - now.duration_since(*last)
                     }
@@ -82,8 +96,16 @@ impl Http {
         }
     }
 
+    /// Leave this host alone for `wait`, whoever in the program asks next.
+    fn hold(&self, url: &str, wait: Duration) {
+        let until = Instant::now() + wait;
+        let mut held = HELD_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+        let at = held.entry(host_of(url)).or_insert(until);
+        *at = (*at).max(until);
+    }
+
     /// GET a URL and parse the response as JSON.
-    pub fn get_json(&mut self, url: &str) -> Result<serde_json::Value> {
+    pub fn get_json(&self, url: &str) -> Result<serde_json::Value> {
         let body = self.get_string(url)?;
         serde_json::from_str(&body).with_context(|| format!("parsing the response from {url}"))
     }
@@ -125,7 +147,9 @@ impl Http {
                     let Some(wait) = wait_before_retry(asked, backoff) else {
                         return Err(asked_to_wait(url, status, asked.unwrap_or_default(), &last.1));
                     };
-                    std::thread::sleep(wait);
+                    // Waited out by the throttle, along with anybody else
+                    // about to ask the same host.
+                    self.hold(url, wait);
                     backoff *= 2;
                 }
                 continue;
@@ -137,7 +161,7 @@ impl Http {
     }
 
     /// GET a URL and return the body as text.
-    pub fn get_string(&mut self, url: &str) -> Result<String> {
+    pub fn get_string(&self, url: &str) -> Result<String> {
         let mut response = self.with_retry(url, || {
             self.agent
                 .get(url)
@@ -155,7 +179,7 @@ impl Http {
     ///
     /// `max_bytes` caps what will be read, so a surprisingly large image
     /// cannot exhaust memory.
-    pub fn get_bytes(&mut self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    pub fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let mut response = self.with_retry(url, || {
             self.agent.get(url).header("User-Agent", &self.user_agent).call()
         })?;
@@ -173,7 +197,7 @@ impl Http {
     ///
     /// Plenty of releases simply have no cover art, and that is not a failure
     /// worth aborting a run over.
-    pub fn get_bytes_optional(&mut self, url: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    pub fn get_bytes_optional(&self, url: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         match self.get_bytes(url, max_bytes) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if is_not_found(&e) => Ok(None),
@@ -185,11 +209,7 @@ impl Http {
     ///
     /// Fingerprints run to several kilobytes, which is past what many servers
     /// accept in a query string, so the AcoustID lookup goes in a body.
-    pub fn post_form_json(
-        &mut self,
-        url: &str,
-        fields: &[(&str, &str)],
-    ) -> Result<serde_json::Value> {
+    pub fn post_form_json(&self, url: &str, fields: &[(&str, &str)]) -> Result<serde_json::Value> {
         let mut response = self.with_retry(url, || {
             self.agent
                 .post(url)
@@ -438,6 +458,27 @@ mod tests {
             "a second client skipped the rate limit: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn a_host_that_asked_to_be_left_alone_is_left_alone_by_every_client() {
+        let url = "https://throttle-held.example/x";
+        Http::new(Duration::ZERO).hold(url, Duration::from_millis(150));
+        let start = Instant::now();
+        Http::new(Duration::ZERO).throttle(url);
+        assert!(start.elapsed() >= Duration::from_millis(140), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn several_threads_sharing_a_client_still_ask_one_at_a_time_apart() {
+        let http = Http::new(Duration::from_millis(50));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..5 {
+                scope.spawn(|| http.throttle("https://throttle-threads.example/x"));
+            }
+        });
+        assert!(start.elapsed() >= Duration::from_millis(200), "{:?}", start.elapsed());
     }
 
     #[test]

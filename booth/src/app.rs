@@ -2813,6 +2813,11 @@ impl App {
     /// The next job is the first one asked for that would not write what a
     /// running job reads, or read what one writes (see [`job::Claims`]); one
     /// that would waits, and those behind it in its queue go ahead.
+    ///
+    /// With every long worker busy, an analysis small enough for the cores
+    /// they leave idle starts as well (see [`Job::fits`]). It is not counted
+    /// as one of them, so however many small ones arrive, the next worker to
+    /// come free still goes to the job that has waited longest.
     fn pump(&mut self) {
         if self.foreground.is_none() {
             if let Some(job) = self.foreground_queued.pop_front() {
@@ -2824,12 +2829,24 @@ impl App {
                 self.foreground = Some(Runner::start(job, self.wake.clone()));
             }
         }
+        let cores = self.config.workers.threads(Queue::Quick);
         for queue in Queue::BACKGROUND {
-            while self.working.iter().filter(|w| w.runner.queue == queue).count()
-                < self.config.workers.of(queue)
-            {
+            loop {
+                let free = self.working.iter().filter(|w| w.runner.queue == queue && !w.extra);
+                let free = free.count() < self.config.workers.of(queue);
+                let spare = match queue {
+                    Queue::Long => cores.saturating_sub(self.heavy_threads()),
+                    _ => 0,
+                };
+                if !free && spare == 0 {
+                    break;
+                }
                 let mut next = None;
-                for (at, job) in self.queued.iter().enumerate().filter(|(_, j)| j.queue() == queue)
+                for (at, job) in self
+                    .queued
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, job)| job.queue() == queue && (free || job.fits(spare)))
                 {
                     let claims = job.claims();
                     match self.working.iter().find(|w| w.claims.clash(&claims)) {
@@ -2846,7 +2863,7 @@ impl App {
                 }
                 let Some((at, claims)) = next else { break };
                 let Some((job, asked)) = self.take_queued(at) else { break };
-                self.begin(job, claims, asked.elapsed());
+                self.begin(job, claims, asked.elapsed(), !free);
             }
         }
     }
@@ -2860,8 +2877,19 @@ impl App {
         Some((job, asked))
     }
 
-    /// Hand a job to a worker of its queue.
-    fn begin(&mut self, job: Job, claims: job::Claims, waited: std::time::Duration) {
+    /// The threads long work and separations have between them. A separation
+    /// counts as every core, which is what its separator uses.
+    fn heavy_threads(&self) -> usize {
+        self.working
+            .iter()
+            .filter(|w| matches!(w.runner.queue, Queue::Long | Queue::Stems))
+            .map(|w| w.threads)
+            .sum()
+    }
+
+    /// Hand a job to a worker of its queue, or start it as an `extra` beside
+    /// them.
+    fn begin(&mut self, job: Job, claims: job::Claims, waited: std::time::Duration, extra: bool) {
         crate::info!(
             "started {} as {} work ({} running)",
             job.name(),
@@ -2877,10 +2905,18 @@ impl App {
             Job::ReadTags { run, .. } => Some(*run),
             _ => None,
         };
-        let threads = self.config.workers.threads(job.queue());
+        let (queue, width) = (job.queue(), job.width());
+        let threads = match queue {
+            Queue::Stems => self.config.workers.threads(queue),
+            _ => self.config.workers.share(queue, width, self.heavy_threads()),
+        };
+        let even = self.config.workers.threads(queue).min(width).max(1);
         self.working.push(tasks::Working {
             runner: Runner::start_with(job, self.wake.clone(), threads),
             claims,
+            threads,
+            spread: threads as f64 / even as f64,
+            extra,
             started: std::time::Instant::now(),
             waited,
             company: 0.0,
@@ -5219,6 +5255,9 @@ impl App {
         // once at the end of the batch rather than once per track.
         let mut paced = false;
 
+        // Whether a job gave up a file, which something may be waiting for.
+        let mut let_go = false;
+
         for (from, update) in updates {
             // The foreground's own bookkeeping, which is not the queue
             // indicator's: that reports the long work, and a decode finishing
@@ -5245,6 +5284,14 @@ impl App {
                 }
             }
             match update {
+                Update::LetGo(paths) => {
+                    if let Some(work) = from.and_then(|at| self.working.get_mut(at)) {
+                        for path in &paths {
+                            work.claims.reads.remove(path);
+                        }
+                        let_go = true;
+                    }
+                }
                 Update::Absent { wanted_by, paths } => self.files_looked_for(wanted_by, &paths),
                 Update::TagsWritten { id, path, result } => {
                     self.file_tags_written(id, &path, result)
@@ -5710,6 +5757,7 @@ impl App {
                         ran,
                         tracks: work.progress.1,
                         company: work.company / ran.as_secs_f64().max(1e-3),
+                        spread: work.spread,
                         failed: result.is_err(),
                     });
                     match result {
@@ -5803,11 +5851,12 @@ impl App {
             self.rebuild();
         }
         // Whatever was queued behind this — the copy an import turned up, say —
-        // starts now. Only when a worker came free: with every one busy there
-        // is nothing to start, and working out which waiting job could go is
-        // a pass over each one's files that need not happen every frame.
+        // starts now. Only when a worker came free or a job let go of a file
+        // others may want: otherwise there is nothing new to start, and working
+        // out which waiting job could go is a pass over each one's files that
+        // need not happen every frame.
         self.flush_retags();
-        if foreground_finished || !ended.is_empty() {
+        if foreground_finished || !ended.is_empty() || (let_go && !self.queued.is_empty()) {
             self.pump();
         }
     }
@@ -19289,7 +19338,12 @@ mod tests {
             for &queue in queues {
                 for _ in 0..queue.workers() {
                     let (release, held) = std::sync::mpsc::channel();
-                    app.start(Job::Hold { queue, until: held, claims: Default::default() });
+                    app.start(Job::Hold {
+                        queue,
+                        until: held,
+                        claims: Default::default(),
+                        width: usize::MAX,
+                    });
                     senders.push(release);
                 }
             }
@@ -20479,7 +20533,7 @@ mod tests {
                 claims: job::Claims,
             ) -> std::sync::mpsc::Sender<()> {
                 let (release, held) = std::sync::mpsc::channel();
-                app.start(Job::Hold { queue, until: held, claims });
+                app.start(Job::Hold { queue, until: held, claims, width: usize::MAX });
                 release
             }
 
@@ -20558,6 +20612,49 @@ mod tests {
             }
 
             #[test]
+            fn tags_are_written_once_the_analysis_is_through_with_that_file_not_with_them_all() {
+                let mut app = app("queues-let-go");
+                let analysis = hold(&mut app, Queue::Long, reads("/music/a.flac"));
+                let retag = hold(&mut app, Queue::Quick, writes("/music/a.flac"));
+                assert_eq!(running_in(&app, Queue::Quick), 0);
+
+                analysis.send(()).unwrap();
+                until(&mut app, |app| app.queued.is_empty());
+                assert_eq!(running_in(&app, Queue::Quick), 1);
+                assert_eq!(running_in(&app, Queue::Long), 1, "the analysis has more to do");
+
+                drop((analysis, retag));
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
+            fn one_track_analyses_fill_the_cores_and_do_not_keep_a_long_job_from_its_turn() {
+                let mut app = app("queues-extras");
+                let cores = app.config.workers.threads(Queue::Quick);
+                let one_track = |app: &mut App| {
+                    let (release, held) = std::sync::mpsc::channel::<()>();
+                    let claims = Default::default();
+                    app.start(Job::Hold { queue: Queue::Long, until: held, claims, width: 1 });
+                    release
+                };
+                let mut held: Vec<_> = (0..cores.max(2)).map(|_| one_track(&mut app)).collect();
+                assert_eq!(running_in(&app, Queue::Long), cores.max(2), "cores sat idle");
+
+                // One that wants every core waits, and another small one behind
+                // it. The first worker to come free is the big one's, though
+                // the small one would have fitted.
+                let big = hold(&mut app, Queue::Long, Default::default());
+                held.push(one_track(&mut app));
+                assert_eq!(app.queued.len(), 2);
+                drop(held.remove(0));
+                until(&mut app, |app| app.queued.len() == 1);
+                assert_eq!(app.queued[0].width(), 1, "the big job lost its turn");
+
+                drop((held, big));
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
             fn a_long_worker_more_in_the_settings_starts_a_long_job_that_was_waiting() {
                 let mut app = app("queues-more-workers");
                 let held: Vec<_> =
@@ -20606,7 +20703,12 @@ mod tests {
             /// A job that runs until the sender it returns is dropped.
             fn hold(app: &mut App, queue: Queue) -> std::sync::mpsc::Sender<()> {
                 let (release, held) = std::sync::mpsc::channel();
-                app.start(Job::Hold { queue, until: held, claims: Default::default() });
+                app.start(Job::Hold {
+                    queue,
+                    until: held,
+                    claims: Default::default(),
+                    width: usize::MAX,
+                });
                 release
             }
 
@@ -22302,6 +22404,7 @@ mod tests {
                     queue: Queue::Long,
                     until: held,
                     claims: Default::default(),
+                    width: usize::MAX,
                 });
 
                 app.analyze_tracks(&[id]);
@@ -23911,6 +24014,7 @@ mod tests {
                         queue: Queue::Long,
                         until: held,
                         claims: Default::default(),
+                        width: usize::MAX,
                     });
                     assert!(app.running());
 

@@ -28,7 +28,7 @@ pub enum Job {
     /// Work that lasts until the test holding the other end lets it go, so a
     /// test can have a job running for as long as it needs one to be.
     #[cfg(test)]
-    Hold { queue: Queue, until: std::sync::mpsc::Receiver<()>, claims: Claims },
+    Hold { queue: Queue, until: std::sync::mpsc::Receiver<()>, claims: Claims, width: usize },
     /// Walk the paths and read what each file says about itself. Fast: no
     /// decoding beyond what the tags need.
     Import { paths: Vec<PathBuf>, recursive: bool },
@@ -258,8 +258,11 @@ impl Queue {
     /// little and asking a server, so it is the server's rate rather than the
     /// processor that holds it back, and three at once costs little. Long
     /// work is the processor's, and every long job already spreads its tracks
-    /// across the cores (see [`Queue::threads`]); two lets a second one start
-    /// rather than wait hours, without doubling what the first was using.
+    /// across the cores (see [`crate::telemetry::Workers::share`]); two lets a
+    /// second one start rather than wait hours.
+    ///
+    /// An analysis of a few tracks may start past the count while there are
+    /// cores nothing long is using: see [`Job::fits`].
     pub fn workers(self) -> usize {
         match self {
             Queue::Foreground | Queue::Stems => 1,
@@ -275,10 +278,9 @@ impl Queue {
     /// worker pointless: a pool works through what it already has in hand
     /// before anything that arrives later, so a genre lookup started during
     /// an analysis of the collection waited for the analysis to run out. Each
-    /// job now has a pool of its own, sized here. Long work splits the
-    /// processor between its workers, which keeps what it decodes at once —
-    /// whole tracks, tens of megabytes each — near what one job used to;
-    /// everything else may use every core.
+    /// job now has a pool of its own. This is the most each may have when
+    /// every worker is busy; what the window hands a job depends on what else
+    /// is running, and is [`crate::telemetry::Workers::share`].
     pub fn threads(self) -> usize {
         crate::telemetry::Workers::default().threads(self)
     }
@@ -492,6 +494,46 @@ impl Job {
         claims
     }
 
+    /// The most tracks it gets anything out of working through at once, and
+    /// so the most threads worth giving it.
+    ///
+    /// A job that spreads its work some other way, or whose spread is not
+    /// known from here, says `usize::MAX`: as many as it is given.
+    pub fn width(&self) -> usize {
+        let tracks = match self {
+            #[cfg(test)]
+            Job::Hold { width, .. } => *width,
+            Job::Analyze { tracks, .. }
+            | Job::GuessGenre { tracks, .. }
+            | Job::ReadTags { tracks, .. }
+            | Job::Hash(tracks) => tracks.len(),
+            Job::Draw(rows) => rows.len(),
+            Job::Identify { tracks, .. } => tracks.len().min(LOOKUPS_AT_ONCE),
+            Job::LookUpWords { tracks, .. } => tracks.len().min(LOOKUPS_AT_ONCE),
+            Job::Retag(tracks) => tracks.len().min(TAGGED_AT_ONCE),
+            // One file after another, for the reasons each gives.
+            Job::Adopt { .. } | Job::Convert(_) | Job::Normalize { .. } => 1,
+            _ => usize::MAX,
+        };
+        tracks.max(1)
+    }
+
+    /// Whether it may start beside a full set of long workers, on `spare`
+    /// cores that none of them is using.
+    ///
+    /// Analyses only, and only one small enough to fit whole. Analyse pressed
+    /// on one track after another is a job each, and with two workers that was
+    /// two tracks at a time on two cores, however many there were.
+    pub fn fits(&self, spare: usize) -> bool {
+        let may = match self {
+            #[cfg(test)]
+            Job::Hold { .. } => true,
+            Job::Analyze { .. } => true,
+            _ => false,
+        };
+        may && self.width() <= spare
+    }
+
     /// What the queue indicator calls it.
     pub fn name(&self) -> &'static str {
         match self {
@@ -689,8 +731,39 @@ pub enum Looking {
     Find,
 }
 
+/// A job stopped partway through a track, which is neither an answer about the
+/// track nor a failure of it.
+#[derive(Debug)]
+struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// How many tracks a lookup has in hand at once.
+///
+/// The requests are still spaced out to what each service asks for, however
+/// many are waiting to make one: see `booth_cli::tag::http`. What goes on side
+/// by side is everything else, which is the decoding, the fingerprint, and
+/// waiting for an answer to come back. Four, because MusicBrainz takes one
+/// request a second and that is what a long batch comes down to: picked by
+/// reasoning, as enough hands that one is always ready when the second is up.
+const LOOKUPS_AT_ONCE: usize = 4;
+
+/// How many files are tagged at once. A file whose tags have no room to grow
+/// is written out again whole, so this is the disk's limit rather than the
+/// processor's. Picked by reasoning, not measured on a slow drive.
+const TAGGED_AT_ONCE: usize = 4;
+
 /// Something the worker found out.
 pub enum Update {
+    /// The job has finished with these files, with more of its others still
+    /// to go: they are no longer its to hold (see [`Claims`]).
+    LetGo(Vec<PathBuf>),
     /// The inspector's changes to one file's tags were written, with the
     /// collection's own fields that now read differently; or why not.
     TagsWritten {
@@ -1282,26 +1355,28 @@ pub fn cue_color(letter: u8) -> [u8; 3] {
 
 /// Fingerprint each track and ask what it is.
 ///
-/// One at a time and paced, because both services ask for that: AcoustID wants
-/// no more than three requests a second and MusicBrainz wants one. A library
+/// Several tracks at a time, and the requests paced across all of them, because
+/// both services ask for that: AcoustID wants no more than three a second and
+/// MusicBrainz wants one. A library
 /// tool that gets someone's IP blocked has done them real harm, so the pacing
 /// is the services' own and is not configurable down.
 fn identify(tracks: &[(u32, PathBuf)], key: &str, reporter: &Channel) -> anyhow::Result<()> {
     use booth_cli::tag::{acoustid, fingerprint, musicbrainz};
 
-    let mut acoustid = acoustid::Client::new(key.to_string(), acoustid::DEFAULT_MIN_INTERVAL);
-    let mut brainz = musicbrainz::Client::new(std::time::Duration::from_millis(1_100));
-    let total = tracks.len();
+    let acoustid = acoustid::Client::new(key.to_string(), acoustid::DEFAULT_MIN_INTERVAL);
+    let brainz = musicbrainz::Client::new(std::time::Duration::from_millis(1_100));
+    let reading = Reading::new(tracks.iter().map(|(_, path)| path.as_path()));
 
-    for (done, (id, path)) in tracks.iter().enumerate() {
-        if reporter.cancelled() {
-            break;
-        }
+    side_by_side(tracks, reporter, |(id, path)| {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
 
         let looked_up = (|| -> anyhow::Result<Option<crate::identify::Match>> {
-            let audio = decode_file(path)?;
-            let print = fingerprint::fingerprint(&audio)?;
+            // The audio is let go of before anything is asked: a decoded track
+            // is tens of megabytes, and the wait for an answer can be long.
+            let print = fingerprint::fingerprint(&decode_file(path)?)?;
+            if reporter.cancelled() {
+                return Err(Stopped.into());
+            }
             let candidates = acoustid.lookup(&print)?;
             crate::debug!("{name}: {} candidates", candidates.len());
 
@@ -1359,15 +1434,17 @@ fn identify(tracks: &[(u32, PathBuf)], key: &str, reporter: &Channel) -> anyhow:
                 }
                 let _ = reporter.tx.send(Update::Identified { id: *id, best });
             }
+            // Stopped between the decode and the question. Not an answer, and
+            // not a failure of the track's either.
+            Err(e) if e.is::<Stopped>() => {}
             Err(e) => {
                 let _ = reporter
                     .tx
                     .send(Update::Failed { path: path.clone(), message: format!("{e:#}") });
             }
         }
-        let _ = reporter.tx.send(Update::Progress { done: done + 1, total });
-        (reporter.wake)();
-    }
+        reading.finished(std::iter::once(path.as_path()), reporter);
+    });
     Ok(())
 }
 
@@ -1502,20 +1579,9 @@ fn draw_one(row: &Drawable, reporter: &Channel) {
 
 /// Draw each row from its own audio.
 ///
-/// One at a time, and a row that will not decode does not take the rest with
-/// it: a kit with one corrupt stem should still get the other two drawn.
+/// A row that will not decode does not take the rest with it: a kit with one corrupt stem should still get the other two drawn.
 fn draw(rows: &[Drawable], reporter: &Channel) -> anyhow::Result<()> {
-    let batch =
-        Batch { inner: reporter, done: std::sync::atomic::AtomicUsize::new(0), total: rows.len() };
-    for row in rows {
-        if reporter.cancelled() {
-            break;
-        }
-        batch.starting();
-        draw_one(row, reporter);
-        batch.finished_one();
-        (reporter.wake)();
-    }
+    side_by_side(rows, reporter, |row| draw_one(row, reporter));
     Ok(())
 }
 
@@ -1596,6 +1662,69 @@ fn read_history(of: &DriveHistory, reporter: &Channel) {
     (reporter.wake)();
 }
 
+/// Work through `items` side by side, as many at once as the job has threads,
+/// counting each as it ends and starting no more once the job is stopped.
+fn side_by_side<T: Sync>(items: &[T], reporter: &Channel, each: impl Fn(&T) + Sync) {
+    use rayon::prelude::*;
+
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    // One item to a piece of work. Left to itself rayon hands a thread a run
+    // of them that nobody can take over, and a job of a hundred tracks ends
+    // with one thread going through the last dozen and the rest idle.
+    items.par_iter().with_max_len(1).for_each(|item| {
+        if reporter.cancelled() {
+            return;
+        }
+        each(item);
+        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = reporter.tx.send(Update::Progress { done, total: items.len() });
+        (reporter.wake)();
+    });
+}
+
+/// The files a job has still to read, so that each can be given up as soon as
+/// the job is through with it.
+///
+/// A job used to hold every file it was given until it ended. An analysis of
+/// the collection queues each track's genre to be written as it goes, and not
+/// one of them could be until the last track had been heard.
+///
+/// Counted, because one file can be in a job twice, and is only finished with
+/// when the last of them is.
+struct Reading<'a> {
+    left: std::sync::Mutex<HashMap<&'a Path, usize>>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(paths: impl Iterator<Item = &'a Path>) -> Self {
+        let mut left = HashMap::new();
+        for path in paths {
+            *left.entry(path).or_default() += 1;
+        }
+        Self { left: std::sync::Mutex::new(left) }
+    }
+
+    /// One reading of each of these is over. Sent after what the reading came
+    /// to, so the window has that before anything else touches the file.
+    fn finished<'b>(&self, paths: impl Iterator<Item = &'b Path>, reporter: &Channel) {
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        let over: Vec<PathBuf> = paths
+            .filter(|path| match left.get_mut::<Path>(path) {
+                Some(times) => {
+                    *times -= 1;
+                    *times == 0
+                }
+                None => false,
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        drop(left);
+        if !over.is_empty() {
+            let _ = reporter.tx.send(Update::LetGo(over));
+        }
+    }
+}
+
 /// A reporter that forwards a command's own progress to the window.
 struct Channel {
     tx: Sender<Update>,
@@ -1644,13 +1773,13 @@ pub struct Runner {
 
 impl Runner {
     pub fn start(job: Job, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let threads = job.queue().threads();
+        let threads = job.queue().threads().min(job.width());
         Self::start_with(job, wake, threads)
     }
 
     /// Start a job whose tracks are spread over `threads`: what the window
-    /// uses, so that a long worker more or fewer in the settings changes each
-    /// long job's share of the cores as well (see [`Queue::threads`]).
+    /// uses, having worked out the job's share of the cores (see
+    /// [`crate::telemetry::Workers::share`]).
     pub fn start_with(job: Job, wake: Arc<dyn Fn() + Send + Sync>, threads: usize) -> Self {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1720,8 +1849,12 @@ impl Drop for Runner {
 fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
     match job {
         #[cfg(test)]
-        Job::Hold { until, .. } => {
-            let _ = until.recv();
+        Job::Hold { until, claims, .. } => {
+            // Told something rather than let go of, it is through with the
+            // files it was reading and has others to go, as an analysis is.
+            while until.recv().is_ok() {
+                let _ = reporter.tx.send(Update::LetGo(claims.reads.iter().cloned().collect()));
+            }
             Ok(())
         }
         Job::Import { paths, recursive } => import(&paths, recursive, reporter),
@@ -2332,18 +2465,11 @@ fn tagged_genre(path: &Path) -> String {
 /// one. A decode and the model and nothing else measured or changed: 19.6 s
 /// for a five-minute record here, the model's loading included.
 fn guess_genres(tracks: &[(u32, PathBuf)], model: &Path, reporter: &Channel) -> anyhow::Result<()> {
-    use rayon::prelude::*;
-    use std::sync::atomic::AtomicUsize;
-
     let Some(classifier) = load_genre_model(Some(model.to_path_buf()), reporter) else {
         return Ok(());
     };
-    let total = tracks.len();
-    let done = AtomicUsize::new(0);
-    tracks.par_iter().for_each(|(id, path)| {
-        if reporter.cancelled() {
-            return;
-        }
+    let reading = Reading::new(tracks.iter().map(|(_, path)| path.as_path()));
+    side_by_side(tracks, reporter, |(id, path)| {
         let heard = decode_file(path).and_then(|audio| classifier.classify(&audio));
         match heard {
             Ok(styles) => {
@@ -2357,9 +2483,7 @@ fn guess_genres(tracks: &[(u32, PathBuf)], model: &Path, reporter: &Channel) -> 
                     .send(Update::Failed { path: path.clone(), message: format!("{e:#}") });
             }
         }
-        let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = reporter.tx.send(Update::Progress { done: finished, total });
-        (reporter.wake)();
+        reading.finished(std::iter::once(path.as_path()), reporter);
     });
     Ok(())
 }
@@ -2371,21 +2495,17 @@ fn analyze_all(
     octaves: &std::collections::HashMap<u32, String>,
     reporter: &Channel,
 ) -> anyhow::Result<()> {
-    use rayon::prelude::*;
-    use std::sync::atomic::AtomicUsize;
-
-    let total = tracks.len();
-    let done = AtomicUsize::new(0);
+    let drums_of = |id: &u32| drums.get(id).map(PathBuf::as_path);
+    let reading = Reading::new(
+        tracks.iter().flat_map(|(id, path)| std::iter::once(path.as_path()).chain(drums_of(id))),
+    );
     // Once for the job rather than once per track: it is the same model for
     // every track, and a classifier can be asked from several threads at once.
     let classifier = genre_classifier(genre, reporter);
 
     // In parallel, because analysis is the slow part of adding a crate and it
     // is pure measurement — nothing here writes anything.
-    tracks.par_iter().for_each(|(id, path)| {
-        if reporter.cancelled() {
-            return;
-        }
+    side_by_side(tracks, reporter, |(id, path)| {
         let started = std::time::Instant::now();
         let kept = octaves.get(id).and_then(|kept| booth_cli::analysis::genre_tempo::called(kept));
         match analyze_file(
@@ -2409,9 +2529,7 @@ fn analyze_all(
                     .send(Update::Failed { path: path.clone(), message: format!("{e:#}") });
             }
         }
-        let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = reporter.tx.send(Update::Progress { done: finished, total });
-        (reporter.wake)();
+        reading.finished(std::iter::once(path.as_path()).chain(drums_of(id)), reporter);
     });
     Ok(())
 }
@@ -2611,43 +2729,56 @@ pub(crate) fn unused_path(wanted: &Path) -> PathBuf {
 /// and carried on each job: pressing the button in the inspector is an explicit
 /// instruction and overwrites, while the automatic write-back behind a
 /// fingerprint lookup only fills in blanks.
+///
+/// Several files at a time, and never one file twice at once: a track's names
+/// and its genre are asked for separately and can be in the same batch, and
+/// two writes to one file would leave whichever finished last, or neither.
 fn retag(tracks: &[Retag], reporter: &Channel) -> anyhow::Result<()> {
-    let total = tracks.len();
-    for (done, track) in tracks.iter().enumerate() {
-        if reporter.cancelled() {
-            break;
+    let mut files: Vec<Vec<&Retag>> = Vec::new();
+    let mut at: HashMap<&Path, usize> = HashMap::new();
+    for track in tracks {
+        let at = *at.entry(track.path.as_path()).or_insert(files.len());
+        match files.get_mut(at) {
+            Some(file) => file.push(track),
+            None => files.push(vec![track]),
         }
-        let metadata = booth_cli::tag::Metadata {
-            title: non_empty(&track.title),
-            artist: non_empty(&track.artist),
-            album: non_empty(&track.album),
-            date: track.date.clone(),
-            genre: track.genre.clone(),
-            ..Default::default()
-        };
-        match booth_cli::tag::write_tags(&track.path, &metadata, track.on_existing, None) {
-            Ok(outcome) => {
-                say_what_it_says(track.id, &track.path, reporter);
-                let fields: Vec<&str> = outcome.written.iter().map(|field| field.label()).collect();
-                let _ = reporter.tx.send(Update::Line(format!(
-                    "{}: {}",
-                    track.path.file_name().unwrap_or_default().to_string_lossy(),
-                    match fields.is_empty() {
-                        true => "already tagged that way".to_string(),
-                        false => format!("wrote {}", fields.join(", ")),
-                    }
-                )));
-            }
-            Err(e) => {
-                let _ = reporter
-                    .tx
-                    .send(Update::Failed { path: track.path.clone(), message: format!("{e:#}") });
-            }
-        }
-        let _ = reporter.tx.send(Update::Progress { done: done + 1, total });
-        (reporter.wake)();
     }
+    side_by_side(&files, reporter, |file| {
+        for track in file {
+            retag_one(track, reporter);
+        }
+    });
     Ok(())
+}
+
+fn retag_one(track: &Retag, reporter: &Channel) {
+    let metadata = booth_cli::tag::Metadata {
+        title: non_empty(&track.title),
+        artist: non_empty(&track.artist),
+        album: non_empty(&track.album),
+        date: track.date.clone(),
+        genre: track.genre.clone(),
+        ..Default::default()
+    };
+    match booth_cli::tag::write_tags(&track.path, &metadata, track.on_existing, None) {
+        Ok(outcome) => {
+            say_what_it_says(track.id, &track.path, reporter);
+            let fields: Vec<&str> = outcome.written.iter().map(|field| field.label()).collect();
+            let _ = reporter.tx.send(Update::Line(format!(
+                "{}: {}",
+                track.path.file_name().unwrap_or_default().to_string_lossy(),
+                match fields.is_empty() {
+                    true => "already tagged that way".to_string(),
+                    false => format!("wrote {}", fields.join(", ")),
+                }
+            )));
+        }
+        Err(e) => {
+            let _ = reporter
+                .tx
+                .send(Update::Failed { path: track.path.clone(), message: format!("{e:#}") });
+        }
+    }
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -2813,8 +2944,10 @@ fn separate(
 
 /// Ask a lyrics server about each track, and say what its answer is worth.
 ///
-/// One at a time and paced, like the other services this talks to: LRCLIB
-/// costs nothing and asks only that clients identify themselves, which is the
+/// Several tracks at a time, with the requests spaced out across all of them
+/// like those to the other services this talks to, so a server that takes ten
+/// seconds to answer holds up one track rather than the batch. LRCLIB costs
+/// nothing and asks only that clients identify themselves, which is the
 /// kind of service it is worth being careful with.
 ///
 /// A miss is not a failure. Most of a crate of white labels will not be in any
@@ -2833,6 +2966,7 @@ fn separate(
 /// have answered them with after a dozen requests each.
 fn look_up_words(tracks: &[Askable], servers: &[String], reporter: &Channel) -> anyhow::Result<()> {
     use booth_cli::tag::lyrics;
+    use rayon::prelude::*;
 
     /// Nothing came back for this track, which is an answer like any other.
     fn nothing(track: &Askable, batch: &Batch, reporter: &Channel) {
@@ -2846,27 +2980,29 @@ fn look_up_words(tracks: &[Askable], servers: &[String], reporter: &Channel) -> 
         (reporter.wake)();
     }
 
-    let mut client = lyrics::Client::asking(servers, lyrics::DEFAULT_MIN_INTERVAL);
-    let mut given_up = 0;
+    let client = lyrics::Client::asking(servers, lyrics::DEFAULT_MIN_INTERVAL);
+    // How many servers have been said to be given up on.
+    let given_up = std::sync::Mutex::new(0);
     let batch = Batch {
         inner: reporter,
         done: std::sync::atomic::AtomicUsize::new(0),
         total: tracks.len(),
     };
-    for (at, track) in tracks.iter().enumerate() {
+    tracks.par_iter().with_max_len(1).for_each(|track| {
         if reporter.cancelled() {
-            break;
+            return;
         }
         batch.starting();
         if client.given_up() {
             nothing(track, &batch, reporter);
-            continue;
+            return;
         }
         let looked = client.lookup(&track.artist, &track.title, Some(track.duration_secs));
         // Said once, when it happens, rather than as a warning for every
         // track after it.
+        let mut said = given_up.lock().unwrap_or_else(|e| e.into_inner());
         let gone = client.given_up_on();
-        for server in gone.iter().skip(given_up) {
+        for server in gone.iter().skip(*said) {
             let still = servers.iter().find(|s| !gone.contains(&s.as_str()));
             match still {
                 Some(next) => crate::warn!(
@@ -2874,27 +3010,29 @@ fn look_up_words(tracks: &[Askable], servers: &[String], reporter: &Channel) -> 
                     lyrics::GIVE_UP_AFTER
                 ),
                 None => crate::warn!(
-                    "{server} failed {} lookups in a row, so the other {} in this batch are not \
-                     being asked: try again later",
-                    lyrics::GIVE_UP_AFTER,
-                    crate::library::plural(tracks.len() - at - 1, "track")
+                    "{server} failed {} lookups in a row, so the rest of this batch is not being \
+                     asked about: try again later",
+                    lyrics::GIVE_UP_AFTER
                 ),
             }
         }
-        given_up = gone.len();
+        // Never back down: a lookup already under way can still be answered
+        // after the server was given up on, and it is not news twice.
+        *said = gone.len().max(*said);
+        drop(said);
         let found = match looked {
             Ok(Some(found)) => found,
             Ok(None) => {
                 crate::debug!("#{}: no lyrics for {} — {}", track.id, track.artist, track.title);
                 nothing(track, &batch, reporter);
-                continue;
+                return;
             }
             // A service being down is not a reason to stop: every track after
             // this one still has a stem that can be listened to.
             Err(e) => {
                 crate::warn!("#{}: could not look up the words: {e:#}", track.id);
                 nothing(track, &batch, reporter);
-                continue;
+                return;
             }
         };
         let heard = crate::library::transcript(&track.heard);
@@ -2918,7 +3056,7 @@ fn look_up_words(tracks: &[Askable], servers: &[String], reporter: &Channel) -> 
         });
         batch.finished_one();
         (reporter.wake)();
-    }
+    });
     Ok(())
 }
 
@@ -4218,6 +4356,162 @@ mod tests {
         assert!(matches!(updates.last(), Some(Update::Done(Ok(())))));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A reporter whose news can be read once the work under test is over.
+    fn listening() -> (Channel, Receiver<Update>) {
+        let (tx, rx) = channel();
+        (Channel { tx, cancel: Arc::new(AtomicBool::new(false)), wake: Arc::new(|| {}) }, rx)
+    }
+
+    #[test]
+    fn a_jobs_tracks_are_in_hand_together_and_each_is_counted_once() {
+        let (reporter, rx) = listening();
+        // Nobody gets past this until all four are there, so one at a time
+        // would never finish.
+        let all_here = std::sync::Barrier::new(4);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            side_by_side(&[1, 2, 3, 4], &reporter, |_| {
+                all_here.wait();
+            })
+        });
+        drop(reporter);
+        let mut counts: Vec<usize> = rx
+            .iter()
+            .filter_map(|update| match update {
+                Update::Progress { done, total: 4 } => Some(done),
+                _ => None,
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn an_analysis_lets_go_of_each_track_and_its_drums_once_that_track_is_heard() {
+        let dir = scratch("analyze-lets-go");
+        let (a, b, drums) = (dir.join("a.wav"), dir.join("b.wav"), dir.join("a-drums.wav"));
+        for path in [&a, &b, &drums] {
+            write_beats(path, 128.0, 4);
+        }
+        let (reporter, rx) = listening();
+        let tracks = [(1, a.clone()), (2, b.clone())];
+        let stems = [(1, drums.clone())].into();
+        analyze_all(&tracks, &stems, &no_genre_model(), &Default::default(), &reporter).unwrap();
+        drop(reporter);
+
+        let mut heard = Vec::new();
+        let mut gone = Vec::new();
+        for update in rx {
+            match update {
+                Update::Analyzed(analyzed) => heard.push(analyzed.path),
+                Update::LetGo(paths) => {
+                    assert!(heard.contains(&paths[0]), "let go of before the window was told");
+                    gone.push(paths);
+                }
+                _ => {}
+            }
+        }
+        gone.sort();
+        assert_eq!(gone, [vec![a, drums], vec![b]]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_a_job_twice_is_held_until_the_second_reading_is_over() {
+        let (reporter, rx) = listening();
+        let path = Path::new("/music/a.flac");
+        let reading = Reading::new([path, path].into_iter());
+        reading.finished([path].into_iter(), &reporter);
+        assert!(rx.try_recv().is_err(), "let go of while it was still to be read again");
+        reading.finished([path].into_iter(), &reporter);
+        assert!(matches!(rx.try_recv(), Ok(Update::LetGo(paths)) if paths == [path]));
+    }
+
+    #[test]
+    fn names_and_a_genre_for_one_file_in_one_batch_both_land() {
+        let dir = scratch("retag-twice");
+        let audio = Audio { sample_rate: 44_100, planes: vec![vec![0.1; 44_100]; 2] };
+        let mut tracks = Vec::new();
+        for id in 0..8 {
+            let path = dir.join(format!("{id}.flac"));
+            write_file(&path, &audio, Codec::Flac, &EncodeOptions::default()).unwrap();
+            let names = Retag {
+                id,
+                path: path.clone(),
+                artist: "Overmono".into(),
+                title: format!("Track {id}"),
+                album: String::new(),
+                date: None,
+                genre: None,
+                on_existing: booth_cli::tag::OnExisting::Overwrite,
+            };
+            let genre = Retag {
+                artist: String::new(),
+                title: String::new(),
+                genre: Some("Breakbeat".into()),
+                ..names.clone()
+            };
+            tracks.extend([names, genre]);
+        }
+        let mut runner = Runner::start(Job::Retag(tracks), Arc::new(|| {}));
+        runner.join();
+        assert!(!runner.drain().iter().any(|u| matches!(u, Update::Failed { .. })));
+        for id in 0..8 {
+            let said = booth_cli::tag::read_metadata(&dir.join(format!("{id}.flac"))).unwrap();
+            assert_eq!(said.title, Some(format!("Track {id}")));
+            assert_eq!(said.genre.as_deref(), Some("Breakbeat"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Lyrics lookups against a server that takes three seconds an answer,
+    /// which is what a busy one does: kept so it can be asked again. The
+    /// requests start a second apart however many are waiting.
+    #[test]
+    #[ignore = "a measurement: run on purpose with --nocapture"]
+    fn a_slow_lyrics_server_holds_up_a_track_and_not_the_batch() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = stream.read(&mut [0u8; 4096]);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                });
+            }
+        });
+        let took = |threads: usize| {
+            let tracks = (0..8)
+                .map(|id| Askable {
+                    id,
+                    artist: "Nobody".into(),
+                    title: format!("Track {id}"),
+                    duration_secs: 0.0,
+                    identified_surely: None,
+                    heard: Vec::new(),
+                    then: Then::Nothing,
+                })
+                .collect();
+            let began = std::time::Instant::now();
+            let job = Job::LookUpWords { tracks, servers: vec![base.clone()] };
+            let mut runner = Runner::start_with(job, Arc::new(|| {}), threads);
+            runner.join();
+            let answered =
+                runner.drain().iter().filter(|u| matches!(u, Update::WordsLookedUp { .. })).count();
+            assert_eq!(answered, 8);
+            began.elapsed()
+        };
+        let (one, four) = (took(1), took(LOOKUPS_AT_ONCE));
+        println!("8 lookups, one at a time {one:.1?}, {LOOKUPS_AT_ONCE} at a time {four:.1?}");
+        assert!(four * 2 < one);
     }
 
     #[test]
