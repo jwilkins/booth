@@ -377,13 +377,16 @@ pub struct App {
     /// Downloads that have finished since the window was last shut, for it
     /// to say how each went.
     downloaded: Vec<Downloaded>,
-    /// demucs's model, waiting on a yes before anything separates.
+    /// The separator's models, waiting on a yes before anything separates.
     weights_ahead: Option<WeightsAhead>,
     /// Where demucs keeps its weights, where there is a demucs on this
     /// machine to keep them for: looked up once, at start. `None` in a test
     /// that does not set it, so that what the machine running the tests has
     /// installed does not decide what they see.
     demucs_weights: Option<PathBuf>,
+    /// Where the RoFormer's program keeps its models. `None` in a test that
+    /// does not set it, for the same reason.
+    roformer_weights: Option<booth_cli::stems::roformer::Weights>,
     /// Set while the My Settings sheet is open: the players' and the mixer's
     /// settings, as against this program's.
     my_settings: bool,
@@ -1446,6 +1449,7 @@ impl App {
         // and three hundred megabytes fetched first would be for nothing.
         app.demucs_weights = booth_cli::stems::install::locate(std::ffi::OsStr::new("demucs"))
             .and(booth_cli::fetch::torch_checkpoints_dir());
+        app.roformer_weights = booth_cli::stems::roformer::Weights::usual();
 
         // The device is opened once, at startup, and kept: opening one per
         // track costs a noticeable gap and, on some hosts, a click.
@@ -1537,6 +1541,7 @@ impl App {
             downloaded: Vec::new(),
             weights_ahead: None,
             demucs_weights: None,
+            roformer_weights: None,
             my_settings: false,
             settings_taken: None,
             settings_over: false,
@@ -4198,7 +4203,7 @@ impl App {
         }
         let ids: Vec<u32> = waiting.iter().map(|(id, _)| *id).collect();
         // Every separation comes through here, so this is the one place it
-        // can be held until demucs's own model is in.
+        // can be held until the separator's own models are in.
         if self.weights_first(&ids) {
             return;
         }
@@ -4219,6 +4224,7 @@ impl App {
             tracks: waiting,
             stems_in: self.config.stems_location(),
             backend: self.config.separator.to_cli(),
+            program: self.config.separator_program(),
             quality: self.config.stem_quality.to_cli(),
         });
     }
@@ -6509,7 +6515,8 @@ enum FetchedFor {
     Genre,
     /// A recogniser's weights: the words are read with them from now on.
     Recogniser,
-    /// demucs's weights, and the tracks whose separation is waiting on them.
+    /// A separator's models, and the tracks whose separation is waiting on
+    /// them.
     Separating(Vec<u32>),
 }
 
@@ -6520,7 +6527,7 @@ impl FetchedFor {
             FetchedFor::Genre => "Then every track analysed is heard for its genre.".into(),
             FetchedFor::Recogniser => "Then the words are read with it.".into(),
             FetchedFor::Separating(tracks) if tracks.is_empty() => {
-                "Then demucs separates without fetching anything itself.".into()
+                "Then stems are made without fetching anything more.".into()
             }
             FetchedFor::Separating(tracks) => {
                 format!("Then {} separated.", plural_be(tracks.len(), "track"))
@@ -6585,12 +6592,18 @@ impl Fetching {
         self.files.contains(&download)
     }
 
-    /// The server it comes from, for saying where without a URL.
+    /// The server the file coming down now is from: the RoFormer's models
+    /// come from two.
     fn from(&self) -> &str {
-        let url = self.files.first().map(|file| file.url).unwrap_or_default();
-        let host = url.split("://").nth(1).unwrap_or(url);
-        host.split('/').next().unwrap_or(host)
+        let at = self.at.load(std::sync::atomic::Ordering::Relaxed);
+        self.files.get(at).or(self.files.last()).map(|file| host(file.url)).unwrap_or_default()
     }
+}
+
+/// The server in a URL, for saying where without the whole of it.
+fn host(url: &str) -> &str {
+    let host = url.split("://").nth(1).unwrap_or(url);
+    host.split('/').next().unwrap_or(host)
 }
 
 /// A download that has finished, kept for the Downloads window to say how.
@@ -6600,26 +6613,77 @@ struct Downloaded {
     color: Color32,
 }
 
-/// demucs's model, waiting on somebody to say whether to fetch it.
+/// A separator's models, waiting on somebody to say whether to fetch them.
 ///
-/// demucs fetches its own the first time it is run, which is three hundred
-/// megabytes nobody was asked about, behind a separation whose progress bar
-/// then jumps about while it happens. So the separation is held here, the
+/// demucs and the RoFormer's program each fetch their own the first time they
+/// are run, which is hundreds of megabytes nobody was asked
+/// about, behind a separation whose progress bar then jumps about while it
+/// happens. So the separation is held here, the
 /// download is described, and nothing starts until somebody says yes.
 struct WeightsAhead {
-    /// The name demucs runs it by: `htdemucs_ft`.
-    model: &'static str,
-    /// The files of it not already there.
-    files: Vec<&'static booth_cli::fetch::Download>,
-    /// Where they go: where demucs will look.
-    into: PathBuf,
+    wanted: WeightsWanted,
     /// The tracks whose separation waits on the answer.
     tracks: Vec<u32>,
 }
 
+/// What the separator chosen in Settings has still to fetch.
+#[derive(Clone)]
+struct WeightsWanted {
+    /// Which separator they are for.
+    separator: crate::config::Separator,
+    /// The name demucs runs its model by: `htdemucs_ft`. The RoFormer splits
+    /// what the voice leaves behind with the same one.
+    model: &'static str,
+    /// The files not already there.
+    files: Vec<&'static booth_cli::fetch::Download>,
+    /// Where they go: where the separator will look.
+    into: PathBuf,
+}
+
+impl WeightsWanted {
+    /// All of it together, in a few words.
+    fn name(&self) -> String {
+        match self.separator {
+            crate::config::Separator::Demucs => format!("demucs's {} model", self.model),
+            crate::config::Separator::Roformer => "the RoFormer's models".to_string(),
+        }
+    }
+
+    /// Where it comes from and how much of it from each, a line for each
+    /// server.
+    fn sources(&self) -> Vec<String> {
+        let mut by_host: Vec<(&str, Vec<&booth_cli::fetch::Download>)> = Vec::new();
+        for file in &self.files {
+            let from = host(file.url);
+            match by_host.iter_mut().find(|(host, _)| *host == from) {
+                Some((_, files)) => files.push(file),
+                None => by_host.push((from, vec![file])),
+            }
+        }
+        by_host
+            .into_iter()
+            .map(|(host, files)| {
+                let what = match files.contains(&&booth_cli::fetch::ROFORMER_VOICE) {
+                    true => "BS-RoFormer, for the voice",
+                    false => self.model,
+                };
+                let whose = match host {
+                    "dl.fbaipublicfiles.com" => "Meta's server, ",
+                    _ => "",
+                };
+                format!(
+                    "{what}: {}, {}, from {whose}{host}.",
+                    plural(files.len(), "file"),
+                    booth_cli::fetch::size(files.iter().map(|file| file.bytes).sum())
+                )
+            })
+            .collect()
+    }
+}
+
 impl App {
     /// Start fetching these files into `into`, unless one of them is already
-    /// coming down, and open the Downloads window to show it coming.
+    /// coming down to there, and open the Downloads window to show it coming.
     fn fetch(
         &mut self,
         files: Vec<&'static booth_cli::fetch::Download>,
@@ -6628,7 +6692,10 @@ impl App {
         for_what: FetchedFor,
     ) {
         if files.is_empty()
-            || self.fetching.iter().any(|now| files.iter().any(|file| now.holds(file)))
+            || self
+                .fetching
+                .iter()
+                .any(|now| now.into == into && files.iter().any(|file| now.holds(file)))
         {
             return;
         }
@@ -6693,8 +6760,8 @@ impl App {
     ///
     /// A model that came down is put to use there and then, because fetching
     /// it was the asking: the genre model switches hearing the genre on, a
-    /// recogniser's weights become the ones the words are read with, and
-    /// demucs's model lets the separations waiting on it start.
+    /// recogniser's weights become the ones the words are read with, and a
+    /// separator's models let the separations waiting on them start.
     fn collect_fetched(&mut self) {
         let mut finished = Vec::new();
         let mut at = 0;
@@ -6750,10 +6817,10 @@ impl App {
                 format!("{name} is in, and the words are read with it")
             }
             FetchedFor::Separating(tracks) if tracks.is_empty() => {
-                format!("{name} is in, where demucs looks for it")
+                format!("downloaded {name}")
             }
             FetchedFor::Separating(tracks) => {
-                format!("{name} is in, and {} separated now", plural_be(tracks.len(), "track"))
+                format!("downloaded {name}, and {} separated now", plural_be(tracks.len(), "track"))
             }
         };
         self.note(said.clone(), theme::go());
@@ -6772,49 +6839,58 @@ impl App {
         }
     }
 
-    /// Where demucs keeps its weights, where there is a demucs to keep them
-    /// for and the weights for this quality are known.
+    /// What the separator chosen in Settings would fetch for itself if it were
+    /// run now; `None` where there is nothing to ask about.
     ///
-    /// Returns the model's name, the files of it that are not there yet, and
-    /// where they go; `None` where there is nothing to ask about.
-    fn weights_wanted(
-        &self,
-    ) -> Option<(&'static str, Vec<&'static booth_cli::fetch::Download>, PathBuf)> {
-        if self.config.separator != crate::config::Separator::Demucs {
-            return None;
-        }
-        let into = self.demucs_weights.clone()?;
+    /// That includes there being no such separator on this machine: the
+    /// separation says so, and models fetched first would be for nothing.
+    fn weights_wanted(&self) -> Option<WeightsWanted> {
+        let separator = self.config.separator;
         let model = self.config.stem_quality.to_cli().model();
-        let files = booth_cli::fetch::demucs_weights(model)?;
-        let missing = booth_cli::fetch::missing(files, &into);
-        (!missing.is_empty()).then_some((model, missing, into))
+        let (files, into) = match separator {
+            crate::config::Separator::Demucs => {
+                let into = self.demucs_weights.clone()?;
+                let files = booth_cli::fetch::demucs_weights(model)?;
+                (booth_cli::fetch::missing(files, &into), into)
+            }
+            crate::config::Separator::Roformer => {
+                let weights = self.roformer_weights.as_ref()?;
+                let program = self.config.separator_program();
+                booth_cli::stems::roformer::find(program.as_deref()).ok()?;
+                (weights.missing(model)?, weights.models.clone())
+            }
+        };
+        (!files.is_empty()).then_some(WeightsWanted { separator, model, files, into })
     }
 
-    /// Whether a separation of these has to wait for demucs's weights, and
-    /// if so, see that it does.
+    /// Whether a separation of these has to wait for the separator's models,
+    /// and if so, see that it does.
     ///
-    /// It waits where demucs would otherwise fetch them itself. Where they are
-    /// already coming down the tracks join the ones waiting on them; where
-    /// they are not, the question is put, once for however many separations
-    /// are asked for while it is on screen.
+    /// It waits where the separator would otherwise fetch them itself. Where
+    /// they are already coming down the tracks join the ones waiting on them;
+    /// where they are not, the question is put, once for however many
+    /// separations are asked for while it is on screen.
     fn weights_first(&mut self, ids: &[u32]) -> bool {
-        let Some((model, missing, into)) = self.weights_wanted() else { return false };
+        let Some(wanted) = self.weights_wanted() else { return false };
+        // Any of them rather than all: the RoFormer's two qualities share the
+        // voice's model, and what one lacks once the other is in is asked
+        // about then.
         let coming = self.fetching.iter_mut().find(|now| {
             matches!(now.for_what, FetchedFor::Separating(_))
-                && missing.iter().all(|file| now.holds(file))
+                && now.into == wanted.into
+                && wanted.files.iter().any(|file| now.holds(file))
         });
         if let Some(coming) = coming {
             if let FetchedFor::Separating(tracks) = &mut coming.for_what {
                 let new: Vec<u32> = ids.iter().copied().filter(|id| !tracks.contains(id)).collect();
                 tracks.extend(new);
             }
-            self.note(
-                format!(
-                    "{} waiting on demucs's model, which is coming down",
-                    plural_be(ids.len(), "track")
-                ),
-                theme::dim(),
+            let said = format!(
+                "{} waiting for {} to download",
+                plural_be(ids.len(), "track"),
+                coming.name
             );
+            self.note(said, theme::dim());
             return true;
         }
         match &mut self.weights_ahead {
@@ -6823,10 +6899,7 @@ impl App {
                     ids.iter().copied().filter(|id| !ahead.tracks.contains(id)).collect();
                 ahead.tracks.extend(new);
             }
-            None => {
-                self.weights_ahead =
-                    Some(WeightsAhead { model, files: missing, into, tracks: ids.to_vec() });
-            }
+            None => self.weights_ahead = Some(WeightsAhead { wanted, tracks: ids.to_vec() }),
         }
         true
     }
@@ -7276,6 +7349,47 @@ struct Checked {
     /// Absent means nobody has touched its row, which leaves it alone: a
     /// choice nobody has made is not a reason to change anything.
     names: std::collections::HashMap<u32, NameEdit>,
+}
+
+/// Where the RoFormer's program is, and which one that comes to, said here
+/// rather than left to a separation that fails. Returns whether it changed.
+fn separator_program(ui: &mut Ui, config: &mut Config) -> bool {
+    let mut changed = false;
+    let edit = ui
+        .horizontal(|ui| {
+            ui.label("Program");
+            ui.add(
+                egui::TextEdit::singleline(&mut config.separator_program)
+                    .desired_width(ui.available_width())
+                    .hint_text("Path to audio-separator or mlx-audio-separator")
+                    .font(theme::mono(11.0)),
+            )
+        })
+        .inner
+        .on_hover_text(
+            "Leave empty to use the one Booth comes with, or whichever is installed. A folder \
+             with either program in it works too.",
+        );
+    changed |= edit.changed();
+    match booth_cli::stems::roformer::find(config.separator_program().as_deref()) {
+        Ok(program) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Runs").color(theme::dim()).size(theme::SMALL));
+                path_label(ui, &program, theme::dim());
+            });
+        }
+        Err(_) => {
+            let say = match config.separator_program().is_some() {
+                true => "There is no program there.",
+                false => {
+                    "Neither audio-separator nor mlx-audio-separator was found. Install one, or \
+                     give its path above."
+                }
+            };
+            ui.label(RichText::new(say).color(theme::amber()).size(theme::SMALL));
+        }
+    }
+    changed
 }
 
 /// One row of the check's sheet for a track whose file name disagrees with its
@@ -14506,12 +14620,15 @@ impl App {
                             RichText::new(separator.blurb()).color(theme::dim()).size(theme::SMALL),
                         );
                     }
+                    if self.config.separator == crate::config::Separator::Roformer {
+                        changed |= separator_program(ui, &mut self.config);
+                    }
                     ui.label(
                         RichText::new(
-                            "Neither comes with Booth: `pipx install demucs`, or `pipx install \
-                             \"audio-separator[cpu]\"`, which fetches its models the first time \
-                             it runs. The RoFormer's voice is what the words are read against, \
-                             and stems already made are not made again by changing this.",
+                            "On Apple silicon Booth comes with both; the RoFormer needs macOS \
+                             14. Elsewhere, install demucs or audio-separator yourself. Each \
+                             needs models, and Booth asks before downloading them: up to 340 \
+                             MB for demucs, 540 MB for the RoFormer. Changing this does not remake stems you already have.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -15964,15 +16081,34 @@ impl App {
         }
     }
 
-    /// demucs's model, before anything is fetched or separated.
+    /// The separator's models, before anything is fetched or separated.
     ///
     /// What is worth knowing before saying yes: how big, from whom, and where
     /// it goes; and that a smaller model would do at the other quality.
     fn weights_sheet(&mut self, ctx: &egui::Context) {
         let Some(ahead) = &self.weights_ahead else { return };
-        let (model, files, into, tracks) =
-            (ahead.model, ahead.files.clone(), ahead.into.clone(), ahead.tracks.clone());
-        let bytes: u64 = files.iter().map(|file| file.bytes).sum();
+        let (wanted, tracks) = (ahead.wanted.clone(), ahead.tracks.clone());
+        let model = wanted.model;
+        let bytes: u64 = wanted.files.iter().map(|file| file.bytes).sum();
+        let (title, why, whose) = match wanted.separator {
+            crate::config::Separator::Demucs => (
+                "Download demucs's model?",
+                "Separating with demucs needs its model, and this machine does not have it \
+                 yet. demucs would fetch it on the first separation without asking; Booth \
+                 fetches it instead, once, and checks each file against its digest before \
+                 demucs is let near it.",
+                "which is where demucs looks: fetched once for every program on this machine \
+                 that runs it",
+            ),
+            crate::config::Separator::Roformer => (
+                "Download the RoFormer's models?",
+                "Separating with the RoFormer needs one model for the voice and one for the \
+                 drums, bass and the rest, and this machine does not have them all yet. Booth \
+                 fetches what is missing, once, and checks each file against its digest. The \
+                 voice model was trained by a volunteer, and no licence is stated for it.",
+                "which is where the RoFormer's program looks",
+            ),
+        };
         let size = booth_cli::fetch::size(bytes);
         let named: Vec<String> = tracks
             .iter()
@@ -15983,49 +16119,34 @@ impl App {
         let mut open = true;
         let mut go = false;
         let mut not_now = false;
-        choice::sheet(ctx, "weights", "demucs's model first")
+        choice::sheet(ctx, "weights", title)
             .open(&mut open)
             .resizable(false)
             .default_width(600.0)
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Separating with demucs needs its model, and this machine does not \
-                         have it yet. demucs would fetch it on the first separation without \
-                         asking; Booth fetches it instead, once, and checks each file \
-                         against its digest before demucs is let near it.",
-                    )
-                    .color(theme::text())
-                    .size(theme::SMALL),
-                );
+                ui.label(RichText::new(why).color(theme::text()).size(theme::SMALL));
                 ui.add_space(8.0);
+                for source in wanted.sources() {
+                    ui.label(RichText::new(source).color(theme::amber()).size(theme::SMALL));
+                }
                 ui.label(
-                    RichText::new(format!(
-                        "{model}: {}, {size}, from Meta's server, dl.fbaipublicfiles.com.",
-                        plural(files.len(), "file")
-                    ))
-                    .color(theme::amber())
-                    .size(theme::SMALL),
+                    RichText::new(format!("Into {}, {whose}.", home_tilde(&wanted.into)))
+                        .color(theme::dim())
+                        .size(theme::SMALL),
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Into {}, which is where demucs looks: fetched once for every \
-                         program on this machine that runs it.",
-                        home_tilde(&into)
-                    ))
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                if let Some(smaller) =
-                    booth_cli::fetch::demucs_weights("htdemucs").filter(|_| model == "htdemucs_ft")
-                {
+                if let Some(smaller) = booth_cli::fetch::demucs_weights("htdemucs").filter(|_| {
+                    // Only where it would save anything: demucs's own part
+                    // of the RoFormer's download may be in already.
+                    model == "htdemucs_ft"
+                        && wanted.files.iter().any(|f| *f != &booth_cli::fetch::ROFORMER_VOICE)
+                }) {
                     let size = booth_cli::fetch::size(smaller.iter().map(|f| f.bytes).sum());
                     ui.label(
                         RichText::new(format!(
-                            "Standard quality, in Settings, separates with htdemucs instead: \
-                             {size}, and faster, if less cleanly."
+                            "Standard quality, in Settings, separates with htdemucs instead of \
+                             {model}: {size}, and faster, if less cleanly."
                         ))
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -16049,16 +16170,16 @@ impl App {
                 ui.add_space(12.0);
                 let shown = [
                     choice::Line::now("Not now", "Nothing is downloaded and nothing is separated.")
-                        .same("model", "none on this machine")
+                        .same("models", "not all on this machine")
                         .same("separations", "waiting"),
                     choice::Line::change(
                         format!("Download {size}"),
                         "Comes down in a window of its own while everything else here carries \
                          on, and the separations start once it is in.",
                     )
-                    .diff("model", "none on this machine", &format!("{model}, {size}"))
+                    .diff("models", "not all on this machine", &format!("{size} more"))
                     .diff("separations", "waiting", "start once it is in")
-                    .context("Checked against its digest before demucs is let near it.")
+                    .context("Each file is checked against its digest before it is used.")
                     .primary(),
                 ];
                 match choice::lines(ui, &shown) {
@@ -16070,28 +16191,18 @@ impl App {
 
         if go {
             self.weights_ahead = None;
-            self.fetch(
-                files,
-                into,
-                format!("demucs's {model} model"),
-                FetchedFor::Separating(tracks),
-            );
+            let name = wanted.name();
+            self.fetch(wanted.files, wanted.into, name, FetchedFor::Separating(tracks));
         } else if not_now || !open {
             self.decline_weights();
         }
     }
 
-    /// No to demucs's model: nothing fetched, and nothing separated.
+    /// No to the separator's models: nothing fetched, and nothing separated.
     fn decline_weights(&mut self) {
         let Some(ahead) = self.weights_ahead.take() else { return };
         self.let_go_of_cues(&ahead.tracks);
-        self.note(
-            format!(
-                "nothing separated: demucs's {} model was not fetched, and demucs needs it",
-                ahead.model
-            ),
-            theme::dim(),
-        );
+        self.note(format!("no stems made: {} not downloaded", ahead.wanted.name()), theme::dim());
     }
 
     /// A track's words, open for correcting by hand.
@@ -19318,6 +19429,35 @@ mod tests {
         }
 
         #[test]
+        fn settings_takes_a_path_for_the_roformers_program_and_says_what_it_will_run() {
+            let mut app = app("settings-separator");
+            let folder = app.library_path().with_file_name("venv");
+            std::fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("mlx-audio-separator");
+            app.config.separator_program = program.display().to_string();
+            app.settings = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 8000.0))
+                .build_state(|ctx, app: &mut App| app.settings_sheet(ctx), app);
+            harness.run();
+            assert!(
+                harness.query_by_label("There is no program there.").is_none(),
+                "demucs is chosen, and the RoFormer's program is no part of that"
+            );
+
+            harness.state_mut().config.separator = crate::config::Separator::Roformer;
+            harness.run();
+            harness.get_by_label("There is no program there.");
+
+            // There now, and named by its folder.
+            std::fs::write(&program, b"").unwrap();
+            harness.state_mut().config.separator_program = folder.display().to_string();
+            harness.run();
+            assert!(harness.query_by_label("There is no program there.").is_none());
+            harness.get_by_label(&program.display().to_string());
+        }
+
+        #[test]
         fn a_download_that_fails_or_is_stopped_changes_no_setting() {
             let mut app = app("fetch-failed");
             let genre = &booth_cli::fetch::GENRE_MODEL;
@@ -19337,7 +19477,7 @@ mod tests {
             app.separate_tracks(&[id]);
             let ahead = app.weights_ahead.as_ref().expect("separated without asking");
             assert_eq!(
-                (ahead.model, ahead.files.len(), ahead.tracks.clone()),
+                (ahead.wanted.model, ahead.wanted.files.len(), ahead.tracks.clone()),
                 ("htdemucs_ft", 4, vec![id])
             );
             assert!(!app.running() && app.separating.is_empty(), "something started");
@@ -19369,7 +19509,7 @@ mod tests {
             app.config.stem_quality = crate::config::Quality::Standard;
             app.separate_tracks(&[id]);
             let ahead = app.weights_ahead.as_ref().unwrap();
-            assert_eq!((ahead.model, ahead.files.len()), ("htdemucs", 1));
+            assert_eq!((ahead.wanted.model, ahead.wanted.files.len()), ("htdemucs", 1));
         }
 
         #[test]
@@ -19399,6 +19539,7 @@ mod tests {
             let (tx, done) = std::sync::mpsc::channel();
             let mut coming = finished(ft(), FetchedFor::Separating(vec![]), Ok(PathBuf::new()));
             coming.done = done;
+            coming.into = app.demucs_weights.clone().unwrap();
             app.fetching.push(coming);
             // Asked for meanwhile: no question, it waits.
             app.separate_tracks(&[id]);
@@ -19447,7 +19588,7 @@ mod tests {
             harness.run();
             harness.get_by_label_contains("htdemucs_ft: 4 files, 337 MB, from Meta's server");
             harness.get_by_label_contains("torch-checkpoints, which is where demucs looks");
-            harness.get_by_label_contains("separates with htdemucs instead: 84 MB");
+            harness.get_by_label_contains("separates with htdemucs instead of htdemucs_ft: 84 MB");
             harness.get_by_label_contains("Waiting on it: 1 separation.");
             // Downloading for real would go to the network; the button is
             // there, and saying no is checked instead.
@@ -19456,6 +19597,94 @@ mod tests {
             harness.run();
             assert!(harness.state().weights_ahead.is_none());
             assert!(harness.state().fetching.is_empty());
+        }
+
+        /// An app separating with the RoFormer, whose program is an empty file
+        /// and whose models folder and torch folder start empty.
+        fn with_roformer(name: &str) -> (App, u32) {
+            let (mut app, id) = separating(name);
+            app.config.separator = crate::config::Separator::Roformer;
+            let program = app.library_path().with_file_name("audio-separator");
+            std::fs::write(&program, b"").unwrap();
+            app.config.separator_program = program.display().to_string();
+            app.roformer_weights = Some(booth_cli::stems::roformer::Weights {
+                models: app.library_path().with_file_name("models"),
+                torch: app.demucs_weights.clone(),
+            });
+            (app, id)
+        }
+
+        /// A file as long as a download should be, without the bytes: what is
+        /// there is told by its length.
+        fn as_long_as(dir: &std::path::Path, file: &booth_cli::fetch::Download) {
+            std::fs::create_dir_all(dir).unwrap();
+            let made = std::fs::File::create(dir.join(file.file)).unwrap();
+            made.set_len(file.bytes).unwrap();
+        }
+
+        #[test]
+        fn separating_with_the_roformer_asks_before_its_models_are_fetched() {
+            let (mut app, id) = with_roformer("roformer-asked");
+            app.separate_tracks(&[id]);
+            let ahead = app.weights_ahead.as_ref().expect("separated without asking");
+            assert_eq!((ahead.wanted.files.len(), ahead.tracks.clone()), (5, vec![id]));
+            assert!(!app.running() && app.separating.is_empty() && app.fetching.is_empty());
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.weights_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("BS-RoFormer, for the voice: 1 file, 205 MB, from github.com.");
+            harness.get_by_label_contains("htdemucs_ft: 4 files, 337 MB, from Meta's server");
+            harness.get_by_label("Download 541 MB");
+            harness.get_by_label("Not now").click_accesskit();
+            harness.run();
+            let app = harness.state();
+            assert!(app.weights_ahead.is_none() && app.fetching.is_empty());
+            assert!(app.separating.is_empty(), "no was taken for yes");
+        }
+
+        #[test]
+        fn the_roformer_does_not_ask_for_demucs_s_model_again_and_starts_once_it_has_the_voice_s() {
+            let (mut app, id) = with_roformer("roformer-shares");
+            let weights = app.roformer_weights.clone().unwrap();
+            for file in ft() {
+                as_long_as(weights.torch.as_ref().unwrap(), file);
+            }
+            app.separate_tracks(&[id]);
+            let wanted = app.weights_ahead.take().unwrap().wanted;
+            assert_eq!(wanted.files, vec![&booth_cli::fetch::ROFORMER_VOICE]);
+
+            as_long_as(&weights.models, &booth_cli::fetch::ROFORMER_VOICE);
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none(), "asked about models already there");
+            assert!(app.separating.contains(&id));
+        }
+
+        #[test]
+        fn a_separation_at_the_other_quality_waits_on_the_voice_model_already_coming() {
+            // Both qualities need the voice's model, so what is coming has
+            // some of what is wanted and not all of it.
+            let (mut app, id) = with_roformer("roformer-quality");
+            let (_tx, done) = std::sync::mpsc::channel();
+            let files = app.weights_wanted().unwrap().files;
+            let mut coming = finished(files, FetchedFor::Separating(vec![]), Ok(PathBuf::new()));
+            coming.done = done;
+            coming.into = app.roformer_weights.as_ref().unwrap().models.clone();
+            app.fetching.push(coming);
+            app.config.stem_quality = crate::config::Quality::Standard;
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none());
+            assert_eq!(app.fetching[0].for_what, FetchedFor::Separating(vec![id]));
+        }
+
+        #[test]
+        fn with_no_roformer_to_run_nothing_is_asked() {
+            let (mut app, id) = with_roformer("roformer-none");
+            app.config.separator_program = "/nowhere/audio-separator".into();
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none());
+            assert!(app.separating.contains(&id), "the separation is what says so");
         }
 
         #[test]
@@ -20562,6 +20791,7 @@ mod tests {
                         folder: folder.clone(),
                     },
                     backend: booth_cli::stems::Backend::Demucs,
+                    program: None,
                     quality: booth_cli::cli::StemQuality::Standard,
                 });
                 // Past demucs loading its model, and into the separation.

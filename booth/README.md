@@ -1115,9 +1115,9 @@ Three modes, on the right of the cue row, remembered between runs:
 Two choices in Settings, **demucs** by default:
 
 - **demucs** — three stems from one program. **Booth.app carries it** on
-  Apple silicon: demucs 4.1.0 with PyTorch 2.5.1 in a Python of its own, at
+  Apple silicon: demucs 4.1.0 with PyTorch 2.6.0 in a Python of its own, at
   `Booth.app/Contents/Resources/demucs`, so nothing needs installing. Its
-  model is fetched once, **after asking**: see *demucs's model* below. Intel
+  model is fetched once, **after asking**: see *The separators' models* below. Intel
   Macs are not carried: PyTorch stopped
   publishing Intel Mac builds after 2.2, and demucs 4.1.0 needs `sphn`, which
   publishes nothing for them. There, and in a build from source, it is
@@ -1128,20 +1128,31 @@ Two choices in Settings, **demucs** by default:
   cleaner than the Demucs family, which is the difference between a stem that is
   quiet between the lines and one that is not — and the words are read against
   that quiet (see *Cues from the words*). About twice the work, and slow
-  without a GPU or Apple Silicon. `pipx install --python python3.12
-  "audio-separator[cpu]"` — under Python 3.12 or 3.13, not 3.14, which the
-  beartype it pins predates — and ffmpeg, which it shells out to; it fetches
-  its models the first time it runs, into
-  `~/.cache/booth/models/audio-separator/`. Measured on the test
+  without a GPU or Apple Silicon. On Apple silicon with macOS 14 **Booth.app
+  carries what it needs**: `mlx-audio-separator`, a port of `audio-separator` to
+  Apple's MLX, in the same Python as demucs. Elsewhere either program will do
+  and is found by either name — on the path, or where pipx, uv and Homebrew put
+  things, which an app opened from the Finder does not have on its path:
+  `pipx install --python python3.12 "audio-separator[cpu]"` — under Python 3.12
+  or 3.13, not 3.14, which the beartype it pins predates — and ffmpeg, which it
+  shells out to; or, on Apple silicon, `pipx install --python python3.12
+  "mlx-audio-separator[convert]"`, which needs no ffmpeg. Installed somewhere
+  else, or to use one of your own rather than Booth's, give its path in Settings
+  with RoFormer chosen: the program, or a folder with it in. Settings says which
+  one will run, and a path that leads nowhere is an error rather than a reason
+  to run another. Its models
+  are about 540 MB, fetched once, **after asking**, into
+  `~/.cache/booth/models/audio-separator/booth/`: see *The separators' models* below.
+  Measured on the test
   record, its vocal stem is silent — zero — wherever nobody sings, and the
   words read off the record cut by it came back line for line.
 
-RoFormer does not come with Booth. Changing the choice renders nothing again on its own:
+Changing the choice renders nothing again on its own:
 a kit already on disk stays, and **Remake stems** is what asks for a new one. On the
 command line it is `--backend demucs|roformer|dsp`.
 
 
-### demucs's model
+### The separators' models
 
 demucs needs its model's weights to separate anything, and would fetch them
 itself on the first separation: 84 MB for `htdemucs`, which **standard**
@@ -1165,17 +1176,35 @@ eight hex digits in each name, which every file starts with). They go where
 demucs looks, `~/.cache/torch/hub/checkpoints` (or `$TORCH_HOME/hub/checkpoints`
 where that is set), so a demucs that fetched them before is not asked about
 again, and any other program on the machine that runs demucs finds them too.
+demucs 4.1.0 looks on the Hugging Face hub before it looks there, and would
+fetch the same model again from it, so once the files are in Booth runs it
+with the hub switched off.
 Where there is no demucs to run at all — an Intel Mac without one installed —
 nothing is asked, and the separation says demucs is missing, as it always has.
 
-RoFormer's `audio-separator` still fetches its own weights, without asking:
-they are community-trained and come without a stated licence, which is a
-reason to leave them where their author put them.
+**The voice's model is Resurrection, with one setting corrected.** The config
+published beside it, which `audio-separator` and `mlx-audio-separator` both use,
+has the wrong hop between spectra, and run that way it drops the low end of the
+voice: about 4 to 6 dB worse on real songs than run with the right one. Booth
+keeps its own copy of the config, and so a folder of its own.
+
+**The RoFormer is asked about the same way.** It needs two models: 205 MB for
+the voice, from audio-separator's own GitHub release, and the same
+demucs weights for the rest. Booth fetches both into
+`~/.cache/booth/models/audio-separator/booth/` and checks them, so its program
+finds them there and fetches nothing but the line that names demucs's parts. demucs's weights are not fetched twice: ones already
+there for demucs are used, and only the voice's model is asked about. The
+voice's model is community-trained and comes without a stated licence, which
+the sheet says, and which is a reason it is fetched from where its author put
+it and not carried in the app.
+
+Only the app asks. `booth-cli` and the batch window leave each separator to
+fetch its own models the first time it runs.
 
 ### The Downloads window
 
 **Every download comes down in a window of its own**, beside the main one:
-demucs's model, the recogniser's weights, the genre model. It says how far
+the separators' models, the recogniser's weights, the genre model. It says how far
 each has got, file by file where there are several, from where and into
 where, and what follows when it is in; a download can be stopped from it,
 keeping what has come down to carry on next time.

@@ -174,14 +174,17 @@ which GitHub's macOS runners have. If it fails the app is still built, without t
 the workflow says so as a warning. The recogniser's weights are not in the bundle — they are a
 hundred megabytes to a gigabyte and a half — and Settings fetches them.
 
-On Apple silicon it carries demucs too, so stems need nothing installed either:
+On Apple silicon it carries both separators too, so stems need nothing installed either:
 `scripts/bundle-demucs.sh` puts python-build-standalone's Python 3.12 in `Resources/demucs` with
-demucs 4.1.0 and PyTorch 2.5.1 installed into it from `packaging/macos/demucs-arm64.txt`, every
-file checked against its hash. It needs an Apple silicon Mac to build, since it runs what it
-builds, and adds about 380 MB to the app and a hundred to the disk image. Intel Macs are not
-carried — PyTorch stopped publishing Intel Mac builds after 2.2 — and fall back to a demucs of
-their own. Every binary inside it is signed on its own before the app is, since `codesign --deep`
-does not look in `Resources`. Like the recogniser, a failed build warns and leaves it out.
+demucs 4.1.0, mlx-audio-separator 0.1.20 and PyTorch 2.6.0 installed into it from
+`packaging/macos/demucs-arm64.txt`, every file checked against its hash. demucs runs from macOS 11
+and mlx-audio-separator, which is what the RoFormer runs through, from 14. It needs an Apple silicon
+Mac to build, since it runs what it builds, and adds about 670 MB to the app and 170 MB to the disk
+image. Intel Macs are not carried — PyTorch stopped publishing Intel Mac builds after 2.2 — and fall
+back to a demucs or audio-separator of their own. Every binary inside it is signed on its own before
+the app is, since `codesign --deep` does not look in `Resources`. Like the recogniser, a failed build
+warns and leaves it out. Run the workflow by hand with **separate** ticked and it also separates a
+few seconds with each, which fetches a gigabyte of models.
 
 To run either window without packaging anything:
 

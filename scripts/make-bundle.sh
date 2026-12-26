@@ -77,11 +77,11 @@ if [ -n "$WHISPER_CLI" ] || [ -n "$WHISPER_LICENSE" ]; then
 	install -m 644 "$WHISPER_LICENSE" "$APP/Contents/Resources/Licenses/whisper.cpp.txt"
 fi
 
-# demucs and the Python it runs in, where package-macos.sh managed to build them.
+# demucs, mlx-audio-separator and the Python they run in, where package-macos.sh managed to build them.
 DEMUCS_DIR=${BOOTH_DEMUCS_DIR:-}
 if [ -n "$DEMUCS_DIR" ]; then
-	if [ ! -x "$DEMUCS_DIR/bin/demucs" ] || [ ! -d "$DEMUCS_DIR/python" ]; then
-		echo "BOOTH_DEMUCS_DIR has no bin/demucs and python/ in it: $DEMUCS_DIR" >&2
+	if [ ! -x "$DEMUCS_DIR/bin/demucs" ] || [ ! -x "$DEMUCS_DIR/bin/mlx-audio-separator" ] || [ ! -d "$DEMUCS_DIR/python" ]; then
+		echo "BOOTH_DEMUCS_DIR has no bin/demucs, bin/mlx-audio-separator and python/ in it: $DEMUCS_DIR" >&2
 		exit 1
 	fi
 	mkdir -p "$APP/Contents/Resources"

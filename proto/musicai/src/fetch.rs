@@ -85,8 +85,9 @@ pub const WHISPER_MODELS: [Download; 2] = [
 /// download nobody agreed to and whose progress arrives as bars Booth's
 /// separation progress parser misreads. So Booth fetches them first, once
 /// somebody has said yes, and puts them where demucs looks — see
-/// [`torch_checkpoints_dir`] — after which demucs finds them and fetches
-/// nothing.
+/// [`torch_checkpoints_dir`] — after which demucs reads them and fetches
+/// nothing, so long as it is kept from looking on the Hugging Face hub first:
+/// see [`crate::stems::demucs::separate`].
 ///
 /// The files are the ones demucs 4.1.0's `remote/files.txt` lists for those
 /// names, from the root its `pretrained.py` gives. Sizes as
@@ -144,6 +145,22 @@ pub const DEMUCS_WEIGHTS: [(&str, &[Download]); 2] = [
     ),
 ];
 
+/// The RoFormer the voice is taken with, for the backend in
+/// [`crate::stems::roformer`].
+///
+/// Kept under a name of Booth's own: see [`crate::stems::roformer::RESURRECTION`].
+/// From audio-separator's own release, which is where both programs fetch it.
+/// Size as GitHub served it on 26 December 2026, and SHA-256 as the file
+/// served that day hashed, which is also the digest `audio-separator` 0.49.2
+/// carries for it.
+pub const ROFORMER_VOICE: Download = Download {
+    name: "the RoFormer's voice model",
+    url: "https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/bs_roformer_vocals_resurrection_unwa.ckpt",
+    file: crate::stems::roformer::RESURRECTION,
+    bytes: 204_510_749,
+    sha256: "9dbfe5cb572e4ed32a15ec727d7bd06c8d7aba97509e6fda5bc008bb1e0b2dd5",
+};
+
 /// The files demucs needs to separate with `model`, or `None` for a model
 /// this does not know, which demucs is left to fetch for itself as before.
 pub fn demucs_weights(model: &str) -> Option<&'static [Download]> {
@@ -164,7 +181,7 @@ pub fn missing<'a>(files: &'a [Download], dir: &Path) -> Vec<&'a Download> {
 /// its own: `$TORCH_HOME/hub/checkpoints`, with `TORCH_HOME` defaulting to
 /// `$XDG_CACHE_HOME/torch`, and that to `~/.cache/torch`.
 ///
-/// The rule `torch.hub.get_dir` follows in torch 2.5.1, which is what the
+/// The rule `torch.hub.get_dir` follows in torch 2.6.0, which is what the
 /// bundled demucs runs on, read from its `hub.py`. demucs is started with
 /// Booth's own environment, so what this reads is what demucs will. An empty
 /// variable is taken as unset here, where torch would read it as a relative

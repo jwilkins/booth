@@ -1109,13 +1109,15 @@ pub struct DemucsArgs {
 #[derive(Args, Clone, Debug)]
 #[command(next_help_heading = "RoFormer backend")]
 pub struct RoformerArgs {
-    /// The audio-separator executable to run.
-    #[arg(long, value_name = "PATH", default_value = "audio-separator")]
-    pub roformer_bin: PathBuf,
+    /// The audio-separator or mlx-audio-separator to run, or a folder with
+    /// one in it. Left unset, the one Booth.app carries, else whichever of
+    /// the two is installed.
+    #[arg(long, value_name = "PATH")]
+    pub roformer_bin: Option<PathBuf>,
 
     /// The RoFormer model for the voice, by its file name as `audio-separator
-    /// --list_models` gives it. The default is the BS-RoFormer the program
-    /// itself defaults to.
+    /// --list_models` gives it. The default is unwa's BS-RoFormer
+    /// Resurrection.
     #[arg(long, value_name = "FILE", default_value = crate::stems::roformer::VOCAL_MODEL)]
     pub roformer_model: String,
 

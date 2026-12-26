@@ -308,6 +308,20 @@ fn demucs_s_standard_model_comes_down_and_hashes_to_what_it_was_catalogued_with(
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The RoFormer's voice model comes down from the release it was published in
+/// and hashes to the digest it was catalogued with. Measured on 26 December
+/// 2026.
+#[test]
+#[ignore = "hits github.com and fetches 205 MB"]
+fn the_roformer_s_voice_model_comes_down_and_hashes_to_what_it_was_catalogued_with() {
+    use booth_cli::fetch;
+    let dir = std::env::temp_dir().join(format!("booth-live-roformer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let got = fetch::fetch(&fetch::ROFORMER_VOICE, &dir, &mut |_, _| {}, &|| false).unwrap();
+    assert_eq!(std::fs::metadata(&got).unwrap().len(), fetch::ROFORMER_VOICE.bytes);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A recogniser model half fetched is carried on across Hugging Face's
 /// redirect to its file store, and comes out whole: the `Range` survives the
 /// redirect, and the store honours it. Measured on 4 December 2026, with the

@@ -19,8 +19,16 @@
 //! rather than the record, so the voice the RoFormer took out cannot leak back
 //! into the melody, and so the three stems add back up to the record.
 //!
-//! Like the demucs backend, nothing here installs or downloads anything. The
-//! program is Python with PyTorch behind it, installed as
+//! Two programs answer to that description, and either will do. The other is
+//! `mlx-audio-separator`, a port of the same models to Apple's MLX which takes
+//! the same options by the same names (read off its 0.1.20 command line: every
+//! flag [`command`] passes is there and means the same). It needs no ffmpeg,
+//! its author measures it at about twice the speed on Apple silicon, and it is
+//! the one Booth.app carries. See [`find`] for which is run.
+//!
+//! Like the demucs backend, nothing here installs or downloads anything, and
+//! the app asks before either program does: see [`Weights`].
+//! `audio-separator` is Python with PyTorch behind it, installed as
 //! `pipx install --python python3.12 "audio-separator[cpu]"` (`[gpu]` on an
 //! NVIDIA card; the `[cpu]` extra is also the Apple Silicon one, where it
 //! runs on the GPU through MPS; Python 3.12 or 3.13 because the beartype it
@@ -54,27 +62,84 @@
 //! all eight lines within half a second of where they were spoken, at 19
 //! percent of words wrong with `base.en`: the reading the ideal stem gave in
 //! the words measurement, line for line, where the built-in separator's stem
-//! gave two lines, neither in place. The weights came to 640 MB for the
+//! gave two lines, neither in place. That was with viperx's epoch 317 for the
+//! voice, the default at the time. The weights came to 640 MB for the
 //! RoFormer and 340 MB for `htdemucs_ft`. The ignored test `roformer_backend`
 //! is the measurement.
+//!
+//! And through the `mlx-audio-separator` 0.1.20 in Booth.app, on GitHub's
+//! macOS 15 runner, a voice from `say` over a synthetic band: 11 seconds of
+//! record in 33 seconds once the models were down, and a vocal stem that
+//! correlates with the voice at 1.000 while the other two do not at all.
+//! `scripts/check-separators.sh` is that measurement.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::audio::decode::decode_file;
 use crate::audio::resample::resample;
 use crate::audio::Audio;
+use crate::fetch::{self, Download};
 
-use super::StemSet;
+use super::{demucs, install, StemSet};
+
+/// The names the program is installed under, in the order they are looked for.
+///
+/// The MLX port first: it runs only on Apple silicon, so where it is
+/// installed at all it is the faster of the two, and it needs no ffmpeg. What
+/// that costs is somebody with both whose port was installed without its
+/// `[convert]` extra: it stops at the first model, and [`diagnose`] says what
+/// to install.
+pub const PROGRAMS: [&str; 2] = ["mlx-audio-separator", "audio-separator"];
+
+/// The oldest macOS the MLX in Booth.app runs on: its wheels are built for 14,
+/// where demucs beside it runs from 11.
+const MLX_MACOS_MIN: u32 = 14;
 
 /// The RoFormer the voice is taken with when nothing says otherwise.
 ///
-/// viperx's BS-RoFormer, epoch 317: the model `audio-separator` itself
-/// defaults to, and the one at the top of its own vocal table at 12.9 dB.
-pub const VOCAL_MODEL: &str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt";
+/// unwa's BS-RoFormer Resurrection, a third of the size of viperx's epoch 317
+/// (205 MB for 639), which both programs default to and this did until 0.2.8.
+///
+/// Neither program runs it properly by itself. Its published config gives the
+/// hop between spectra as 441 samples where the model was trained at 512, and
+/// at 441 it drops the low end of the voice. Vocal SDR on the first three
+/// audible test tracks of the MUSDB18 seven-second sample, audio-separator
+/// 0.49.2, 26 December 2026:
+///
+/// | | epoch 317 | as published, 441 | at 512 |
+/// |---|---|---|---|
+/// | AM Contra, Heart Peripheral | 13.7 | 9.5 | 13.8 |
+/// | Al James, Schoolboy Facination | 11.8 | 7.9 | 12.1 |
+/// | Angels In Amplifiers, I'm Alright | 15.1 | 7.9 | 14.2 |
+///
+/// So asked for by this name it is run with [`RESURRECTION_CONFIG`], from
+/// [`own_dir`].
+pub const VOCAL_MODEL: &str = "bs_roformer_vocals_resurrection_unwa.ckpt";
+
+/// The files Booth keeps [`VOCAL_MODEL`] under. Names of its own, because
+/// audio-separator checks a file it knows the name of against a digest, and
+/// would put the published config back over the corrected one.
+pub const RESURRECTION: &str = "booth_bs_roformer_resurrection.ckpt";
+const RESURRECTION_CONFIG: (&str, &str) =
+    ("booth_bs_roformer_resurrection.yaml", include_str!("resurrection.yaml"));
+
+/// The list of models the programs read, with the ones Booth asks for in it
+/// and nothing else. Both fetch the full list from its author only when there
+/// is no file of this name, and refuse a model that is not in it.
+const CATALOGUE: (&str, &str) = ("download_checks.json", include_str!("separator_models.json"));
+
+/// The folder under a models folder that Booth fills itself.
+///
+/// Apart from the rest, so that the short list there does not hide every other
+/// model from somebody who names one with `--roformer-model`.
+fn own_dir(models: &Path) -> PathBuf {
+    models.join("booth")
+}
 
 /// The demucs the rest is split with, at the high quality setting.
 pub const REST_MODEL: &str = "htdemucs_ft.yaml";
@@ -127,6 +192,11 @@ impl Config {
         self.models_dir.clone().or_else(Self::default_models_dir)
     }
 
+    /// [`Self::rest_model`] by the name demucs has for it.
+    fn demucs(&self) -> &str {
+        self.rest_model.trim_end_matches(".yaml")
+    }
+
     /// How many progress bars the demucs pass draws. See
     /// [`super::demucs::Config::passes`].
     fn rest_passes(&self) -> u32 {
@@ -135,6 +205,195 @@ impl Config {
             false => 1,
         }
     }
+}
+
+/// Where the weights both passes need are kept, for finding out which are
+/// missing before either program goes and gets them.
+///
+/// Both programs download whatever they do not find, without asking: 205 MB
+/// for the voice, and demucs's own weights for the rest. So the app puts the
+/// question first and fetches them itself, and the programs, finding a file
+/// under the name they look for, fetch nothing but the two lines that name
+/// demucs's parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Weights {
+    /// Where Booth has the program keep them: see [`own_dir`].
+    pub models: PathBuf,
+    /// Where torch keeps the weights demucs fetches: see
+    /// [`fetch::torch_checkpoints_dir`].
+    pub torch: Option<PathBuf>,
+}
+
+impl Weights {
+    /// Where they are kept when nothing says otherwise.
+    pub fn usual() -> Option<Self> {
+        Some(Self::under(&Config::default_models_dir()?))
+    }
+
+    fn under(models: &Path) -> Self {
+        Self { models: own_dir(models), torch: fetch::torch_checkpoints_dir() }
+    }
+
+    /// The other folders demucs's weights may be in already: torch's, and the
+    /// one the programs kept them in themselves until 0.2.8.
+    fn elsewhere(&self) -> impl Iterator<Item = &Path> {
+        self.torch.as_deref().into_iter().chain(self.models.parent())
+    }
+
+    /// The files a separation still needs, with `demucs` for the rest, or
+    /// `None` for a demucs this does not know.
+    ///
+    /// demucs's weights already somewhere else are not missing, because
+    /// [`Self::share`] puts them where the program looks. And a file
+    /// of the wrong length is missing: `mlx-audio-separator` writes a download
+    /// straight to its final name, so one that was cut off looks finished to
+    /// everything but its size.
+    pub fn missing(&self, demucs: &str) -> Option<Vec<&'static Download>> {
+        let rest = fetch::demucs_weights(demucs)?;
+        let voice = [&fetch::ROFORMER_VOICE].into_iter().filter(|file| !whole(file, &self.models));
+        let rest = rest.iter().filter(|file| {
+            !whole(file, &self.models) && !self.elsewhere().any(|dir| whole(file, dir))
+        });
+        Some(voice.chain(rest).collect())
+    }
+
+    /// Put demucs's weights in both of the places they are looked for, from
+    /// whichever has them.
+    ///
+    /// `audio-separator` reads them out of its models folder.
+    /// `mlx-audio-separator` wants them there and then loads them through
+    /// torch as well, to convert them the first time, so without this it
+    /// downloads the same 340 MB twice. A link where the two folders share a
+    /// disk, so that it is not kept twice either.
+    ///
+    /// A failure stops nothing: the program fetches what it does not find.
+    fn share(&self, demucs: &str) {
+        for file in fetch::demucs_weights(demucs).unwrap_or_default() {
+            let all = || self.elsewhere().chain([self.models.as_path()]);
+            let Some(from) = all().find(|dir| whole(file, dir)) else { continue };
+            for to in [Some(self.models.as_path()), self.torch.as_deref()].into_iter().flatten() {
+                if !whole(file, to) {
+                    let _ = place(&from.join(file.file), &to.join(file.file));
+                }
+            }
+        }
+    }
+
+    /// Put what the voice pass reads in place: the list, the corrected config,
+    /// and the model where nothing has fetched it yet.
+    ///
+    /// The app has asked and fetched by the time this runs. The command line
+    /// has not, and the program cannot do it, since the name is Booth's.
+    fn ready_the_voice(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.models)
+            .with_context(|| format!("creating {}", self.models.display()))?;
+        for (name, text) in [CATALOGUE, RESURRECTION_CONFIG] {
+            let path = self.models.join(name);
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+                std::fs::write(&path, text)
+                    .with_context(|| format!("writing {}", path.display()))?;
+            }
+        }
+        if !whole(&fetch::ROFORMER_VOICE, &self.models) {
+            fetch::fetch(&fetch::ROFORMER_VOICE, &self.models, &mut |_, _| {}, &|| false)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a file is there, and as long as it should be.
+fn whole(file: &Download, dir: &Path) -> bool {
+    dir.join(file.file).metadata().is_ok_and(|meta| meta.is_file() && meta.len() == file.bytes)
+}
+
+/// Link `from` at `to`, or copy it where the two are on different disks. Made
+/// under another name and moved, so that a copy cut short is never taken for
+/// the file.
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut part = to.as_os_str().to_owned();
+    part.push(format!(".{}.placing", std::process::id()));
+    let part = PathBuf::from(part);
+    let _ = std::fs::remove_file(&part);
+    std::fs::hard_link(from, &part).or_else(|_| std::fs::copy(from, &part).map(|_| ()))?;
+    std::fs::rename(&part, to)
+}
+
+/// The separator Booth.app carries, where this is running out of the app on a
+/// Mac that can run it.
+///
+/// Worked out once: it asks the system two questions by starting programs, and
+/// Settings asks this on every frame it is open.
+pub fn bundled() -> Option<PathBuf> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| demucs::carried("mlx-audio-separator").filter(|_| macos_runs_mlx()))
+        .clone()
+}
+
+fn macos_runs_mlx() -> bool {
+    Command::new("sw_vers").arg("-productVersion").output().is_ok_and(|out| {
+        major(&String::from_utf8_lossy(&out.stdout)).is_some_and(|major| major >= MLX_MACOS_MIN)
+    })
+}
+
+/// The `14` of `14.6.1`.
+fn major(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// The program to run: the one named, or failing a name the one Booth.app
+/// carries, then whichever of [`PROGRAMS`] is installed.
+///
+/// A name that leads nowhere is an error rather than a reason to look further:
+/// somebody who has pointed at one program should not get stems from another.
+pub fn find(named: Option<&Path>) -> Result<PathBuf> {
+    match named.filter(|named| !named.as_os_str().is_empty()) {
+        Some(named) => named_program(&from_home(named)).ok_or_else(|| {
+            anyhow!(
+                "there is no program at {}. Correct the path under Stem separation engine in \
+                 Settings, or --roformer-bin, or leave it empty to have it looked for.",
+                named.display()
+            )
+        }),
+        None => bundled()
+            .or_else(|| PROGRAMS.iter().find_map(|name| install::locate(OsStr::new(name))))
+            .ok_or_else(not_installed),
+    }
+}
+
+/// A program somebody named: the file itself, a bare name on the path, or a
+/// folder with either program in it, such as a virtual environment or its
+/// `bin`.
+fn named_program(named: &Path) -> Option<PathBuf> {
+    if named.is_dir() {
+        return [named.to_path_buf(), named.join("bin")]
+            .iter()
+            .flat_map(|dir| PROGRAMS.map(|name| dir.join(name)))
+            .find(|path| path.is_file());
+    }
+    install::locate(named.as_os_str())
+}
+
+/// `~/x` as a shell would read it. A path typed into a window has had no shell
+/// to do it.
+fn from_home(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn not_installed() -> anyhow::Error {
+    anyhow!(
+        "neither audio-separator nor mlx-audio-separator was found. Install one: \
+         `pipx install --python python3.12 \"audio-separator[cpu]\"` (`[gpu]` on an NVIDIA \
+         card), or on Apple silicon `pipx install --python python3.12 \
+         \"mlx-audio-separator[convert]\"`. If it is installed somewhere else, give its path \
+         under Stem separation engine in Settings, or with --roformer-bin. Or use demucs instead."
+    )
 }
 
 /// The two runs of the program, and what each is for.
@@ -149,9 +408,21 @@ enum Pass {
 impl Pass {
     fn model(self, config: &Config) -> &str {
         match self {
+            Pass::Voice if config.vocal_model == VOCAL_MODEL => RESURRECTION,
             Pass::Voice => &config.vocal_model,
             Pass::Rest => &config.rest_model,
         }
+    }
+
+    /// Where the program keeps this pass's model: Booth's own folder for one
+    /// Booth knows, and the models folder for any other.
+    fn models_dir(self, config: &Config) -> Option<PathBuf> {
+        let models = config.models_dir()?;
+        let known = match self {
+            Pass::Voice => config.vocal_model == VOCAL_MODEL,
+            Pass::Rest => fetch::demucs_weights(config.demucs()).is_some(),
+        };
+        Some(if known { own_dir(&models) } else { models })
     }
 
     /// Where this pass writes, under the work directory.
@@ -168,7 +439,9 @@ impl Pass {
     /// does not produce costs nothing.
     fn output_names(self) -> &'static str {
         match self {
-            Pass::Voice => r#"{"Vocals": "vocals", "Instrumental": "instrumental"}"#,
+            Pass::Voice => {
+                r#"{"Vocals": "vocals", "Instrumental": "instrumental", "Other": "other", "Drums": "drums"}"#
+            }
             Pass::Rest => {
                 r#"{"Vocals": "vocals", "Drums": "drums", "Bass": "bass", "Other": "other", "Guitar": "guitar", "Piano": "piano"}"#
             }
@@ -205,12 +478,21 @@ pub fn separate(input: &Path, config: &Config, on_progress: &dyn Fn(u8)) -> Resu
     if let Some(models) = config.models_dir() {
         std::fs::create_dir_all(&models)
             .with_context(|| format!("creating {}", models.display()))?;
+        // Before a model is fetched for a program that is not there to use it.
+        if install::locate(&config.program).is_none() {
+            return Err(missing(&config.program, std::io::ErrorKind::NotFound.into()));
+        }
+        let weights = Weights::under(&models);
+        if config.vocal_model == VOCAL_MODEL {
+            weights.ready_the_voice()?;
+        }
+        weights.share(config.demucs());
     }
 
     run(config, Pass::Voice, &input, on_progress)?;
     let voice_dir = Pass::Voice.dir(config);
     let vocals = read_stem(&voice_dir, "vocals", "Vocals")?;
-    let instrumental = find_stem(&voice_dir, "instrumental", "Instrumental")?;
+    let instrumental = find_instrumental(&voice_dir)?;
 
     run(config, Pass::Rest, &instrumental, on_progress)?;
     let (drums, melody) = load_rest(&Pass::Rest.dir(config))?;
@@ -237,13 +519,31 @@ fn command(config: &Config, pass: Pass, input: &Path) -> Command {
         .arg("WAV")
         .arg("--custom_output_names")
         .arg(pass.output_names());
-    if let Some(models) = config.models_dir() {
+    if let Some(models) = pass.models_dir(config) {
         command.arg("--model_file_dir").arg(models);
     }
     if pass == Pass::Rest {
         command.arg("--demucs_shifts").arg(config.shifts.to_string());
     }
+    if let Some(path) = path_with_ffmpeg() {
+        command.env("PATH", path);
+    }
     command
+}
+
+/// The `PATH` to run the program with, where this one's has no ffmpeg on it
+/// and there is one elsewhere.
+///
+/// audio-separator runs `ffmpeg` by its bare name and will not start without
+/// it. Started from the Finder, Booth has launchd's `PATH`, so one installed
+/// with Homebrew is invisible to it however the program itself was found.
+fn path_with_ffmpeg() -> Option<OsString> {
+    if install::find_executable("ffmpeg").is_some() {
+        return None;
+    }
+    let dir = crate::audio::ffmpeg::find()?.parent()?.to_path_buf();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).chain([dir])).ok()
 }
 
 fn run(config: &Config, pass: Pass, input: &Path, on_progress: &dyn Fn(u8)) -> Result<()> {
@@ -270,28 +570,48 @@ fn run(config: &Config, pass: Pass, input: &Path, on_progress: &dyn Fn(u8)) -> R
     if !status.success() {
         let last = stderr.trim().lines().last().unwrap_or("no output");
         match diagnose(&stderr, config) {
-            Some(hint) => bail!("audio-separator exited with {status}: {last}\n\n{hint}"),
-            None => bail!("audio-separator exited with {status}: {last}"),
+            Some(hint) => bail!("{} exited with {status}: {last}\n\n{hint}", name(config)),
+            None => bail!("{} exited with {status}: {last}", name(config)),
         }
     }
     on_progress(to);
     Ok(())
 }
 
-/// What to say when the program is not there at all.
+/// What to say when the program could not be started.
 fn missing(program: &OsString, e: std::io::Error) -> anyhow::Error {
     if e.kind() != std::io::ErrorKind::NotFound {
         return anyhow!("could not run {program:?}: {e}");
     }
-    anyhow!(
-        "could not run {program:?}: audio-separator is not installed or not on PATH. Install it \
-         with `pipx install \"audio-separator[cpu]\"` — `[gpu]` on an NVIDIA card — and point at \
-         it with --roformer-bin if it lands somewhere else, or use --backend demucs or dsp."
-    )
+    not_installed().context(format!("could not run {program:?}"))
+}
+
+/// What the program calls itself, for a message about it.
+fn name(config: &Config) -> String {
+    Path::new(&config.program).file_name().unwrap_or(&config.program).to_string_lossy().into_owned()
 }
 
 /// Recognise failures whose cause is not obvious from the traceback.
 fn diagnose(stderr: &str, config: &Config) -> Option<String> {
+    // mlx-audio-separator's own words, from its 0.1.20 source. Before the
+    // general case below, because the traceback holds "No module named
+    // 'torch'" as well, and that answer would install the other program.
+    let cannot_convert = [
+        "PyTorch is required to convert",
+        "requires the [convert] extras",
+        "PyTorch 2.6 or newer is required",
+    ]
+    .iter()
+    .any(|sign| stderr.contains(sign));
+    if cannot_convert {
+        return Some(
+            "mlx-audio-separator converts each model the first time it uses it, with a PyTorch \
+             that a plain install leaves out. Install it with that included: \
+             `uv tool install --force --python 3.12 \"mlx-audio-separator[convert]\"`, or \
+             `pipx install --force --python python3.12 \"mlx-audio-separator[convert]\"`."
+                .to_string(),
+        );
+    }
     // Measured, on a Mac whose pipx ran Python 3.14: the RoFormer code checks
     // its own types with beartype, audio-separator pins beartype below 0.19,
     // and that beartype predates 3.14, where `Callable | None` became a
@@ -375,6 +695,25 @@ fn find_stem(dir: &Path, asked: &str, tag: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("audio-separator produced no {asked} stem in {}", dir.display()))
 }
 
+/// Everything but the voice, from the voice pass.
+///
+/// A model is free to call that what it likes, and they do: viperx's says
+/// "Instrumental" and unwa's Resurrection says "other". But a model with a
+/// stem for each instrument says "other" too, and means only what is left
+/// after them, so it is taken for the band only where there are no drums
+/// beside it.
+fn find_instrumental(dir: &Path) -> Result<PathBuf> {
+    find_stem(dir, "instrumental", "Instrumental").or_else(|missing| {
+        match find_stem(dir, "drums", "Drums") {
+            Ok(_) => Err(missing.context(
+                "this model splits the band into instruments, and one that gives the voice and \
+                 everything else is needed",
+            )),
+            Err(_) => find_stem(dir, "other", "Other").map_err(|_| missing),
+        }
+    })
+}
+
 fn read_stem(dir: &Path, asked: &str, tag: &str) -> Result<Audio> {
     decode_file(&find_stem(dir, asked, tag)?)
 }
@@ -431,16 +770,114 @@ mod tests {
     }
 
     #[test]
+    fn a_model_somebody_names_is_run_from_the_programs_own_list_and_not_booths() {
+        let mut config = Config::new(PathBuf::from("/work"));
+        config.models_dir = Some(PathBuf::from("/models"));
+        config.vocal_model = "vocals_mel_band_roformer.ckpt".into();
+        config.rest_model = "hdemucs_mmi.yaml".into();
+        for (pass, model) in
+            [(Pass::Voice, "vocals_mel_band_roformer.ckpt"), (Pass::Rest, "hdemucs_mmi.yaml")]
+        {
+            let args = args_of(&command(&config, pass, Path::new("/song.flac")));
+            assert_eq!(after(&args, "--model_filename"), Some(model));
+            assert_eq!(after(&args, "--model_file_dir"), Some("/models"));
+        }
+    }
+
+    #[test]
+    fn the_list_the_programs_read_has_every_model_booth_asks_them_for() {
+        let list: serde_json::Value = serde_json::from_str(CATALOGUE.1).unwrap();
+        let voice = &list["roformer_download_list"];
+        let voice = voice.as_object().unwrap().values().next().unwrap();
+        assert_eq!(voice[RESURRECTION], RESURRECTION_CONFIG.0);
+        for (model, files) in fetch::DEMUCS_WEIGHTS {
+            let entry = &list["demucs_download_list"][format!("Demucs v4: {model}")];
+            assert!(entry[format!("{model}.yaml")].is_string(), "{model}");
+            for file in files {
+                assert_eq!(entry[file.file], file.url);
+            }
+        }
+    }
+
+    #[test]
+    fn resurrection_is_run_with_the_hop_it_was_trained_at() {
+        // The published config says 441, and its own chunk says otherwise.
+        let config = RESURRECTION_CONFIG.1;
+        let number = |key: &str| -> u32 {
+            let line = config.lines().find_map(|line| line.trim().strip_prefix(key)).unwrap();
+            line.trim_start_matches(':').trim().parse().unwrap()
+        };
+        assert_eq!(number("stft_hop_length"), 512);
+        assert_eq!(number("chunk_size"), number("stft_hop_length") * (number("dim_t") - 1));
+    }
+
+    /// Two empty folders, for the models and for torch's.
+    fn weights(name: &str) -> Weights {
+        let root = std::env::temp_dir().join(format!("booth-rofo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (models, torch) = (root.join("models"), root.join("torch"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&torch).unwrap();
+        Weights { models, torch: Some(torch) }
+    }
+
+    /// A file of a given length and no bytes to speak of.
+    fn sized(dir: &Path, file: &Download, bytes: u64) {
+        std::fs::File::create(dir.join(file.file)).unwrap().set_len(bytes).unwrap();
+    }
+
+    #[test]
+    fn a_model_cut_off_part_way_is_missing_though_its_name_is_there() {
+        let weights = weights("cut");
+        let voice = &fetch::ROFORMER_VOICE;
+        let demucs = &fetch::demucs_weights("htdemucs").unwrap()[0];
+        assert_eq!(weights.missing("htdemucs").unwrap(), [voice, demucs]);
+        sized(&weights.models, voice, voice.bytes - 1);
+        assert_eq!(weights.missing("htdemucs").unwrap(), [voice, demucs]);
+        sized(&weights.models, voice, voice.bytes);
+        assert_eq!(weights.missing("htdemucs").unwrap(), [demucs]);
+        assert!(weights.missing("mdx_extra").is_none(), "one this knows nothing of");
+    }
+
+    #[test]
+    fn demucs_s_weights_from_before_booth_had_a_folder_of_its_own_are_used() {
+        let weights = weights("before");
+        let file = &fetch::demucs_weights("htdemucs").unwrap()[0];
+        sized(weights.models.parent().unwrap(), file, file.bytes);
+        assert_eq!(weights.missing("htdemucs").unwrap(), [&fetch::ROFORMER_VOICE]);
+        weights.share("htdemucs");
+        assert!(whole(file, &weights.models) && whole(file, weights.torch.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn demucs_s_weights_in_either_folder_are_put_in_both_and_a_cut_off_one_in_neither() {
+        let weights = weights("share");
+        let torch = weights.torch.clone().unwrap();
+        let files = fetch::demucs_weights("htdemucs_ft").unwrap();
+        sized(&torch, &files[0], files[0].bytes);
+        sized(&weights.models, &files[1], files[1].bytes);
+        sized(&weights.models, &files[2], 10);
+        weights.share("htdemucs_ft");
+        for file in &files[..2] {
+            assert!(whole(file, &weights.models) && whole(file, &torch), "{}", file.file);
+        }
+        assert!(!torch.join(files[2].file).exists(), "half a file was handed on");
+        assert!(!torch.join(files[3].file).exists());
+        let left = std::fs::read_dir(&torch).unwrap().count();
+        assert_eq!(left, 2, "something was left half placed");
+    }
+
+    #[test]
     fn the_voice_pass_asks_the_roformer_for_the_voice_and_the_instrumental_by_name() {
         let mut config = Config::new(PathBuf::from("/work"));
         config.models_dir = Some(PathBuf::from("/models"));
         let args = args_of(&command(&config, Pass::Voice, Path::new("/music/song.flac")));
 
         assert_eq!(args[0], "/music/song.flac");
-        assert_eq!(after(&args, "--model_filename"), Some(VOCAL_MODEL));
+        assert_eq!(after(&args, "--model_filename"), Some(RESURRECTION));
         assert_eq!(after(&args, "--output_dir"), Some("/work/voice"));
         assert_eq!(after(&args, "--output_format"), Some("WAV"));
-        assert_eq!(after(&args, "--model_file_dir"), Some("/models"));
+        assert_eq!(after(&args, "--model_file_dir"), Some("/models/booth"));
         let names = after(&args, "--custom_output_names").expect("the stems were not named");
         assert!(names.contains(r#""Vocals": "vocals""#), "{names}");
         assert!(names.contains(r#""Instrumental": "instrumental""#), "{names}");
@@ -516,6 +953,14 @@ mod tests {
         let own = dir.join("song_(Instrumental)_model_bs_roformer_ep_317_sdr_12.9755.wav");
         wav(&own, &[0.1; 100]);
         assert_eq!(find_stem(&dir, "instrumental", "Instrumental").unwrap(), own);
+        // unwa's Resurrection calls the band "other".
+        std::fs::remove_file(&own).unwrap();
+        wav(&dir.join("other.wav"), &[0.1; 100]);
+        assert_eq!(find_instrumental(&dir).unwrap(), dir.join("other.wav"));
+        // So does a model of six stems, and there it is a part of the band.
+        wav(&dir.join("drums.wav"), &[0.1; 100]);
+        assert!(find_instrumental(&dir).is_err());
+        std::fs::remove_file(dir.join("drums.wav")).unwrap();
         // And a stem that was never written is said to be missing.
         let err = find_stem(&dir, "drums", "Drums").unwrap_err();
         assert!(err.to_string().contains("no drums stem"), "{err}");
@@ -563,10 +1008,71 @@ mod tests {
         config.program = OsString::from("definitely-not-a-real-audio-separator");
         config.models_dir = Some(dir.join("models"));
 
-        let err = separate(&input, &config, &|_| {}).unwrap_err().to_string();
+        let err = format!("{:#}", separate(&input, &config, &|_| {}).unwrap_err());
         assert!(err.contains("audio-separator[cpu]"), "{err}");
-        assert!(err.contains("--backend demucs or dsp"), "{err}");
+        assert!(err.contains("mlx-audio-separator[convert]"), "{err}");
+        assert!(err.contains("use demucs instead"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Something for [`find`] to find: a file, since that is all it asks for.
+    fn program(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn a_program_named_is_the_one_run_whatever_it_is_called() {
+        let dir = scratch("named");
+        let mine = program(&dir.join("my-separator"));
+        assert_eq!(find(Some(&mine)).unwrap(), mine);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_named_gives_whichever_of_the_two_programs_is_in_it() {
+        let dir = scratch("folder");
+        let original = program(&dir.join("venv/bin/audio-separator"));
+        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), original, "a virtual environment");
+        assert_eq!(find(Some(&dir.join("venv/bin"))).unwrap(), original, "its bin");
+        let mlx = program(&dir.join("venv/bin/mlx-audio-separator"));
+        assert_eq!(find(Some(&dir.join("venv"))).unwrap(), mlx, "the MLX port first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_leads_nowhere_is_said_rather_than_swapped_for_another_program() {
+        let err = find(Some(Path::new("/nowhere/audio-separator"))).unwrap_err().to_string();
+        assert!(err.contains("/nowhere/audio-separator"), "{err}");
+        assert!(err.contains("Settings"), "{err}");
+    }
+
+    #[test]
+    fn a_tilde_typed_into_a_window_is_the_home_folder() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("no home directory"));
+        assert_eq!(from_home(Path::new("~/bin/x")), home.join("bin/x"));
+        assert_eq!(from_home(Path::new("/opt/x")), PathBuf::from("/opt/x"));
+    }
+
+    #[test]
+    fn the_major_version_of_macos_is_read_off_what_sw_vers_prints() {
+        assert_eq!(major("14.6.1\n"), Some(14));
+        assert_eq!(major("26\n"), Some(26));
+        assert_eq!(major(""), None);
+    }
+
+    #[test]
+    fn an_mlx_program_without_its_converter_is_told_to_install_that_and_not_the_other_program() {
+        // Its traceback carries the ordinary complaint about torch too, which
+        // on its own means the other program without its runtime.
+        let config = Config::new(PathBuf::from("/work"));
+        let stderr = "ModuleNotFoundError: No module named 'torch'\n\
+                      During handling of the above exception, another exception occurred:\n\
+                      ImportError: PyTorch is required to convert checkpoint /m/x.ckpt to MLX format.";
+        let hint = diagnose(stderr, &config).expect("the missing converter was not recognised");
+        assert!(hint.contains("mlx-audio-separator[convert]"), "{hint}");
+        assert!(!hint.contains("[cpu]"), "{hint}");
     }
 
     #[test]

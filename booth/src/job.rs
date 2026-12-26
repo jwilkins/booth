@@ -99,6 +99,8 @@ pub enum Job {
         tracks: Vec<(u32, PathBuf)>,
         stems_in: crate::config::StemsLocation,
         backend: Backend,
+        /// The program for the RoFormer, where Settings names one.
+        program: Option<PathBuf>,
         quality: booth_cli::cli::StemQuality,
     },
     /// Measure one row's waveform, and nothing else.
@@ -1892,8 +1894,9 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             (reporter.wake)();
             Ok(())
         }
-        Job::Separate { tracks, stems_in, backend, quality } => {
-            separate(&tracks, &stems_in, backend, quality, reporter)
+        Job::Separate { tracks, stems_in, backend, program, quality } => {
+            let args = stems_args(backend, program, quality);
+            separate(&tracks, &stems_in, args, reporter)
         }
         Job::Transcribe { tracks, whisper } => transcribe(&tracks, &whisper, reporter),
         Job::LookUpWords { tracks, servers } => look_up_words(&tracks, &servers, reporter),
@@ -2704,9 +2707,14 @@ impl Reporter for Batch<'_> {
 /// "Render stems again", and the track it is pressed on is one the window has
 /// already decided needs them. Refusing at that point is a button that does
 /// nothing and an error naming a flag there is nowhere to pass.
-fn stems_args(backend: Backend, quality: booth_cli::cli::StemQuality) -> StemsArgs {
+fn stems_args(
+    backend: Backend,
+    program: Option<PathBuf>,
+    quality: booth_cli::cli::StemQuality,
+) -> StemsArgs {
     let mut args = StemsArgs::defaults();
     args.backend = backend;
+    args.roformer.roformer_bin = program;
     args.quality = quality;
     args.force = true;
     args
@@ -2715,11 +2723,9 @@ fn stems_args(backend: Backend, quality: booth_cli::cli::StemQuality) -> StemsAr
 fn separate(
     tracks: &[(u32, PathBuf)],
     stems_in: &crate::config::StemsLocation,
-    backend: Backend,
-    quality: booth_cli::cli::StemQuality,
+    mut args: StemsArgs,
     reporter: &Channel,
 ) -> anyhow::Result<()> {
-    let mut args = stems_args(backend, quality);
     crate::info!(
         "separating with {}, writing {}{}",
         args.separator(),
@@ -3109,8 +3115,16 @@ mod tests {
         // files it was about to write, and failed with "already exists; pass
         // --force to overwrite" — a flag with nowhere to pass it from a
         // window, so re-rendering a kit was not possible at all.
-        let args = stems_args(Backend::Demucs, booth_cli::cli::StemQuality::High);
+        let args = stems_args(Backend::Demucs, None, booth_cli::cli::StemQuality::High);
         assert!(args.force, "a re-render would refuse itself");
+    }
+
+    #[test]
+    fn the_separator_named_in_settings_is_the_one_a_job_runs() {
+        let named = Some(PathBuf::from("/opt/mlx-audio-separator"));
+        let args =
+            stems_args(Backend::Roformer, named.clone(), booth_cli::cli::StemQuality::Standard);
+        assert_eq!(args.roformer.roformer_bin, named);
     }
 
     #[test]
@@ -4025,6 +4039,7 @@ mod tests {
                 folder: PathBuf::from("/stems"),
             },
             backend: Backend::Demucs,
+            program: None,
             quality: booth_cli::cli::StemQuality::Standard,
         }
     }
