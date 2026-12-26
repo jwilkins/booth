@@ -83,6 +83,12 @@ what turns being clipped into being reached. A track can be dragged onto a
 playlist that had to be scrolled to, the same as onto one that was already
 showing.
 
+**A playlist folder opens and closes with a click.** Folders start closed, and
+each one is left as you had it the next time Booth opens. A closed folder is lit
+while the list is showing a playlist inside it. Hold a dragged track over a
+closed folder for half a second and it opens until the drag is over, so a track
+can be dropped on a playlist inside.
+
 ## To review, and what to do next
 
 **Nothing a lookup is unsure of changes anything until you say so, and you say
