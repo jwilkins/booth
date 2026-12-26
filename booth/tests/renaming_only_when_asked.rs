@@ -32,6 +32,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     ("booth/src/library.rs", 1, "library.json, written beside itself and renamed over"),
     ("booth/src/versions.rs", 1, "a track's earlier grids, cues and phrases: the same save"),
+    ("booth/src/returned.rs", 1, "drive-changes.json, what drives brought back: the same save"),
     ("booth/src/review.rs", 2, "review.json: the same save, and an unreadable one kept aside"),
     ("booth/src/log.rs", 1, "Booth's own log, rolled over"),
     ("booth/src/config.rs", 1, "a copy into the library, from its half-written name"),

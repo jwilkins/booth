@@ -59,7 +59,7 @@ const MOST: usize = 100;
 const ONE_SLIDE_SECS: u64 = 10;
 
 /// Which parts of a track's prep to compare, or to put back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parts {
     pub grid: bool,
     pub hot: bool,
@@ -141,6 +141,19 @@ impl Version {
             && self.beat_ms == track.beat_ms
             && self.cues == track.cues
             && self.phrases == track.phrases
+    }
+
+    /// This with only these parts in it, for keeping a change to one of them
+    /// without a second copy of the rest.
+    pub fn only(mut self, parts: Parts) -> Self {
+        if !parts.grid {
+            self.beat_ms.clear();
+        }
+        self.cues.retain(|cue| if cue.letter == 0 { parts.memory } else { parts.hot });
+        if !parts.phrases {
+            self.phrases.clear();
+        }
+        self
     }
 
     /// Whether there is nothing here to go back to.

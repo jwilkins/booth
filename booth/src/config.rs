@@ -75,6 +75,37 @@ impl OnForeign {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnDriveChanges {
+    /// Bring them in, and ask only where the same thing was changed here.
+    #[default]
+    Take,
+    /// Ask about every one.
+    Ask,
+}
+
+impl OnDriveChanges {
+    pub const ALL: [OnDriveChanges; 2] = [OnDriveChanges::Take, OnDriveChanges::Ask];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OnDriveChanges::Take => "Import when I plug it in",
+            OnDriveChanges::Ask => "Ask me first",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            OnDriveChanges::Take => {
+                "Grids, cues, phrases, names, keys and ratings changed on a player or another \
+                 computer come into the collection. Each can be undone. You are asked only about \
+                 what you changed here too."
+            }
+            OnDriveChanges::Ask => "A list of what changed, and nothing imported until you say.",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnExternal {
     /// Copy it in, without asking.
     #[default]
@@ -486,6 +517,8 @@ pub struct Config {
     /// Whether a kit sits beside its track or in that folder.
     pub stems_in: StemsIn,
     pub on_external: OnExternal,
+    /// What to do when a stick comes back with its grids or cues changed.
+    pub on_drive_changes: OnDriveChanges,
     /// Which column the browser is ordered by. A preference rather than part
     /// of the collection: it describes how this person likes to look at their
     /// music, not anything about the music.
@@ -1078,6 +1111,7 @@ impl Default for Config {
             stems_path: data_dir().join("stems"),
             stems_in: StemsIn::default(),
             on_external: OnExternal::default(),
+            on_drive_changes: OnDriveChanges::default(),
             sort: crate::rows::Sort::default(),
             playlist_sorts: std::collections::BTreeMap::new(),
             columns: crate::rows::Layout::default(),

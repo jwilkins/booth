@@ -105,6 +105,40 @@ pub fn library(connection: &rusqlite::Connection) -> Result<super::pdb::Library>
     Ok(Library { tracks, nodes, entries })
 }
 
+/// What a OneLibrary database says about each track, in the shape
+/// [`super::pdb::details`] gives an `export.pdb`.
+pub fn details(connection: &rusqlite::Connection) -> Result<Vec<super::pdb::Details>> {
+    let mut statement = connection.prepare(
+        "SELECT c.path, c.analysisDataFilePath, c.title, a.name, b.name, g.name, k.name, \
+                c.rating, c.color_id \
+         FROM content c \
+         LEFT JOIN artist a ON a.artist_id = c.artist_id_artist \
+         LEFT JOIN album b ON b.album_id = c.album_id \
+         LEFT JOIN genre g ON g.genre_id = c.genre_id \
+         LEFT JOIN key k ON k.key_id = c.key_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let text = |at: usize| -> rusqlite::Result<String> {
+            Ok(row.get::<_, Option<String>>(at)?.unwrap_or_default())
+        };
+        let small = |at: usize, most: i64| -> rusqlite::Result<u8> {
+            Ok(row.get::<_, Option<i64>>(at)?.unwrap_or(0).clamp(0, most) as u8)
+        };
+        Ok(super::pdb::Details {
+            file_path: text(0)?,
+            analyze_path: text(1)?,
+            title: text(2)?,
+            artist: text(3)?,
+            album: text(4)?,
+            genre: text(5)?,
+            key: text(6)?,
+            rating: small(7, 5)?,
+            color_id: small(8, 8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// What one table looks like.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableShape {

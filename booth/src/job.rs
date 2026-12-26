@@ -156,6 +156,9 @@ pub enum Job {
     /// rather than behind it: the history has to be in hand before anything
     /// writes the drive. See [`crate::history`].
     History(DriveHistory),
+    /// Read what a drive holds for each track this collection put on it, to
+    /// see what has changed since. See [`crate::returned`].
+    DriveChanges(Box<crate::returned::Ask>),
     /// Copy what a drive holds somewhere it will outlive the drive.
     Keep {
         /// The drive, mounted.
@@ -176,6 +179,11 @@ pub enum Job {
         library: PathBuf,
     },
 }
+
+/// What a [`Job::DriveChanges`] is called. Named because the window says
+/// nothing when one ends: what it found is said, and finding nothing is not
+/// news every time a stick goes in.
+pub const DRIVE_CHANGES: &str = "checking a drive for changes";
 
 /// A drive to read the play history off.
 #[derive(Clone, Debug)]
@@ -383,6 +391,7 @@ impl Job {
             | Job::Import { .. }
             | Job::Rekordbox { .. }
             | Job::Audit { .. }
+            | Job::DriveChanges(_)
             | Job::LookForFiles { .. }
             | Job::Verify { deep: false, .. } => Queue::Quick,
             Job::Analyze { .. }
@@ -470,6 +479,7 @@ impl Job {
                 claims.writes_under.push(into.clone());
             }
             Job::History(of) => claims.reads_under.push(of.root.clone()),
+            Job::DriveChanges(ask) => claims.reads_under.push(ask.drive.path.clone()),
             Job::Decode { .. }
             | Job::StemEnvelopes { .. }
             | Job::SearchMissing { .. }
@@ -510,6 +520,7 @@ impl Job {
             Job::Draw { .. } => "drawing",
             Job::Sync { .. } => "writing",
             Job::History(..) => "reading what was played",
+            Job::DriveChanges(_) => DRIVE_CHANGES,
             Job::LookForFiles { .. } => "looking for files",
             Job::Keep { .. } => "copying a drive",
         }
@@ -780,6 +791,8 @@ pub enum Update {
         root: PathBuf,
         sessions: Vec<crate::history::Session>,
     },
+    /// What a drive holds for the tracks on it.
+    DriveLooked(Box<crate::returned::Looked>),
     /// What each player sees on a drive, as lines of text, and whether every
     /// player sees the same drive with nothing on it failing.
     Audited {
@@ -1856,6 +1869,12 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
         }
         Job::History(of) => {
             read_history(&of, reporter);
+            Ok(())
+        }
+        Job::DriveChanges(ask) => {
+            let looked = crate::returned::look(&ask, &reporter.cancel);
+            let _ = reporter.tx.send(Update::DriveLooked(Box::new(looked)));
+            (reporter.wake)();
             Ok(())
         }
         Job::StemEnvelopes { id, kit } => {
