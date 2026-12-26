@@ -1564,6 +1564,16 @@ fn prepare(
     // flattened version of what the drive gave us.
     let grid = match supplied {
         Some(prep) if !prep.beat_ms.is_empty() => BeatGrid::from_beat_times(&prep.beat_ms),
+        Some(crate::export::Prep { bpm: Some(bpm), downbeat_ms: Some(first), .. })
+            if *bpm > 0.0 =>
+        {
+            // From the first whole bar, which is where the collection counts
+            // from: a downbeat set in the middle of a record is still the
+            // phase of all of it.
+            let bar = 60_000.0 / bpm * 4.0;
+            let first = (f64::from(*first) % bar).round() as u32;
+            BeatGrid::constant(*bpm, first, (audio.duration_secs() * 1000.0) as u32)
+        }
         _ => listened.grid.clone(),
     };
     let beat_ms: Vec<u32> = grid.beats.iter().map(|beat| beat.time_ms).collect();

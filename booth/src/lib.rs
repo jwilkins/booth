@@ -36,6 +36,7 @@ pub mod player;
 pub mod probe;
 pub mod query;
 pub mod recorder;
+pub mod returned;
 pub mod review;
 pub mod rows;
 pub mod said;

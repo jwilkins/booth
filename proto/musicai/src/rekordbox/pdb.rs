@@ -1,9 +1,11 @@
 //! Reading the tracks and playlists out of an `export.pdb`.
 //!
 //! What a CDJ-3000 and every player before it browses: the track rows, the
-//! playlist tree and the playlist entries. The rest of the file — artists,
-//! albums, keys, colours, the browse menu — is how those rows are shown, not
-//! what is on the drive, and is not read.
+//! playlist tree and the playlist entries. The rest of the file — colours,
+//! the browse menu — is how those rows are shown, not what is on the drive,
+//! and is not read. The names a track row only points at, its artist, album,
+//! genre and key, are read by [`details`] for whoever wants to know what a
+//! player calls a track.
 //!
 //! Also what those players write back: the history, a numbered list of the
 //! tracks loaded each time the drive was mounted, in two tables of its own.
@@ -18,10 +20,16 @@
 //! same notes, on two exports rekordbox itself wrote and on drives this
 //! program writes.
 
+use std::collections::HashMap;
+
 use anyhow::{bail, Context, Result};
 
 /// The tables read here, by the type number the header lists them under.
 const TRACKS: u32 = 0;
+const GENRES: u32 = 1;
+const ARTISTS: u32 = 2;
+const ALBUMS: u32 = 3;
+const KEYS: u32 = 5;
 const PLAYLIST_TREE: u32 = 7;
 const PLAYLIST_ENTRIES: u32 = 8;
 const HISTORY_PLAYLISTS: u32 = 11;
@@ -185,6 +193,78 @@ pub fn history(bytes: &[u8]) -> Result<Histories> {
     lists.sort();
     entries.sort();
     Ok(Histories { lists, entries })
+}
+
+/// What a drive's database says about a track, as a player's browser shows it.
+///
+/// Read out of `export.pdb` by [`details`] and out of a OneLibrary database by
+/// [`super::onelibrary::details`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Details {
+    pub file_path: String,
+    pub analyze_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    /// As the database spells it: `8A`, or `Am` for the same key.
+    pub key: String,
+    /// Stars, 0 to 5.
+    pub rating: u8,
+    /// A row in the colours table, 1 to 8, or 0 for none.
+    pub color_id: u8,
+}
+
+/// Read what an `export.pdb` says about each track. By row order.
+///
+/// A row naming an artist, album, genre or key that has no row of its own
+/// comes back with that name empty, as a player shows it.
+pub fn details(bytes: &[u8]) -> Result<Vec<Details>> {
+    let file = File::new(bytes)?;
+    let names = |table: u32, at: fn(&[u8]) -> Result<(u32, usize)>| {
+        file.rows(table)?
+            .into_iter()
+            .map(|row| {
+                let (id, name) = at(row)?;
+                Ok((id, string_at(row, name)?))
+            })
+            .collect::<Result<HashMap<u32, String>>>()
+            .with_context(|| format!("the names in table {table}"))
+    };
+    // Artists and albums point at their name, with one byte or, where the row
+    // was laid out for a long one, with two. Bit 2 of the subtype says which.
+    fn pointed(row: &[u8], id: usize, near: usize) -> Result<(u32, usize)> {
+        let name = match u16_at(row, 0)? & 0x04 {
+            0 => *row.get(near).context("a name row cut short")? as usize,
+            _ => u16_at(row, near + 1)? as usize,
+        };
+        Ok((u32_at(row, id)?, name))
+    }
+    let artists = names(ARTISTS, |row| pointed(row, 0x04, 0x09))?;
+    let albums = names(ALBUMS, |row| pointed(row, 0x0c, 0x15))?;
+    let genres = names(GENRES, |row| Ok((u32_at(row, 0)?, 4)))?;
+    let keys = names(KEYS, |row| Ok((u32_at(row, 0)?, 8)))?;
+
+    file.rows(TRACKS)?
+        .into_iter()
+        .map(|row| {
+            let there = track(row).context("a track row")?;
+            let named = |table: &HashMap<u32, String>, at: usize| -> Result<String> {
+                Ok(table.get(&u32_at(row, at)?).cloned().unwrap_or_default())
+            };
+            Ok(Details {
+                file_path: there.file_path,
+                analyze_path: there.analyze_path,
+                title: there.title,
+                artist: named(&artists, 0x44)?,
+                album: named(&albums, 0x40)?,
+                genre: named(&genres, 0x3c)?,
+                key: named(&keys, 0x20)?,
+                color_id: row[0x58],
+                rating: row[0x59].min(5),
+            })
+        })
+        .collect()
 }
 
 /// Every row of every table, each cut to exactly its own bytes, by the type
@@ -489,6 +569,37 @@ mod tests {
             read.entries.iter().map(|e| (e.playlist, e.index, e.track)).collect::<Vec<_>>(),
             [(2, 1, 3), (2, 2, 1), (3, 1, 2)]
         );
+    }
+
+    #[test]
+    fn what_a_player_calls_a_track_reads_back_with_the_names_its_row_points_at() {
+        let mut database = written::Database::new();
+        let named = written::Track {
+            artist: "Peverelist".into(),
+            album: "Jarvik Mindstate".into(),
+            genre: "Dubstep".into(),
+            key: "8A".into(),
+            rating: 4,
+            color_id: 3,
+            ..a_track(1, "Clunk Click Every Trip", "/Contents/a.flac")
+        };
+        database.tracks = vec![named, a_track(2, "Untold", "/Contents/b.flac")];
+        let read = details(&database.to_bytes().unwrap()).unwrap();
+        assert_eq!(
+            read[0],
+            Details {
+                file_path: "/Contents/a.flac".into(),
+                analyze_path: "/PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT".into(),
+                title: "Clunk Click Every Trip".into(),
+                artist: "Peverelist".into(),
+                album: "Jarvik Mindstate".into(),
+                genre: "Dubstep".into(),
+                key: "8A".into(),
+                rating: 4,
+                color_id: 3,
+            }
+        );
+        assert_eq!((read[1].artist.as_str(), read[1].key.as_str()), ("", ""));
     }
 
     #[test]

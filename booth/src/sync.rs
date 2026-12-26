@@ -587,6 +587,9 @@ pub fn prep(track: &Track) -> booth_cli::export::Prep {
         // as good as the collection's. It fills in for a grid that bends,
         // which is the one case re-measuring would destroy.
         beat_ms: track.beat_ms.clone(),
+        // Only where somebody has set it. A grid still hanging off its start
+        // cue is the tracker's, and the tracker knows better than the cue.
+        downbeat_ms: track.downbeat_ms.filter(|_| track.has_grid),
         // The one place in a booth where the words can be read. See
         // [`crate::library::words_as_comment`].
         comment: crate::library::words_as_comment(&track.lyrics, &track.refrains),
@@ -790,9 +793,8 @@ impl Conflict {
     /// What to do about it when nobody has said: keep the newer, and keep the
     /// collection's when the clocks will not choose.
     ///
-    /// The collection wins a tie because it is the side that can be looked at
-    /// and corrected afterwards. Nothing here can read a player's edits back,
-    /// so keeping the drive's is keeping something nobody can see.
+    /// The collection wins a tie because it is the side already in front of
+    /// whoever is being asked: nothing they can see changes without a reason.
     pub fn default_side(&self) -> Side {
         self.newer().unwrap_or(Side::Mine)
     }
@@ -2059,6 +2061,7 @@ mod tests {
                 row: Some(parent),
                 stems,
                 theirs: None,
+                ..Default::default()
             });
         }
         Drive { skip_stems: !with_stems, written, ..drive_for(library, &[]) }

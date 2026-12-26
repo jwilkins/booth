@@ -311,6 +311,15 @@ pub struct Prep {
     /// because a grid somebody bent by hand on a player is not something to
     /// measure over.
     pub beat_ms: Vec<u32>,
+    /// Where the first downbeat of an even grid falls, where somebody has said:
+    /// slid it onto the kicks here, or on a player whose grid was then taken
+    /// in. With `bpm` that is the whole grid, and it is written instead of the
+    /// tracker's. `None` leaves the beats to the tracker, at the tempo in
+    /// `bpm`.
+    ///
+    /// Without it a grid slid by hand was noticed as a change, written, and
+    /// written as the tracker had it.
+    pub downbeat_ms: Option<u32>,
     /// The free-text field a player shows about the track. Empty means write
     /// nothing, which is what every drive carried before this existed.
     ///
@@ -334,6 +343,7 @@ impl Prep {
             && self.bpm.is_none()
             && self.key.is_empty()
             && self.beat_ms.is_empty()
+            && self.downbeat_ms.is_none()
             && self.comment.is_empty()
             && self.genre.is_empty()
     }
