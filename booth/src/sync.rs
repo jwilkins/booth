@@ -22,6 +22,10 @@ pub struct Plan {
     pub add: Vec<u32>,
     /// Tracks whose prep has changed since they were written, and what changed.
     pub update: Vec<(u32, String)>,
+    /// Tracks the drive only has under another name or rating, and which. The
+    /// row says those and nothing else does, so putting them right writes the
+    /// databases and prepares nothing.
+    pub relabel: Vec<(u32, String)>,
     /// Tracks on the drive that are no longer in the playlist.
     pub remove: Vec<u32>,
     /// Stem files that would go on with them, each with the track it came
@@ -55,6 +59,7 @@ impl Plan {
     pub fn is_empty(&self) -> bool {
         self.add.is_empty()
             && self.update.is_empty()
+            && self.relabel.is_empty()
             && self.remove.is_empty()
             && self.new_stems.is_empty()
             && !self.settings.iter().any(|s| s.step.writes())
@@ -70,8 +75,8 @@ impl Plan {
         if !self.add.is_empty() {
             parts.push(format!("{} to add", self.add.len()));
         }
-        if !self.update.is_empty() {
-            parts.push(format!("{} changed", self.update.len()));
+        if self.changed() > 0 {
+            parts.push(format!("{} changed", self.changed()));
         }
         if !self.remove.is_empty() {
             parts.push(format!("{} to remove", self.remove.len()));
@@ -83,6 +88,11 @@ impl Plan {
             parts.push("settings".to_string());
         }
         parts.join(" · ")
+    }
+
+    /// How many tracks already on the drive the write would change.
+    pub fn changed(&self) -> usize {
+        self.update.len() + self.relabel.len()
     }
 
     /// Every track the write would touch, in the order it would touch them.
@@ -240,6 +250,11 @@ pub fn plan_also_rewriting(library: &Library, drive: &Drive, broken: &[u32]) -> 
                 } else if broken.contains(id) {
                     plan.update
                         .push((*id, "the drive's copy is not one a player can read".to_string()));
+                } else if let Some(row) = &written.row {
+                    let behind = crate::returned::labels_behind(track, row);
+                    if !behind.is_empty() {
+                        plan.relabel.push((*id, format!("new {}", behind.join(", "))));
+                    }
                 }
             }
         }
@@ -406,9 +421,11 @@ pub fn carry(library: &Library, drive: &Drive, plan: &Plan) -> Carry {
             }
             // A row that was never recorded — an older collection, or a write
             // that failed — cannot be carried, so its file is prepared again.
-            let (Some(track), Some(row)) = (library.get(written.id), written.row.clone()) else {
+            let (Some(track), Some(mut row)) = (library.get(written.id), written.row.clone())
+            else {
                 continue;
             };
+            crate::returned::label(track, &mut row);
             out.already.push((track.path.clone(), row));
             out.carried.push(track.id);
             if drive.skip_stems {
@@ -583,6 +600,11 @@ pub fn prep(track: &Track) -> booth_cli::export::Prep {
         bpm: (track.has_grid && track.bpm > 0.0).then_some(track.bpm),
         key: track.key.clone(),
         genre: track.genre.clone(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        year: track.year,
+        rating: crate::returned::rating(track),
         // Empty for almost every record, and that is the tracker's grid being
         // as good as the collection's. It fills in for a grid that bends,
         // which is the one case re-measuring would destroy.
@@ -2047,7 +2069,8 @@ mod tests {
         let mut written = Vec::new();
         for id in ids {
             let track = library.get(*id).unwrap();
-            let parent = row();
+            let mut parent = row();
+            crate::returned::label(track, &mut parent);
             let mut stems = Vec::new();
             if with_stems {
                 for (_, path) in track.stems.each() {

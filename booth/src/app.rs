@@ -2377,6 +2377,10 @@ impl App {
             },
             None => Plan::default(),
         };
+        if let Some(root) = self.library.drives.get(self.drive).map(|drive| drive.path.clone()) {
+            let asked = self.names_asked(&root);
+            self.plan.relabel.retain(|(id, _)| !asked.contains_key(id));
+        }
     }
 
     /// Ask the drive what has happened to it since it was last written.
@@ -5343,6 +5347,7 @@ impl App {
                         (drive.path.clone(), drive.label.clone(), drive.is_image);
                     // What the drive holds for each track now, so the next
                     // sheet can tell a player's edit from this program's own.
+                    self.keep_asking();
                     self.restamp_drive();
                     self.returned.look_again(&path);
                     if self.config.keep_drives && !is_image {
@@ -5977,7 +5982,16 @@ impl App {
         // What is carried through from the last write and what has to be made
         // again — the rule for both, including how a stem follows its parent,
         // is in `sync::carry`.
-        let carry = sync::carry(&self.library, &drive, &plan);
+        let mut carry = sync::carry(&self.library, &drive, &plan);
+        // A name changed on the drive as well and not answered for stays on
+        // the drive as it is, or the write would be the answer.
+        let asked = self.names_asked(&drive.path);
+        for (from, row) in &mut carry.already {
+            let track = self.library.tracks.iter().find(|track| track.path == *from);
+            for one in track.and_then(|track| asked.get(&track.id)).into_iter().flatten() {
+                one.named.put_in_row(row, &one.there);
+            }
+        }
 
         // Which stem came from which track, so each one takes its parent's
         // grid, cues, key and phrases rather than being listened to alone, and
@@ -6107,8 +6121,16 @@ impl App {
         args.prepared = wanted
             .iter()
             .filter_map(|id| self.library.get(*id))
-            .map(|track| (track.path.clone(), sync::prep(track)))
+            .map(|track| match asked.get(&track.id) {
+                None => (track.path.clone(), sync::prep(track)),
+                Some(names) => {
+                    let mut there = track.clone();
+                    names.iter().for_each(|one| one.named.put(&mut there, &one.there));
+                    (track.path.clone(), sync::prep(&there))
+                }
+            })
             .collect();
+        self.returned.through_a_write = asked;
 
         // The drive's record is everything that should be on it once this is
         // done, not the part being written now. Recording only the part is how
@@ -17049,7 +17071,11 @@ impl App {
                         ui,
                         "Update",
                         &self.update_text(),
-                        if self.plan.update.is_empty() { "—" } else { "analysis only" },
+                        match (self.plan.update.is_empty(), self.plan.relabel.is_empty()) {
+                            (true, true) => "—",
+                            (true, false) => "names only",
+                            (false, _) => "analysis only",
+                        },
                     );
                     sheet_line(ui, "Remove", &self.names(&self.plan.remove), "—");
                     self.stick_lines(ui, &mut others_off);
@@ -17072,7 +17098,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space(74.0);
                         let changes = self.plan.add.len()
-                            + self.plan.update.len()
+                            + self.plan.changed()
                             + self.plan.remove.len()
                             + self.plan.new_stems.len();
                         if ui
@@ -17287,7 +17313,7 @@ impl App {
             let size = self.library.get(*id).map(|track| track.bytes).unwrap_or(0);
             lines.push((format!("+  {}  ({})", named(*id), sync::bytes(size)), theme::go()));
         }
-        for (id, what) in &self.plan.update {
+        for (id, what) in self.plan.update.iter().chain(&self.plan.relabel) {
             lines.push((format!("~  {}  \u{2014} {what}", named(*id)), theme::amber()));
         }
         for id in &self.plan.remove {
@@ -17404,16 +17430,15 @@ impl App {
     }
 
     fn update_text(&self) -> String {
-        match self.plan.update.len() {
-            0 => "none".to_string(),
-            _ => {
-                let first = &self.plan.update[0];
+        match self.plan.update.iter().chain(&self.plan.relabel).next() {
+            None => "none".to_string(),
+            Some(first) => {
                 let name = self
                     .library
                     .get(first.0)
                     .map(|t| format!("{} \u{201c}{}\u{201d}", t.artist, t.title))
                     .unwrap_or_default();
-                format!("{} — {name}: {}", plural(self.plan.update.len(), "track"), first.1)
+                format!("{} — {name}: {}", plural(self.plan.changed(), "track"), first.1)
             }
         }
     }
@@ -28086,6 +28111,9 @@ mod tests {
                     row: Some(booth_cli::export::pdb::Track {
                         id: 1,
                         file_path: "/Contents/Peverelist/Sirens.flac".into(),
+                        title: app.library.get(id).unwrap().title.clone(),
+                        artist: app.library.get(id).unwrap().artist.clone(),
+                        album: app.library.get(id).unwrap().album.clone(),
                         ..Default::default()
                     }),
                     ..Default::default()

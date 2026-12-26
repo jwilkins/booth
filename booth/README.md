@@ -2744,6 +2744,15 @@ the stick and only where nobody has changed it since. The older grids, cues and
 phrases are in the track's own history as well. The music files are never
 written: a title from a stick changes the collection, not the tag.
 
+A track is its audio. A sync puts the collection's title, artist, album, year
+and rating on the stick, whatever the file's tags say, so a name that came in
+stays in; where only those have changed it writes the databases and prepares
+nothing again. A name changed in both places stays on the stick as it is until
+it has been answered. A track the stick lists under another file name is looked
+for by its sound, and found even as an MP3 of the FLAC that was put there. What
+is different about that one is asked about, never taken, because whatever filed
+it again wrote all of it afresh.
+
 **Settings ▸ Changes made on a drive** is *Import when I plug it in*, or *Ask me
 first*.
 
