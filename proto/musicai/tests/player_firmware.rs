@@ -135,6 +135,7 @@ fn export_image(inputs: Vec<PathBuf>, image: &Path) -> Vec<String> {
         no_onelibrary: false,
         companions: Vec::new(),
         already: Vec::new(),
+        keep: None,
         prepared: Vec::new(),
         settings: Vec::new(),
     };

@@ -946,6 +946,9 @@ pub fn read_record(id: u32, path: &Path, hashes: bool) -> Track {
     track.protected = matches!(track.format.as_str(), "m4a" | "m4b" | "m4p" | "mp4" | "aac")
         && booth_cli::audio::mp4::is_protected(path);
 
+    // From the header, for the list to show until an analysis measures it.
+    track.duration_secs = booth_cli::audio::decode::header_secs(path).unwrap_or_default();
+
     let metadata = booth_cli::tag::read_metadata(path).unwrap_or_default();
     if let Ok(stamp) = crate::said::Stamp::of(path) {
         let said = crate::said::Said::from_metadata(path, stamp, &metadata);
@@ -1922,6 +1925,14 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
                 crate::debug!("  carried: {}", path.display());
             }
             args.input = InputArgs { inputs: files, recursive: false };
+            // Asked to take off what something else put on this drive. The
+            // lists that go exist nowhere else that this program knows of, so
+            // a copy of them stays here.
+            if let (Some(root), None) = (&args.drive, &args.keep) {
+                if let Some(kept) = booth_cli::commands::keep_databases_of(root)? {
+                    crate::info!("the databases as they were are kept in {}", kept.display());
+                }
+            }
             // Whatever the players left on the drive, before the write takes
             // it away. Read when the drive turned up too, but a sync can start
             // before the next look at the mounted drives finds it, and a drive

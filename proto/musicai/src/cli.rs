@@ -675,6 +675,16 @@ pub struct ExportArgs {
     #[arg(skip)]
     pub already: Vec<(PathBuf, crate::export::pdb::Track)>,
 
+    /// What the caller put on this drive last time, when anything else on it is
+    /// to be kept. See [`crate::export::keep`].
+    ///
+    /// `None` makes the drive over: its databases describe this write and
+    /// nothing else. That is what a command-line export is for, `add` being the
+    /// command that keeps a drive. A caller that syncs a stick again and again
+    /// passes its record, empty for a stick it has never written.
+    #[arg(skip)]
+    pub keep: Option<Vec<crate::export::keep::Put>>,
+
     /// What the caller already knows about these files, by path.
     ///
     /// The exporter measures every file it prepares and, left alone, writes

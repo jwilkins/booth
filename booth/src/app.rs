@@ -36,6 +36,7 @@ mod tags;
 mod tasks;
 mod undo;
 mod update_tags;
+mod versions;
 
 /// What the log window is showing.
 ///
@@ -365,6 +366,8 @@ pub struct App {
     /// The track whose hot cues were last replaced with the ruleset's, the
     /// cues it had, and whether they were being kept as rekordbox's.
     replaced_cues: Option<(u32, Vec<crate::library::CueMark>, bool)>,
+    /// The earlier grids, cues and phrases of one track, open to go back to.
+    versions: Option<versions::VersionsSheet>,
     /// Models coming down, each batch on a thread of its own.
     fetching: Vec<Fetching>,
     /// Whether the Downloads window is open. It opens when a download starts
@@ -389,6 +392,15 @@ pub struct App {
     /// Settings may go over the ones the drive has of its own. Asked again for
     /// every write, so it is cleared by one.
     settings_over: bool,
+    /// What the stick said when the sync sheet was opened: what something else
+    /// put on it, and what this collection did that is no longer listed.
+    stick: Option<sync::Stick>,
+    /// Whether the next write takes off what something else put on the drive.
+    /// Said for one write, like `settings_over`.
+    others_off: bool,
+    /// The playlists of the write that is running, to go in the drive's record
+    /// once it reports what landed.
+    putting: Vec<booth_cli::cli::PlaylistSpec>,
     /// What the drive's record is to say about its My Settings once the write
     /// under way reports back, and not before. Recorded ahead, a write that
     /// failed would leave Booth's old file on the stick and a record naming
@@ -1056,6 +1068,8 @@ enum Pending {
     FitGrid(u32),
     /// Turn a grid kept beat by beat into a tempo and a downbeat.
     Flatten(u32),
+    /// Open the earlier grids, cues and phrases of a track.
+    OpenVersions(u32),
     /// Open a track's words for correcting by hand.
     EditWords(u32),
     /// Keep the words somebody typed.
@@ -1465,6 +1479,7 @@ impl App {
             _ => config.sort,
         };
         let workers = config.workers;
+        let seen = crate::versions::Seen::of(&library);
         let mut app = Self {
             library,
             config,
@@ -1513,6 +1528,7 @@ impl App {
             ruleset_form: None,
             ruleset_previews: Vec::new(),
             replaced_cues: None,
+            versions: None,
             fetching: Vec::new(),
             downloads_open: false,
             downloaded: Vec::new(),
@@ -1521,6 +1537,9 @@ impl App {
             my_settings: false,
             settings_taken: None,
             settings_over: false,
+            stick: None,
+            others_off: false,
+            putting: Vec::new(),
             settings_writing: None,
             words_expanded: false,
             decided_expanded: false,
@@ -1606,7 +1625,7 @@ impl App {
             tag_update_run: 0,
             watcher: crate::said::Watcher::new(),
             learned: None,
-            saver: crate::saving::Saver::new(library_path),
+            saver: crate::saving::Saver::new(library_path, seen),
             save_wanted: false,
         };
         app.load_review();
@@ -1657,6 +1676,7 @@ impl App {
         }
         #[cfg(feature = "screenshot")]
         if std::env::var_os("BOOTH_OPEN_SYNC").is_some() {
+            app.examine_drive();
             app.sheet = true;
             cc.egui_ctx.style_mut(|style| style.animation_time = 0.0);
         }
@@ -1792,6 +1812,26 @@ impl App {
                 // The demo's files are WAVs, which hold no tags, so what they
                 // would have said is made up here.
                 "update-tags" => app.show_tag_update(),
+                // Work done and saved a step at a time, as it would have been,
+                // and then an analysis that went over it.
+                "versions" => {
+                    if let Some(id) = app.library.tracks.first().map(|track| track.id) {
+                        app.save_now();
+                        app.fix_grid(id, GridFix::Nudge(crate::grid::SHOVE_MS), None);
+                        app.save_now();
+                        app.place_cue(id, 3, 90_000);
+                        app.save_now();
+                        if let Some(track) = app.library.get_mut(id) {
+                            track.bpm /= 2.0;
+                            track.cues.retain(|cue| cue.letter < 2);
+                            track.phrases.truncate(5);
+                        }
+                        app.save_now();
+                        app.selected = Some(id);
+                        app.rebuild();
+                        app.open_versions(id);
+                    }
+                }
                 // The inbox with something of each kind in it, at the spread
                 // of confidences a real batch comes back with: a picture of
                 // three matches at 99% is a picture of nothing to decide.
@@ -2315,7 +2355,20 @@ impl App {
     fn replan(&mut self) {
         let broken: Vec<u32> = self.drive_broken.iter().map(|(id, _)| *id).collect();
         self.plan = match self.library.drives.get(self.drive) {
-            Some(drive) => sync::plan_also_rewriting(&self.library, drive, &broken),
+            // A track whose files have gone from the stick is one to put on,
+            // whatever the record says, and is counted at its full size.
+            Some(drive) => match self
+                .stick
+                .as_ref()
+                .filter(|stick| stick.root == drive.path && !stick.absent.is_empty())
+            {
+                Some(stick) => {
+                    let mut drive = drive.clone();
+                    drive.written.retain(|w| !stick.absent.contains(&w.id));
+                    sync::plan_also_rewriting(&self.library, &drive, &broken)
+                }
+                None => sync::plan_also_rewriting(&self.library, drive, &broken),
+            },
             None => Plan::default(),
         };
     }
@@ -2337,10 +2390,34 @@ impl App {
         self.settled.clear();
         self.drive_now.clear();
         self.drive_broken.clear();
+        self.others_off = false;
+        self.stick = None;
         let Some(drive) = self.library.drives.get(self.drive).cloned() else { return };
         if drive.is_image || !drive.path.exists() {
             return;
         }
+
+        let stick = sync::stick(&self.library, &drive, self.config.onelibrary_key());
+        match &stick.others {
+            Ok(others) if !others.is_empty() => crate::info!(
+                "{} holds {} and {} this collection did not put there",
+                drive.label,
+                plural(others.playlists.len(), "playlist"),
+                plural(others.tracks, "track")
+            ),
+            Ok(_) => {}
+            Err(e) => crate::warn!("could not read what is on {}: {e}", drive.label),
+        }
+        for (ids, what) in [
+            (&stick.unlisted, "still on it and no longer listed"),
+            (&stick.absent, "no longer on it"),
+        ] {
+            if !ids.is_empty() {
+                crate::info!("{} put on {} {what}", plural(ids.len(), "track"), drive.label);
+            }
+        }
+        self.stick = Some(stick);
+        self.replan();
 
         let found = sync::on_the_drive(&drive.path, &drive, self.config.onelibrary_key());
         self.clashes = sync::conflicts(&self.library, &drive, &found);
@@ -5206,6 +5283,8 @@ impl App {
                     // the only thing the drive's database and the collection
                     // have in common — its ids are the drive's, not ours.
                     let Some(drive) = self.library.drives.get_mut(self.drive) else { continue };
+                    let putting = std::mem::take(&mut self.putting);
+                    drive.put = Some(booth_cli::export::keep::Put::from_write(&putting, &rows));
                     for (from, row) in rows {
                         // A row is a track's or one of its stems'. The drive's
                         // database does not tell them apart — a stem is a track
@@ -5993,6 +6072,11 @@ impl App {
         args.no_space_check = true;
         args.playlists = self.drive_playlists(&drive);
         args.companions = companions;
+        args.keep = match drive.is_image || std::mem::take(&mut self.others_off) {
+            true => None,
+            false => Some(sync::put_there(&self.library, &drive)),
+        };
+        self.putting.clone_from(&args.playlists);
         args.already = carry.already;
         args.onelibrary_key = self.config.onelibrary_key().map(str::to_string);
         // What the collection knows, so the exporter writes it rather than
@@ -6067,6 +6151,7 @@ impl App {
             key: booth_cli::rekordbox::onelibrary_key(self.config.onelibrary_key()),
         });
         self.start(Job::Sync { args: Box::new(args), files: carry.files, history });
+        self.stick = None;
         self.replan();
     }
 
@@ -6120,6 +6205,7 @@ impl App {
             bytes: 0,
             last_sync: None,
             settings: Vec::new(),
+            put: None,
         });
         self.drive = self.library.drives.len() - 1;
         self.replan();
@@ -7056,6 +7142,9 @@ impl App {
         if self.tag_update.is_some() {
             self.update_tags_sheet(ctx);
         }
+        if self.versions.is_some() {
+            self.versions_sheet(ctx);
+        }
         if self.performance {
             self.performance_window(ctx);
         }
@@ -7617,6 +7706,9 @@ impl App {
     /// screen in — so the answer matches what is actually in front of the eye
     /// rather than the order the fields happen to be declared in.
     fn close_top_sheet(&mut self) -> bool {
+        if self.versions.take().is_some() {
+            return true;
+        }
         if self.tag_update.take().is_some() {
             return true;
         }
@@ -8914,6 +9006,7 @@ impl App {
     fn header(&mut self, ui: &mut Ui, total: f32) -> rows::Widths {
         let widths = match self.view {
             View::Playlist => self.config.columns.widths_in_playlist(total),
+            View::Missing => self.config.columns.widths_in_missing(total),
             _ => self.config.columns.widths(total),
         };
         let sort = self.sort_in_view();
@@ -8921,6 +9014,15 @@ impl App {
 
         if head.resized {
             self.layout_moved = true;
+        }
+        if let Some((at, (column, width))) =
+            head.fit.and_then(|at| Some((at, widths.iter().nth(at)?)))
+        {
+            let listed = self.rows.iter().filter_map(|row| row.track(&self.library));
+            // Half the list at most, or one title with everything in it would
+            // push the columns after it down to nothing.
+            let wide = rows::fitting(ui, column, at == 0, listed).min(total / 2.0);
+            self.layout_moved |= self.config.columns.drag_edge(&widths, at, wide - width);
         }
         // One click with one answer, unlike a drag: written now rather than
         // when the pointer next comes up, because there is no stream of them.
@@ -9051,6 +9153,7 @@ impl App {
                     rows::Action::Identify => Pending::Identify(id),
                     // The whole selection when the row is in one, as a drag
                     // from it carries.
+                    rows::Action::Restore => Pending::OpenVersions(id),
                     rows::Action::UpdateTags => match self.marked.contains(&id) {
                         true if chosen.len() > 1 => Pending::UpdateTags(chosen.clone()),
                         _ => Pending::UpdateTags(vec![id]),
@@ -9393,6 +9496,11 @@ impl App {
             if offer(ui, rows::PRECISE_CUES, rows::Action::PreciseCue.about()) {
                 let again = ui.input(|i| i.modifiers.shift);
                 self.pending.push(Pending::PreciseCue(track.id, again));
+            }
+            // Not through `offer`: it reads no audio, so a missing file is no
+            // reason to refuse it.
+            if ui.button(rows::RESTORE).on_hover_text(rows::Action::Restore.about()).clicked() {
+                self.pending.push(Pending::OpenVersions(track.id));
             }
             // Its own entry rather than only a step inside the ones above,
             // because somebody who knows which record this is should be able
@@ -11119,6 +11227,7 @@ impl App {
                         touched = true;
                     }
                 }
+                Pending::OpenVersions(id) => self.open_versions(id),
                 Pending::ReplaceCues(id) => {
                     self.replace_hot_cues(id);
                     touched = true;
@@ -16668,6 +16777,62 @@ impl App {
         });
     }
 
+    /// Whether the stick gives a reason to write that the plan does not have.
+    fn stick_needs_writing(&self) -> bool {
+        let Some(stick) = &self.stick else { return false };
+        let others = !stick.others.as_ref().is_ok_and(|others| others.is_empty());
+        !stick.unlisted.is_empty() || (self.others_off && others)
+    }
+
+    /// What the stick holds that the plan does not cover: what something else
+    /// put there, which stays unless it is said not to, and what this
+    /// collection put there that the stick has stopped listing.
+    fn stick_lines(&self, ui: &mut Ui, others_off: &mut bool) {
+        let Some(stick) = &self.stick else { return };
+        if !stick.unlisted.is_empty() {
+            sheet_line(
+                ui,
+                "Put back",
+                &format!(
+                    "{} still on the drive but missing from its list",
+                    plural(stick.unlisted.len(), "track")
+                ),
+                "—",
+            );
+        }
+        match &stick.others {
+            Ok(others) if others.is_empty() => return,
+            Ok(others) => sheet_line(
+                ui,
+                if *others_off { "Take off" } else { "Keep" },
+                &others_text(others),
+                "—",
+            ),
+            Err(why) => {
+                ui.label(
+                    RichText::new(format!(
+                        "{} What is already on this drive can\u{2019}t be read, so it can\u{2019}t \
+                         be kept, and the write will stop before it starts. {why}",
+                        theme::CROSS
+                    ))
+                    .font(theme::mono(10.5))
+                    .color(theme::alert()),
+                );
+            }
+        }
+        let label = match &stick.others {
+            Ok(_) => "Take these off the drive",
+            Err(_) => "Write without keeping it",
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(74.0);
+            ui.checkbox(others_off, label).on_hover_text(
+                "Playlists from another computer or from rekordbox stay on the drive. Ticked, \
+                 this one write leaves only the playlists chosen here.",
+            );
+        });
+    }
+
     fn sync_sheet(&mut self, ctx: &egui::Context) {
         let Some(drive) = self.library.drives.get(self.drive).cloned() else {
             self.sheet = false;
@@ -16693,6 +16858,7 @@ impl App {
         // frame. Read back after the window closes, so one change redraws once.
         let mut with_stems = !drive.skip_stems;
         let mut over = self.settings_over;
+        let mut others_off = self.others_off;
         // Asked of the stick, as the write will ask it: whether a player has
         // saved its own settings there since is something only the stick
         // knows. Four files of under two hundred bytes, as cheap as the
@@ -16830,6 +16996,7 @@ impl App {
                         if self.plan.update.is_empty() { "—" } else { "analysis only" },
                     );
                     sheet_line(ui, "Remove", &self.names(&self.plan.remove), "—");
+                    self.stick_lines(ui, &mut others_off);
                     sheet_line(
                         ui,
                         "Stems",
@@ -16942,7 +17109,7 @@ impl App {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let verb = if worst == Level::Bad { "Write anyway" } else { "Write to drive" };
-                        let nothing = self.plan.is_empty();
+                        let nothing = self.plan.is_empty() && !self.stick_needs_writing();
                         if ui
                             .add_enabled(
                                 !nothing,
@@ -17023,6 +17190,7 @@ impl App {
         // sheet, so `self.sheet` is false after one and the answer is not put
         // back for the next write to find already given.
         self.settings_over = over && open && self.sheet;
+        self.others_off = others_off && open && self.sheet;
         if !open {
             self.sheet = false;
         }
@@ -18699,6 +18867,19 @@ fn settings_text(steps: &[sync::SettingsStep], have: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// The playlists something else put on a drive, a few by name.
+fn others_text(others: &booth_cli::export::keep::Others) -> String {
+    const NAMED: usize = 3;
+    let mut parts: Vec<String> =
+        others.playlists.iter().take(NAMED).map(|(name, n)| format!("{name} ({n})")).collect();
+    match others.playlists.len() {
+        0 => parts.push(plural(others.tracks, "track") + " in no playlist"),
+        n if n > NAMED => parts.push(format!("and {} more", plural(n - NAMED, "playlist"))),
+        _ => {}
+    }
+    parts.join(" · ") + ", not put on from here"
 }
 
 fn sheet_line(ui: &mut Ui, operation: &str, what: &str, size: &str) {
@@ -25712,6 +25893,50 @@ mod tests {
         }
 
         #[test]
+        fn double_clicking_a_boundary_makes_the_column_fit_its_longest_name() {
+            let mut app = app("fit");
+            for (n, title) in
+                ["Short", "A Rather Longer Title Than The Others Have"].iter().enumerate()
+            {
+                let id = app.library.add(std::path::Path::new(&format!("/music/{n}.flac")));
+                app.library.get_mut(id).unwrap().title = title.to_string();
+            }
+            app.rebuild();
+            app.config.columns = rows::Layout::default();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1400.0, 600.0))
+                // The default is a quarter of a second a frame, and two clicks
+                // that far apart are not a double one.
+                .with_step_dt(0.05)
+                .build_ui_state(|ui, app: &mut App| app.browser(ui), app);
+            harness.run();
+
+            let header = harness.get_by_label("columns").rect();
+            let widths = harness.state().config.columns.widths(header.width());
+            let title = widths.of(rows::Column::Title).unwrap();
+            let edge = header.left() + widths.of(rows::Column::Artist).unwrap() + title;
+            let edge = egui::pos2(edge, header.center().y);
+            harness.event(egui::Event::PointerMoved(edge));
+            harness.run();
+            for pressed in [true, false, true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos: edge,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                harness.step();
+            }
+            harness.run();
+
+            let app = harness.state();
+            let fitted = app.config.columns.widths(header.width()).of(rows::Column::Title).unwrap();
+            assert!(fitted < title - 20.0 && fitted > 200.0, "{title} became {fitted}");
+            assert!(app.layout_moved, "it would not be kept");
+            assert_eq!(app.sort, rows::Sort::default(), "it sorted the list as well");
+        }
+
+        #[test]
         fn the_header_menu_takes_a_column_away_and_puts_them_all_back() {
             // The way a column is got rid of and the way one is got back. Both
             // live on the header's right-click menu, so a menu that lists only
@@ -27382,6 +27607,100 @@ mod tests {
             harness.run();
             assert!(harness.state().settings_over);
             harness.get_by_label_contains("goes on over the drive's own, as asked: MYSETTING.DAT");
+        }
+
+        /// A stick another computer wrote, listing one track in "Warm up", and
+        /// this collection's record of having put `Mine` on it before that.
+        fn a_stick_another_computer_wrote(app: &mut App, name: &str) -> PathBuf {
+            use booth_cli::export::pdb::{Database, Playlist, Track as Row};
+            let stick = app.library_path().parent().unwrap().join(name);
+            let row = |id: u32, file: &str| Row {
+                id,
+                title: file.into(),
+                file_path: format!("/Contents/{file}.mp3"),
+                analyze_path: format!("/PIONEER/USBANLZ/{file}/ANLZ0000.DAT"),
+                ..Default::default()
+            };
+            for file in ["Theirs", "Mine"] {
+                for at in [row(1, file).file_path, row(1, file).analyze_path] {
+                    let at = stick.join(at.trim_start_matches('/'));
+                    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                    std::fs::write(at, b"x").unwrap();
+                }
+            }
+            let database = Database {
+                tracks: vec![row(1, "Theirs")],
+                playlists: vec![Playlist::new(1, "Warm up", vec![1])],
+                ..Default::default()
+            };
+            let at = stick.join(booth_cli::volume::LEGACY_DATABASE);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, database.to_bytes().unwrap()).unwrap();
+
+            let id = app.library.add(std::path::Path::new("/music/Mine.mp3"));
+            app.library.add_playlist("Peak", "").unwrap();
+            app.library.playlists.last_mut().unwrap().tracks.push(id);
+            app.library.drives.push(Drive {
+                label: name.into(),
+                path: stick.clone(),
+                playlists: vec!["Peak".into()],
+                written: vec![crate::library::Written {
+                    id,
+                    prep: sync::fingerprint(app.library.get(id).unwrap()),
+                    row: Some(row(1, "Mine")),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            app.drive = app.library.drives.len() - 1;
+            stick
+        }
+
+        #[test]
+        fn the_sync_sheet_says_what_another_computer_put_on_and_keeps_it_unless_told_not_to() {
+            let mut app = app("two-computers-sheet");
+            a_stick_another_computer_wrote(&mut app, "USB");
+            app.examine_drive();
+            app.sheet = true;
+            // The other computer's write left this one's track unlisted. There
+            // is nothing to copy, and there is still something to write.
+            assert!(app.plan.add.is_empty(), "{:?}", app.plan);
+            assert!(app.stick_needs_writing());
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 1_200.0))
+                .build_state(|ctx, app: &mut App| app.sync_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label_contains("1 track still on the drive but missing from its list");
+            harness.get_by_label_contains("Warm up (1), not put on from here");
+            assert!(!harness.state().others_off);
+            harness.get_by_label("Take these off the drive").click();
+            harness.run();
+            assert!(harness.state().others_off);
+        }
+
+        #[test]
+        fn a_track_whose_files_have_gone_from_the_stick_is_put_on_again() {
+            let mut app = app("two-computers-absent");
+            let stick = a_stick_another_computer_wrote(&mut app, "USB");
+            std::fs::remove_file(stick.join("Contents/Mine.mp3")).unwrap();
+            app.examine_drive();
+            let id = app.library.drives[app.drive].written[0].id;
+            assert_eq!(app.plan.add, [id]);
+        }
+
+        #[test]
+        fn a_stick_whose_list_cannot_be_read_says_so_on_the_sheet() {
+            let mut app = app("two-computers-unreadable");
+            let stick = a_stick_another_computer_wrote(&mut app, "USB");
+            std::fs::write(stick.join(booth_cli::volume::LEGACY_DATABASE), b"no").unwrap();
+            app.examine_drive();
+            app.sheet = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 1_200.0))
+                .build_state(|ctx, app: &mut App| app.sync_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label_contains("the write will stop before it starts");
         }
 
         #[test]

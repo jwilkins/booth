@@ -582,8 +582,8 @@ inspector.
 
 ## What the columns mean
 
-Artist, Title, BPM, Key, Energy, Genre, Stems, Location. **Click a heading to sort by
-it**; click again to reverse. Names start forwards, measurements start at the
+Artist, Title, Length, BPM, Key, Energy, Genre, Stems, Location. **Click a heading to
+sort by it**; click again to reverse. Names start forwards, measurements start at the
 loud end, and the choice is remembered between runs.
 
 **A playlist opens in its own order.** A set is put together in an order, so in
@@ -596,18 +596,26 @@ collection's sort is left as it was. The collection has no order of its own, so
 the **#** column is not laid out there.
 
 The header stays put when the list is scrolled, and it is where the columns are
-worked. **Drag a boundary between two headings** to make one wider and the one
-beside it narrower; the pair keeps its total, so nothing further along the row
-shuffles under the pointer. **Right-click the header** for which columns there
-are at all: every column is listed whether it is showing or not, so one turned
+worked. **Drag a boundary between two headings** to resize the column on its
+left. The room comes from the columns of names to its right (Artist, Title,
+Genre, Location), nearest first, and the numbers in between slide along at the
+width they had. **Double-click a boundary** to make the column as wide as the
+longest thing in it. **Right-click the header** for which columns there are at
+all: every column is listed whether it is showing or not, so one turned
 off can be turned back on, and **Reset to default** puts the whole lot back.
 The last column cannot be turned off — the menu to undo it lives on the header.
 
 Widths and which columns are on are remembered between runs, alongside the sort
-and the panel sizes. The list always fills the window: what is left over goes to
-the last column, and a window too narrow for the widths scales them all down
-rather than pushing one off the edge, because a column you cannot see is
-indistinguishable from one you turned off.
+and the panel sizes. The list always fills the window: the numbers keep their
+width, because half a tempo is a different tempo, and the names share what is
+left in proportion. When that would cut the names too short to tell apart,
+Stems is left out first, then Location, Genre, Energy, Length and Key, until the
+list is wider. The right-click menu marks those **(no room)**, so one that is
+waiting for space does not look like one you turned off. The Missing list always
+keeps Location.
+
+A length comes from the file's header until the track is analysed, which
+measures it. A few files do not say, and show a dash until then.
 
 A track with nothing in the column always sorts last, whichever way round — an
 ungridded track is not slower than every other track, and reversing a sort must
@@ -2283,8 +2291,8 @@ the stick, a file it will not open (FLAC on a nexus, 96 kHz on a nexus 2), and
 the analysis files it reads that are missing (a CDJ-3000 without the `.2EX` has
 no three-band waveform). It reads drives other programs wrote as well as Booth's
 — rekordbox's own exports are among what it was checked on — and repairs
-neither: for a drive Booth syncs, the next write rebuilds both databases from
-one description, which is the repair. `booth-cli audit /Volumes/USB` is the same
+neither: for a drive only this copy of Booth syncs, the next write rebuilds both
+databases from one description, which is the repair. `booth-cli audit /Volumes/USB` is the same
 from the terminal.
 
 **Include stems** puts each track's vocals, drums and melody on the drive with
@@ -2312,7 +2320,28 @@ analysis is now wrong, and they go on again with it. Anything that cannot be
 carried — a collection written before its rows were kept, a kit re-rendered to
 another format, a write that failed — is simply prepared afresh, which costs a
 decode and is always right. **Rewrite everything** drops the record entirely,
-for a drive something else has been at.
+for a drive something else has been at. What something else put there stays then
+too.
+
+**A stick from another computer keeps what is on it.** Each computer's
+collection knows only what it put on a stick itself. A sync used to make the
+stick's databases from that alone, so one more playlist added from a second
+computer took every other playlist off the player, with the music still there
+and nothing listing it. Now the stick's own databases are read first. Playlists
+and tracks this collection did not put there stay, whether another copy of Booth
+or rekordbox did, and the **Keep** line names them. A playlist of the same name
+in the same folder becomes one: this collection's order, then whatever else was
+in it. What this collection did put there is still its own to change or take
+off, except a track somebody else's playlist uses.
+
+**Take these off the drive** gives the old behaviour for one write. Either way, the databases as they were are copied to
+`~/.cache/booth/drive-databases/` first. A stick whose databases cannot be read
+is not written at all unless **Write without keeping it** is ticked, and one where a different song has
+the same artist folder and file name keeps the song it has.
+
+**Put back** counts tracks this collection put on that the stick still holds
+and no longer lists, which is what a sync from another computer used to leave.
+Writing lists them again without copying anything.
 
 The sheet lists what would happen, then the preflight — every check on it is a
 state that looks fine in a file browser and fails in a booth: 32-bit float

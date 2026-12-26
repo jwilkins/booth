@@ -496,7 +496,7 @@ pub fn flatten(track: &mut Track) -> bool {
 }
 
 /// Where the grid's first beat falls, however the grid is kept./// Where the grid's first beat falls, however the grid is kept.
-fn first_beat(track: &Track) -> u32 {
+pub fn first_beat(track: &Track) -> u32 {
     track
         .beat_ms
         .first()
