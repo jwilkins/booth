@@ -1042,7 +1042,9 @@ pub fn row(
             // The whole path from its beginning, which is the part that says
             // which drive or folder it came from.
             Column::Location => {
-                let color = if menu.gone { theme::alert() } else { theme::dim() };
+                // A stream has no file to have lost, so it is not in red.
+                let lost = menu.gone && !track.path.to_str().is_some_and(crate::missing::is_stream);
+                let color = if lost { theme::alert() } else { theme::dim() };
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     location_of(track),
                     theme::mono(10.0),

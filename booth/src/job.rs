@@ -727,6 +727,8 @@ fn write_file_tags(
 pub enum Looking {
     /// Missing tracks.
     Missing,
+    /// Streamed tracks: the same sheet, on its other list.
+    Streamed,
     /// Find missing files.
     Find,
 }

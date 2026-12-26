@@ -464,6 +464,8 @@ pub struct App {
     /// The tracks those files belong to, worked out when either changes
     /// rather than by the sidebar on every frame.
     gone_tracks: std::collections::HashSet<u32>,
+    /// How many tracks were only ever streams. Worked out with the above.
+    streamed: usize,
     /// Tracks on a drive that the collection has its own copy of, with that
     /// copy: see [`crate::missing::drive_copies`]. Worked out with the above.
     drive_copies: std::collections::HashMap<u32, u32>,
@@ -1352,6 +1354,10 @@ impl ImportSheet {
 /// for it so far, keyed by where each track was so a rebuilt queue keeps it.
 #[derive(Clone, Debug, Default)]
 struct MissingSheet {
+    /// Whether it is showing the tracks that were only ever streamed, rather
+    /// than the ones whose file has gone. Both are in `queue`, because a
+    /// search looks for both at once.
+    streamed: bool,
     queue: Vec<crate::missing::Missing>,
     found: std::collections::HashMap<String, crate::missing::Candidate>,
     offers: std::collections::HashMap<String, booth_cli::tag::stores::Offer>,
@@ -1360,6 +1366,15 @@ struct MissingSheet {
     /// How many audio files the last search looked through, once there has
     /// been one.
     searched: Option<usize>,
+}
+
+impl MissingSheet {
+    /// How many finds wait in each list: missing, then streamed.
+    fn finds_by_list(&self) -> (usize, usize) {
+        let found = self.queue.iter().filter(|m| self.found.contains_key(&m.was));
+        let (streamed, missing): (Vec<_>, Vec<_>) = found.partition(|m| m.streamed());
+        (missing.len(), streamed.len())
+    }
 }
 
 /// How many of the queue the iTunes Store is asked about at a time. Twenty a
@@ -1569,6 +1584,7 @@ impl App {
             gone_watch: None,
             gone: None,
             gone_tracks: std::collections::HashSet::new(),
+            streamed: 0,
             drive_copies: std::collections::HashMap::new(),
             drive_watch: None,
             kept_drives: std::collections::HashMap::new(),
@@ -1743,6 +1759,12 @@ impl App {
                     app.gone = Some(gone.cloned().collect());
                     app.view = View::Missing;
                     app.rebuild();
+                }
+                "missing" | "streamed" => {
+                    app.open_missing();
+                    if let Some(sheet) = &mut app.missing {
+                        sheet.streamed = which == *"streamed";
+                    }
                 }
                 "find" => {
                     app.open_find();
@@ -3461,6 +3483,7 @@ impl App {
         let mut companions = 0usize;
         let mut streaming = 0usize;
         let mut from_cloud = 0usize;
+        let mut cloud_lost = 0usize;
         let mut sampler = 0usize;
         // rekordbox id to its place among the wanted, for their playlists.
         let mut wanted_at: HashMap<String, usize> = HashMap::new();
@@ -3492,14 +3515,18 @@ impl App {
             match source {
                 Source::File => {}
                 Source::Streaming => {
-                    // No file, but a record somebody played: it waits in the
-                    // missing tracks to be found or bought.
+                    // No file, but a record somebody played: it waits to be
+                    // found or bought.
                     let wanted = crate::missing::Wanted::from_rekordbox(track);
+                    let cloud = wanted.in_cloud();
                     match self.library.wanted.iter().position(|w| w.same_as(&wanted)) {
                         Some(at) => wanted_at.insert(track.id.clone(), at),
                         None => {
                             self.library.wanted.push(wanted);
-                            streaming += 1;
+                            match cloud {
+                                true => cloud_lost += 1,
+                                false => streaming += 1,
+                            }
                             wanted_at.insert(track.id.clone(), self.library.wanted.len() - 1)
                         }
                     };
@@ -3564,10 +3591,17 @@ impl App {
             said.push_str(&format!(" · {missing} files not where rekordbox left them"));
         }
         if streaming > 0 {
-            crate::info!("rekordbox: {streaming} streaming entries wait in the missing tracks");
+            crate::info!("rekordbox: {streaming} streaming entries wait in the streamed tracks");
             said.push_str(&format!(
-                " · {} in Missing tracks to find or buy",
+                " · {} in Streamed tracks to find or buy",
                 plural(streaming, "streaming track")
+            ));
+        }
+        if cloud_lost > 0 {
+            crate::info!("rekordbox: {cloud_lost} cloud tracks wait in the missing tracks");
+            said.push_str(&format!(
+                " · {} in Missing tracks to find",
+                plural(cloud_lost, "cloud track")
             ));
         }
         if from_cloud > 0 {
@@ -3701,6 +3735,9 @@ impl App {
     /// Which tracks the missing files belong to. By path, so a track that has
     /// just been given another file is not still missing until the next look.
     ///
+    /// A track that was only ever streamed has no file to have lost, so it is
+    /// counted apart and is never one of these.
+    ///
     /// Works out [`App::drive_copies`] too, since a copy of a track that is
     /// here is not missing, and says whether those changed. Before the first
     /// look every file is taken as there, so the list does not open full of
@@ -3712,6 +3749,7 @@ impl App {
             });
         let changed = copies != self.drive_copies;
         self.drive_copies = copies;
+        self.streamed = crate::missing::streamed_count(&self.library);
         self.gone_tracks = match &self.gone {
             Some(gone) if !gone.is_empty() => self
                 .library
@@ -3719,6 +3757,7 @@ impl App {
                 .iter()
                 .filter(|track| track.parent.is_none() && gone.contains(&track.path))
                 .filter(|track| !self.drive_copies.contains_key(&track.id))
+                .filter(|track| !track.path.to_str().is_some_and(crate::missing::is_stream))
                 .map(|track| track.id)
                 .collect(),
             _ => Default::default(),
@@ -3750,7 +3789,12 @@ impl App {
         absent: &std::collections::HashSet<PathBuf>,
     ) {
         match wanted_by {
-            job::Looking::Missing => self.open_missing_on(|path| !absent.contains(path)),
+            job::Looking::Missing | job::Looking::Streamed => {
+                self.open_missing_on(|path| !absent.contains(path));
+                if let Some(sheet) = &mut self.missing {
+                    sheet.streamed = wanted_by == job::Looking::Streamed;
+                }
+            }
             job::Looking::Find => {
                 let here = crate::missing::Here::now();
                 let queue =
@@ -3851,14 +3895,32 @@ impl App {
     }
 
     /// The missing tracks: what to plug in, what was found, and where to buy
-    /// the rest.
+    /// the rest. The streamed ones are a list of their own in the same window,
+    /// since what is done about them is the same and nobody has lost them.
     fn missing_sheet(&mut self, ctx: &egui::Context) {
         let Some(mut sheet) = self.missing.clone() else { return };
         // Taken out of what is drawn and left in what is kept, so everything
         // below, the sure finds and the counts included, is about what can be
         // seen, and lowering the minimum brings the rest straight back.
-        let hidden = self.hidden_finds();
+        let every_find = sheet.found.len();
+        let waiting = |sheet: &MissingSheet| match sheet.streamed {
+            false => sheet.finds_by_list().0,
+            true => sheet.finds_by_list().1,
+        };
+        let before = waiting(&sheet);
         sheet.found.retain(|_, c| self.shows(crate::review::Kind::Relink, Some(c.confidence)));
+        let hidden = before - waiting(&sheet);
+        let tally = (!self.find_tally.found.is_empty()).then(|| self.find_tally.line(&sheet.found));
+        // The other list goes too, so that nothing below acts on a track that
+        // is not being shown. How many finds each has is said on its tab: one
+        // that turned up in the list not open would otherwise go unseen.
+        let finds = sheet.finds_by_list();
+        let streamed = sheet.queue.iter().filter(|m| m.streamed()).count();
+        let missing = sheet.queue.len() - streamed;
+        sheet.queue.retain(|m| m.streamed() == sheet.streamed);
+        let here: std::collections::HashSet<&String> = sheet.queue.iter().map(|m| &m.was).collect();
+        sheet.found.retain(|was, _| here.contains(was));
+        let mut show_streamed = sheet.streamed;
         crate::missing::finds_first(&mut sheet.queue, &sheet.found);
         let mut show_hidden = false;
         let mut minimum_moved = false;
@@ -3871,7 +3933,6 @@ impl App {
         let mut refresh = false;
 
         let drives = crate::missing::drives_wanted(&sheet.queue);
-        let tally = (!self.find_tally.found.is_empty()).then(|| self.find_tally.line(&sheet.found));
         let sure: Vec<(String, PathBuf)> = sheet
             .found
             .iter()
@@ -3886,7 +3947,11 @@ impl App {
             .take(STORE_BATCH)
             .collect();
 
-        choice::sheet(ctx, "missing", "Missing tracks")
+        let title = match sheet.streamed {
+            true => "Streamed tracks",
+            false => "Missing tracks",
+        };
+        choice::sheet(ctx, "missing", title)
             .open(&mut open)
             .resizable(true)
             .default_width(780.0)
@@ -3894,18 +3959,36 @@ impl App {
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
+                if streamed > 0 {
+                    let tab = |name: &str, tracks: usize, finds: usize| match finds {
+                        0 => format!("{name} ({tracks})"),
+                        n => format!("{name} ({tracks}, {n} found)"),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut show_streamed, false, tab("Missing", missing, finds.0))
+                            .on_hover_text("Tracks that had a file, and it is not there now.");
+                        ui.selectable_value(&mut show_streamed, true, tab("Streamed", streamed, finds.1))
+                            .on_hover_text("Tracks that were only ever streamed, so never had a file.");
+                    });
+                    ui.add_space(6.0);
+                }
                 if sheet.queue.is_empty() {
-                    ui.label(
-                        RichText::new("Every track in the collection has its file.")
-                            .color(theme::go()),
-                    );
+                    let none = match sheet.streamed {
+                        true => "No streamed tracks are waiting for a file.",
+                        false => "Every track that had a file still has it.",
+                    };
+                    ui.label(RichText::new(none).color(theme::go()));
                     return;
                 }
+                let what = match sheet.streamed {
+                    true => "only ever streamed, so there was never a file to lose",
+                    false => "with no file on this computer",
+                };
                 hint(
                     ui,
                     &format!(
-                        "{} with no file on this computer: those with a find first, surest \
-                         first, then the best rated and most played.",
+                        "{} {what}: those with a find first, surest first, then the best rated \
+                         and most played.",
                         plural(sheet.queue.len(), "track")
                     ),
                 );
@@ -3977,7 +4060,7 @@ impl App {
                         &format!(
                             "The last search looked through {} and found {}.",
                             plural(looked_at, "audio file"),
-                            plural(sheet.found.len() + hidden, "candidate")
+                            plural(every_find, "candidate")
                         ),
                     );
                 }
@@ -3995,7 +4078,7 @@ impl App {
                         hint(
                             ui,
                             &format!(
-                                "And {} more. Bring some of these back and the next come up.",
+                                "And {} more. Find files for some of these and the next come up.",
                                 sheet.queue.len() - MISSING_ROWS
                             ),
                         );
@@ -4007,6 +4090,9 @@ impl App {
             self.missing = None;
             return;
         }
+        if let Some(kept) = &mut self.missing {
+            kept.streamed = show_streamed;
+        }
         if show_hidden {
             self.set_minimum(crate::review::Kind::Relink, None);
         } else if minimum_moved {
@@ -4015,13 +4101,19 @@ impl App {
             }
         }
         if refresh {
-            self.look_for_files(job::Looking::Missing);
+            self.look_for_files(match show_streamed {
+                true => job::Looking::Streamed,
+                false => job::Looking::Missing,
+            });
         }
         if search {
             let here = crate::missing::Here::now();
             let roots = crate::missing::search_roots(&here, &self.config.library_path);
             crate::info!("searching {} folders for missing tracks", roots.len());
-            self.start(Job::SearchMissing { queue: sheet.queue.clone(), roots });
+            // Both lists, whichever is open: a file is weighed against every
+            // track it could be, and the disk is walked once.
+            let queue = self.missing.as_ref().map(|kept| kept.queue.clone()).unwrap_or_default();
+            self.start(Job::SearchMissing { queue, roots });
         }
         if !look_up.is_empty() {
             self.start(Job::StoreLookup { wanted: look_up, country: storefront() });
@@ -7849,7 +7941,10 @@ fn missing_row(
         // a find in the same folder under a new name are different answers,
         // and only the path says which this is.
         let was = Path::new(&entry.was);
-        let mut shown = vec![choice::Line::now("", "").path("file", was).context("not there now")];
+        let mut shown = vec![match entry.streamed() {
+            true => choice::Line::now("", "").same("stream", entry.was.clone()),
+            false => choice::Line::now("", "").path("file", was).context("not there now"),
+        }];
         if let Some(found) = sheet.found.get(&entry.was) {
             shown.push(found_line(was, found).enabled(idle));
         }
@@ -8496,6 +8591,31 @@ impl App {
             "Tracks whose file is not where the collection says: moved, deleted, or on a \
              drive that is not plugged in.",
         );
+        // Only for somebody who has any: most collections are files.
+        if self.streamed > 0 {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new("Streamed").color(theme::text()))
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(
+                        "Tracks that were only ever streamed, from Beatport, TIDAL and the like. \
+                         There was never a file, so they are not missing.",
+                    )
+                    .clicked()
+                {
+                    self.look_for_files(job::Looking::Streamed);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(self.streamed.to_string())
+                            .font(theme::mono(theme::SMALL))
+                            .color(theme::dim()),
+                    );
+                });
+            });
+        }
         self.review_row_in_sidebar(ui);
 
         // Offered when there is either something to show or something to look
@@ -10745,11 +10865,14 @@ impl App {
             let fact = self.probe.fact(&track.path, &self.config);
             if fact.is_some_and(|fact| !fact.exists) {
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("{} the file is not where it was", theme::WARN))
-                        .color(theme::alert())
-                        .size(theme::SMALL),
-                );
+                let (said, color) = match track.path.to_str().is_some_and(crate::missing::is_stream)
+                {
+                    true => ("only ever streamed, so there is no file".to_string(), theme::dim()),
+                    false => {
+                        (format!("{} the file is not where it was", theme::WARN), theme::alert())
+                    }
+                };
+                ui.label(RichText::new(said).color(color).size(theme::SMALL));
                 if ui
                     .button("Remove from collection")
                     .on_hover_text("Take it out of the collection and out of every playlist. The file is not touched.")
@@ -19917,7 +20040,7 @@ mod tests {
             });
             let paths: Vec<_> = app.library.tracks.iter().map(|t| t.path.clone()).collect();
             assert_eq!(paths, [PathBuf::from("/music/a.flac")], "{said}");
-            assert!(said.contains("1 streaming track in Missing tracks"), "{said}");
+            assert!(said.contains("1 streaming track in Streamed tracks"), "{said}");
             assert_eq!(app.library.wanted.len(), 1, "the stream waits to be found or bought");
             assert_eq!(app.library.wanted[0].service, "Beatport");
             assert!(app.library.playlists.is_empty(), "playlists were not asked for");
@@ -19961,6 +20084,9 @@ mod tests {
             let paths: Vec<_> = app.library.tracks.iter().map(|t| t.path.clone()).collect();
             assert_eq!(paths, [original], "{said}");
             assert!(said.contains("1 cloud track from where rekordbox uploaded them"), "{said}");
+            assert!(said.contains("1 cloud track in Missing tracks"), "{said}");
+            app.rebuild();
+            assert_eq!(app.streamed, 0, "an upload was a file, and is not a stream");
             assert_eq!(app.library.wanted.len(), 1);
             assert!(app.library.wanted[0].original.ends_with("Gone.wav"));
             assert_eq!(app.library.wanted[0].bytes, 10);
@@ -20074,6 +20200,55 @@ mod tests {
         }
 
         #[test]
+        fn a_track_that_was_only_ever_streamed_is_counted_apart_from_the_missing_ones() {
+            let mut app = app("streamed-apart");
+            let gone = app.library.add(Path::new("/Volumes/polyclef02/Sirens.flac"));
+            // A track, as an import made one of it before streams were told
+            // apart, and one waiting as every import since has left it.
+            app.library.add(Path::new("tidal:tracks:71866290"));
+            app.library.wanted.push(crate::missing::Wanted {
+                title: "Bar A Thym".into(),
+                was: "/v4/catalog/tracks/1/".into(),
+                ..Default::default()
+            });
+            app.take_gone(files_of(&app.library.tracks).cloned().collect());
+            app.view = View::Missing;
+            app.rebuild();
+            assert_eq!(app.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [gone]);
+            assert_eq!(app.streamed, 2);
+
+            let mut harness = Harness::new_ui_state(|ui, app: &mut App| app.sidebar(ui), app);
+            harness.run();
+            harness.get_by_label("Streamed").click();
+            harness.run();
+            let app = harness.state_mut();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while app.missing.is_none() && std::time::Instant::now() < until {
+                app.collect();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let sheet = app.missing.as_ref().expect("the streamed tracks open");
+            assert!(sheet.streamed, "it opened on the missing files");
+            assert_eq!(sheet.queue.iter().filter(|m| m.streamed()).count(), 2);
+        }
+
+        #[test]
+        fn a_search_that_finds_only_a_streamed_track_opens_on_the_streamed_ones() {
+            let (mut app, dir, _, mut finds) = found_twice("find-streamed");
+            app.library.wanted.push(crate::missing::Wanted {
+                title: "Bar A Thym".into(),
+                was: "/v4/catalog/tracks/1/".into(),
+                ..Default::default()
+            });
+            let mut find = finds.remove(1);
+            find.0 = "/v4/catalog/tracks/1/".into();
+            find.1.gap = crate::missing::Gap::Wanted(0);
+            app.found_in(&dir, vec![find], Vec::new(), 3);
+            assert!(app.missing.as_ref().unwrap().streamed);
+            assert_eq!(app.missing.as_ref().unwrap().finds_by_list(), (0, 1));
+        }
+
+        #[test]
         fn a_drives_copy_of_a_track_in_the_collection_is_neither_listed_nor_missing() {
             let mut app = app("drive-copies");
             let own = app.library.add(Path::new("/music/Sirens.flac"));
@@ -20125,6 +20300,8 @@ mod tests {
             std::fs::write(&there, b"the file").unwrap();
             app.library.add(&there);
             app.library.add(Path::new("/Volumes/a/b.flac"));
+            let stream = app.library.add(Path::new("tidal:tracks:71866290"));
+            app.library.get_mut(stream).unwrap().title = "Streamed".into();
             for slot in &mut app.config.columns.columns {
                 slot.shown |= slot.column == rows::Column::Location;
                 if slot.column == rows::Column::Location {
@@ -20146,6 +20323,7 @@ mod tests {
             };
             assert_eq!(colours("/Volumes/a/b.flac"), [theme::alert()]);
             assert_eq!(colours(&there), [theme::dim()]);
+            assert_eq!(colours("tidal:tracks:71866290"), [theme::dim()], "a stream is not lost");
         }
 
         #[test]
@@ -20168,7 +20346,6 @@ mod tests {
             std::fs::write(&found, b"the file").unwrap();
             let sheet = app.missing.as_mut().unwrap();
             assert_eq!(sheet.queue.len(), 2);
-            assert_eq!(sheet.queue[0].title, "Sirens", "five stars first");
             sheet.found.insert(
                 "/Volumes/polyclef02/music/Sirens.flac".into(),
                 crate::missing::Candidate {
@@ -20186,10 +20363,21 @@ mod tests {
                 .build_state(|ctx, app: &mut App| app.missing_sheet(ctx), app);
             harness.run();
             harness.get_by_label("Plug in polyclef02, which has 1 track of these.");
+            assert!(
+                harness.query_by_label_contains("Streamed from Beatport").is_none(),
+                "a stream is listed among the missing files"
+            );
+            harness.get_by_label("Streamed (1)").click();
+            harness.run();
+            harness.run();
             harness.get_by_label_contains("Streamed from Beatport");
             harness.get_by_label_contains("Look up 1 in the iTunes Store");
             assert!(!harness.query_all_by_label("Beatport").collect::<Vec<_>>().is_empty());
+            harness.get_by_label("Use the sure finds (0)");
 
+            harness.get_by_label("Missing (1, 1 found)").click();
+            harness.run();
+            harness.run();
             harness.get_by_label("Use the sure finds (1)").click();
             harness.run();
             assert_eq!(harness.state().library.get(gone).unwrap().path, found);
