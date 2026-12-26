@@ -130,19 +130,98 @@ const PREP_HEIGHT_AT_FIRST: f32 = wave::HEIGHT
 /// shorter than its own contents just clips them.
 const DOCK_HEIGHT: f32 = 24.0 + 4.0 + 16.0;
 
-/// How wide the dock has to be to say everything on one line. Under this the
-/// drive has a line of its own, rather than its buttons sitting under Sync.
-///
-/// Measured off the picture: the line runs to 1,150 with a drive that is not
-/// plugged in, which is the longest thing it says.
+/// How wide the dock has to be to say everything on one line while no drive is
+/// set up. With one, what it has to say is measured: see [`DriveLine`].
 const DOCK_ONE_LINE: f32 = 1_180.0;
 
-/// How short the dock can be made at a width: its rows, and a line of log.
-fn dock_height(width: f32) -> f32 {
-    match width < DOCK_ONE_LINE {
-        true => DOCK_HEIGHT + 24.0,
-        false => DOCK_HEIGHT,
+/// The dock's own buttons, Settings to Missing files and the rule after them.
+///
+/// Measured off the picture: they run to 456. The rest is for the clock and
+/// meter that Record set turns into, which are some 40 wider than it is.
+const DOCK_BUTTONS: f32 = 500.0;
+
+/// The least of a drive's name worth showing before what a sync would do is
+/// cut short instead.
+const DRIVE_NAME_LEAST: f32 = 90.0;
+
+/// The least of what a sync would do worth showing beside the drive. With
+/// less than this it goes on a line of its own.
+const DELTA_LEAST: f32 = 120.0;
+
+/// How tall the dock's shortest is: its rows, and a line of log.
+fn dock_height(one_line: bool) -> f32 {
+    match one_line {
+        true => DOCK_HEIGHT,
+        false => DOCK_HEIGHT + 24.0,
     }
+}
+
+const PLAYLISTS_MENU: &str = "Playlists on this drive \u{25be}";
+const SWITCH_MENU: &str = "Switch drive \u{25be}";
+const NOT_PLUGGED_IN: &str = "not plugged in";
+
+/// How wide each part of the drive's line is.
+///
+/// Measured rather than a number, because half of it is as long as there is
+/// work to do: "up to date" and "3 to add · 66 changed · 114 stems · settings"
+/// differ by more than the line has to spare, and a width that was measured
+/// with the first drew the second over the menus beside it.
+struct DriveLine {
+    /// The drive, its playlists and how many tracks.
+    name: f32,
+    /// "not plugged in", and the space before it.
+    absent: f32,
+    /// What a sync would do.
+    delta: f32,
+    /// What is never cut: the heading, both menus, Sync, and the spaces.
+    fixed: f32,
+}
+
+impl DriveLine {
+    fn measure(ctx: &egui::Context, name: &str, delta: &str) -> Self {
+        let style = ctx.style();
+        let gap = style.spacing.item_spacing.x;
+        let body = egui::TextStyle::Body.resolve(&style);
+        let button = egui::TextStyle::Button.resolve(&style);
+        let wide = |text: &str, font: egui::FontId| {
+            // Rounded up, since a label a fraction of a point short of its
+            // text cuts it.
+            ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, theme::text()).size().x)
+                .ceil()
+        };
+        let pressed = |text: &str, font| wide(text, font) + 2.0 * style.spacing.button_padding.x;
+        let sized = |size| egui::FontId::new(size, body.family.clone());
+        Self {
+            name: wide(name, body.clone()),
+            absent: wide(NOT_PLUGGED_IN, body.clone()) + gap,
+            delta: wide(delta, theme::mono(11.5)),
+            fixed: wide(&theme::label_text("Drives"), sized(theme::LABEL))
+                + pressed(PLAYLISTS_MENU, button.clone())
+                + pressed(SWITCH_MENU, button.clone())
+                + pressed(&theme::label_text("Sync"), sized(11.0))
+                + 5.0 * gap
+                // The outlines of three buttons, and points lost to rounding.
+                + 8.0,
+        }
+    }
+
+    /// All of it, whether or not the drive is plugged in, so that plugging one
+    /// in does not move the line.
+    fn whole(&self) -> f32 {
+        self.fixed + self.name + self.absent + self.delta
+    }
+}
+
+/// What the dock calls a drive: its name, what it carries and how much.
+fn drive_summary(drive: &crate::library::Drive) -> String {
+    let mark = if drive.is_image { "▢" } else { "▣" };
+    let carries = drive.playlist_names();
+    let what = match carries.len() {
+        0 => "no playlists".to_string(),
+        1 => carries[0].clone(),
+        n => format!("{n} playlists"),
+    };
+    format!("{mark} {} — {what} · {}", drive.label, plural(drive.written.len(), "track"))
 }
 
 /// What the last look at one drive found.
@@ -7368,7 +7447,10 @@ impl App {
         // that is the only time a new size is worth keeping.
         let dragging = ctx.input(|i| i.pointer.any_down());
         if !self.is_out(Pane::Drives) {
-            let shortest = dock_height(ctx.content_rect().width());
+            let shortest = dock_height(self.dock_in_one_line(
+                ctx,
+                ctx.content_rect().width() - bar_frame().total_margin().sum().x,
+            ));
             let dock = egui::TopBottomPanel::bottom("dock")
                 .frame(bar_frame())
                 .resizable(true)
@@ -12661,9 +12743,28 @@ impl App {
         self.start(Job::Retag(waiting));
     }
 
+    /// Whether the dock's buttons and the drive fit beside each other.
+    fn dock_in_one_line(&self, ctx: &egui::Context, width: f32) -> bool {
+        width
+            >= match self.library.drives.get(self.drive) {
+                None => DOCK_ONE_LINE,
+                Some(drive) => {
+                    DOCK_BUTTONS
+                        + DriveLine::measure(ctx, &drive_summary(drive), &self.plan.delta()).whole()
+                }
+            }
+    }
+
     fn dock(&mut self, ui: &mut Ui) {
-        let one_line = ui.available_width() >= DOCK_ONE_LINE;
-        ui.horizontal(|ui| {
+        let one_line = self.dock_in_one_line(ui.ctx(), ui.available_width());
+        // Wrapped when the drive has its own line, because buttons that run off
+        // a narrow window widen everything under them past its edge as well.
+        let row = match one_line {
+            true => egui::Layout::left_to_right(egui::Align::Center),
+            false => egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+        };
+        let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, row, |ui| {
             if ui
                 .add(
                     egui::Button::new(
@@ -12706,7 +12807,19 @@ impl App {
             }
         });
         if !one_line {
-            ui.horizontal(|ui| self.drive_controls(ui));
+            // Only the dock in a window of its own gets this narrow: the main
+            // window stops at 900.
+            let cramped = self.library.drives.get(self.drive).is_some_and(|drive| {
+                let line = DriveLine::measure(ui.ctx(), &drive_summary(drive), &self.plan.delta());
+                let least = line.name.min(DRIVE_NAME_LEAST) + line.delta.min(DELTA_LEAST);
+                ui.available_width() < line.fixed + line.absent + least
+            });
+            if cramped {
+                ui.horizontal_wrapped(|ui| self.drive_choices(ui, f32::INFINITY));
+                ui.horizontal(|ui| self.sync_controls(ui));
+            } else {
+                ui.horizontal(|ui| self.drive_controls(ui));
+            }
         }
 
         self.log_panel(ui);
@@ -12714,6 +12827,27 @@ impl App {
 
     /// The drive in use, what goes on it, and the way to write it.
     fn drive_controls(&mut self, ui: &mut Ui) {
+        // The name gives way first, then what a sync would do: the name is
+        // the one of the two that is also said elsewhere. Neither is ever
+        // drawn over the menus between them.
+        let for_name = match self.library.drives.get(self.drive) {
+            None => f32::INFINITY,
+            Some(drive) => {
+                let line = DriveLine::measure(ui.ctx(), &drive_summary(drive), &self.plan.delta());
+                let absent = if plugged_in(drive) { 0.0 } else { line.absent };
+                let left = ui.available_width() - line.fixed - absent - line.delta;
+                match left >= line.name {
+                    true => f32::INFINITY,
+                    false => left.max(DRIVE_NAME_LEAST),
+                }
+            }
+        };
+        self.drive_choices(ui, for_name);
+        self.sync_controls(ui);
+    }
+
+    /// The drive in use, cut to `for_name` wide, and the menus that change it.
+    fn drive_choices(&mut self, ui: &mut Ui, for_name: f32) {
         ui.label(
             RichText::new(theme::label_text("Drives"))
                 .size(theme::LABEL)
@@ -12746,35 +12880,41 @@ impl App {
                 // drive that went home in a bag stays on screen as the
                 // thing sync is about to write to.
                 let here = plugged_in(&drive);
-                let mark = if drive.is_image { "▢" } else { "▣" };
                 let carries = drive.playlist_names();
-                let what = match carries.len() {
-                    0 => "no playlists".to_string(),
-                    1 => carries[0].clone(),
-                    n => format!("{n} playlists"),
+                let name = drive_summary(&drive);
+                let shown = RichText::new(&name).color(match here {
+                    true => theme::text(),
+                    false => theme::dim(),
+                });
+                let label = match for_name.is_finite() {
+                    true => {
+                        ui.scope(|ui| {
+                            ui.set_max_width(for_name);
+                            // Its own hover would come up over the one below,
+                            // which says the same and where the drive is.
+                            ui.add(
+                                egui::Label::new(shown).truncate().show_tooltip_when_elided(false),
+                            )
+                        })
+                        .inner
+                    }
+                    false => ui.label(shown),
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "{mark} {} — {what} · {}",
-                        drive.label,
-                        plural(drive.written.len(), "track")
-                    ))
-                    .color(match here {
-                        true => theme::text(),
-                        false => theme::dim(),
-                    }),
-                )
-                .on_hover_text(match here {
-                    true => drive.path.display().to_string(),
-                    false => format!("{} is not there", drive.path.display()),
+                label.on_hover_text(match here {
+                    true => format!("{name}\n{}", drive.path.display()),
+                    false => format!("{name}\n{} is not there", drive.path.display()),
                 });
                 if !here {
-                    ui.label(RichText::new("not plugged in").color(theme::amber()));
+                    // Whole, or it is folded in the middle where the line wraps.
+                    ui.add(
+                        egui::Label::new(RichText::new(NOT_PLUGGED_IN).color(theme::amber()))
+                            .extend(),
+                    );
                 }
                 // Which playlists go on the stick is the decision the dock
                 // exists for, so it is a menu here rather than a setting
                 // somewhere else.
-                ui.menu_button("Playlists on this drive \u{25be}", |ui| {
+                ui.menu_button(PLAYLISTS_MENU, |ui| {
                         ui.set_min_width(190.0);
                         if self.library.playlists.is_empty() {
                             ui.label(RichText::new("no playlists yet").color(theme::dim()));
@@ -12814,7 +12954,7 @@ impl App {
                 // held more than one, so the first drive set up was the
                 // last: no way to add a second, no way to reach it, and
                 // nothing saying the one on screen was in a drawer.
-                ui.menu_button("Switch drive \u{25be}", |ui| {
+                ui.menu_button(SWITCH_MENU, |ui| {
                         ui.set_min_width(240.0);
                         for (at, other) in self.library.drives.iter().enumerate() {
                             let there = plugged_in(other);
@@ -12899,52 +13039,59 @@ impl App {
                     })
 .response
 .on_hover_text("Switch between the drives set up here, add another, or hand an image to the emulator.");
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Open whenever there is a drive and nothing running,
-                    // even with nothing to write. What the sheet is for is
-                    // deciding whether to write, and "up to date" is a
-                    // claim about the drive worth being able to look at —
-                    // and to disagree with, since the way to make the next
-                    // write a full one is in there. A drive that believed
-                    // itself finished was a drive with no way in at all.
-                    let empty = self.plan.is_empty();
-                    if ui
-                        .add_enabled(
-                            !self.running(),
-                            egui::Button::new(
-                                RichText::new(theme::label_text("Sync"))
-                                    .size(11.0)
-                                    .color(match empty {
-                                        true => theme::text(),
-                                        false => theme::booth(),
-                                    })
-                                    .strong(),
-                            )
-                            // Quiet when there is nothing to write, so the
-                            // button being there is not itself a summons.
-                            .fill(match empty {
-                                true => theme::booth_2(),
-                                false => theme::amber(),
-                            }),
-                        )
-                        .on_hover_text(match empty {
-                            true => "Look at what this drive is holding, or write it again",
-                            false => "What would go on, and whether it can",
-                        })
-                        .clicked()
-                    {
-                        self.examine_drive();
-                        self.sheet = true;
-                    }
-                    ui.label(
-                        RichText::new(self.plan.delta())
-                            .font(theme::mono(11.5))
-                            .color(theme::amber()),
-                    );
-                });
             }
         }
+    }
+
+    /// What a sync would do, and the button that opens it, at the right.
+    fn sync_controls(&mut self, ui: &mut Ui) {
+        if self.library.drives.get(self.drive).is_none() {
+            return;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Open whenever there is a drive and nothing running,
+            // even with nothing to write. What the sheet is for is
+            // deciding whether to write, and "up to date" is a
+            // claim about the drive worth being able to look at —
+            // and to disagree with, since the way to make the next
+            // write a full one is in there. A drive that believed
+            // itself finished was a drive with no way in at all.
+            let empty = self.plan.is_empty();
+            if ui
+                .add_enabled(
+                    !self.running(),
+                    egui::Button::new(
+                        RichText::new(theme::label_text("Sync"))
+                            .size(11.0)
+                            .color(match empty {
+                                true => theme::text(),
+                                false => theme::booth(),
+                            })
+                            .strong(),
+                    )
+                    // Quiet when there is nothing to write, so the
+                    // button being there is not itself a summons.
+                    .fill(match empty {
+                        true => theme::booth_2(),
+                        false => theme::amber(),
+                    }),
+                )
+                .on_hover_text(match empty {
+                    true => "Look at what this drive is holding, or write it again",
+                    false => "What would go on, and whether it can",
+                })
+                .clicked()
+            {
+                self.examine_drive();
+                self.sheet = true;
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.plan.delta()).font(theme::mono(11.5)).color(theme::amber()),
+                )
+                .truncate(),
+            );
+        });
     }
 
     /// The button that opens the log's own window, on the dock's top row.
@@ -28782,6 +28929,52 @@ mod tests {
             let ctx = egui::Context::default();
             harness.state_mut().apply_pending(&ctx);
             assert_eq!(harness.state().drive, 1, "picking a drive did not switch to it");
+        }
+
+        /// The dock with a drive that has `work` waiting, at a width.
+        fn dock_with_work(name: &str, width: f32) -> Harness<'static, App> {
+            let mut app = a_drive_up_to_date(name);
+            app.library.drives[0].label = "SANDISK 128".into();
+            app.plan.add = (0..3).collect();
+            app.plan.relabel = (0..66).map(|n| (n, String::new())).collect();
+            app.plan.remove = (0..12).collect();
+            app.plan.new_stems = (0..114).map(|n| (n, Default::default())).collect();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(width, 200.0))
+                .build_ui_state(|ui, app: &mut App| app.dock(ui), app);
+            harness.run();
+            harness
+        }
+
+        #[test]
+        fn what_a_sync_would_do_is_never_drawn_over_the_menus() {
+            for width in (300..=2_000).step_by(20) {
+                let width = width as f32;
+                let harness = dock_with_work("overlap", width);
+                // Whole labels, because the log under them is every test's and
+                // may hold a line about a drive as well.
+                let app = harness.state();
+                let (name, delta) = (drive_summary(&app.library.drives[0]), app.plan.delta());
+                let drive = harness.get_by_label(name.as_str()).rect();
+                let absent = harness.get_by_label(NOT_PLUGGED_IN).rect();
+                let lists = harness.get_by_label(PLAYLISTS_MENU).rect();
+                let switch = harness.get_by_label(SWITCH_MENU).rect();
+                let delta = harness.get_by_label(delta.as_str()).rect();
+                let sync = harness.get_by_label(theme::label_text("Sync").as_str()).rect();
+                let missing = theme::label_text("Missing files \u{25be}");
+                let missing = harness.get_by_label(missing.as_str()).rect();
+
+                let parts = [drive, absent, lists, switch, delta, sync];
+                for (at, one) in parts.iter().enumerate() {
+                    assert!(one.right() <= width, "{at} runs off the edge at {width}: {parts:?}");
+                    for other in &parts[at + 1..] {
+                        let over = one.shrink(0.5).intersects(other.shrink(0.5));
+                        assert!(!over, "{one:?} is over {other:?} at {width}");
+                    }
+                    let over = one.shrink(0.5).intersects(missing);
+                    assert!(!over, "{one:?} is over the dock's buttons at {width}");
+                }
+            }
         }
 
         #[test]
