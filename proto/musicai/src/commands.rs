@@ -309,6 +309,25 @@ fn is_ours(ours: &[Put], file_path: &str) -> bool {
     ours.iter().flat_map(|put| &put.files).any(|file| file.eq_ignore_ascii_case(file_path))
 }
 
+/// Whether the file already on the drive under this one's name is this one.
+///
+/// By the audio and not by what it is called. A title is somebody's opinion
+/// and changes, so one that differs is not another song and one that agrees is
+/// not the same one. It is only gone by where the audio cannot be read.
+fn same_song(
+    args: &ExportArgs,
+    prepared: &Prepared,
+    from: &Path,
+    there: &crate::rekordbox::pdb::Track,
+) -> bool {
+    let titles = || prepared.track.as_ref().is_some_and(|track| track.title == there.title);
+    let Some(root) = &args.drive else { return titles() };
+    let at = root.join(there.file_path.trim_start_matches('/'));
+    // Listed and not there: nothing would be copied over.
+    !at.exists()
+        || crate::recording::compare(from, &at).map_or_else(|_| titles(), |same| same.is_some())
+}
+
 /// Build a drive: the audio, the analysis files, and the database that indexes
 /// them.
 /// Returns the drive's rows and the files they were made from, so that a
@@ -428,7 +447,10 @@ pub fn export(
                         // Another song somebody else put there, whose name
                         // happens to be the same. Copying this one over it
                         // would leave their playlists playing it.
-                        Some(row) if row.title != track.title && !is_ours(ours, &row.file_path) => {
+                        Some(row)
+                            if !is_ours(ours, &row.file_path)
+                                && !same_song(args, &prepared, path, row) =>
+                        {
                             failures.push((
                                 path.clone(),
                                 anyhow::anyhow!(
@@ -1676,13 +1698,22 @@ fn prepare(
         Some((bytes, _)) => bytes.len() as u32,
         None => std::fs::metadata(path).map(|m| m.len() as u32).unwrap_or(0),
     };
+    // Only for the record itself: a stem is looked up under its parent, whose
+    // title would make four rows of one name. The folder above stays the one
+    // the tags give, so that a corrected artist is a changed row and not a
+    // second copy of the audio somewhere else on the drive.
+    let named = supplied.filter(|_| parent.is_none());
+    let said = |of: fn(&crate::export::Prep) -> &String| {
+        named.map(of).filter(|name| !name.is_empty()).cloned()
+    };
     let track = pdb::Track {
         id,
-        title: metadata.title.clone().unwrap_or_else(|| stem_of(filename)),
-        artist,
-        album: metadata
-            .album
-            .clone()
+        title: said(|prep| &prep.title)
+            .or_else(|| metadata.title.clone())
+            .unwrap_or_else(|| stem_of(filename)),
+        artist: said(|prep| &prep.artist).unwrap_or(artist),
+        album: said(|prep| &prep.album)
+            .or_else(|| metadata.album.clone())
             .or_else(|| parent_tags.as_ref().and_then(|tags| tags.album.clone()))
             .unwrap_or_default(),
         key: key.clone(),
@@ -1715,12 +1746,11 @@ fn prepare(
         file_size,
         track_number: metadata.track_number.unwrap_or(0),
         disc_number: metadata.disc_number.unwrap_or(0) as u16,
-        year: metadata
-            .date
-            .as_deref()
-            .and_then(|d| d.get(..4))
-            .and_then(|y| y.parse().ok())
+        year: named
+            .and_then(|prep| prep.year?.try_into().ok())
+            .or_else(|| metadata.date.as_deref()?.get(..4)?.parse().ok())
             .unwrap_or(0),
+        rating: named.map(|prep| prep.rating).unwrap_or_default(),
         ..pdb::Track::default()
     };
 

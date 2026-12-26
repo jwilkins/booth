@@ -31,12 +31,15 @@
 //! they are not, something did change them and nothing says what, so the
 //! difference is asked about rather than taken.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use booth_cli::analysis::key::Key;
+use booth_cli::audio::decode::header_secs;
+use booth_cli::hash::audio_sha256;
+use booth_cli::recording::{self, Summary};
 use booth_cli::rekordbox::anlz::{self, Analysis};
 use booth_cli::rekordbox::pdb::Details;
 use serde::{Deserialize, Serialize};
@@ -51,6 +54,9 @@ pub struct Ask {
     /// The drive as the collection has it recorded, mounted at its `path`.
     pub drive: Drive,
     pub key: Option<String>,
+    /// Where the collection has each of its tracks, to tell one by its sound
+    /// when its name on the drive has changed.
+    pub files: HashMap<u32, PathBuf>,
 }
 
 /// What a stick was found holding.
@@ -73,6 +79,9 @@ pub struct Found {
     pub analysis: Option<Box<Analysis>>,
     /// What the older database says of it, then the newer.
     pub details: Vec<Details>,
+    /// Where the drive has it now, when that is not where it was put: the
+    /// audio file, and its analysis.
+    pub moved: Option<(String, String)>,
 }
 
 /// FNV-1a, for the reason [`sync::fingerprint`] uses it: the number is kept on
@@ -204,20 +213,37 @@ fn moved_on(old: &Marks, new: &Marks, parts: Parts) -> Marks {
 /// and then only the files that moved are opened: a stick nobody touched
 /// costs a few hundred milliseconds however many tracks are on it.
 pub fn look(ask: &Ask, stop: &AtomicBool) -> Looked {
-    let Ask { drive, key } = ask;
+    let Ask { drive, key, files } = ask;
     let root = &drive.path;
     let stamps = sync::on_the_drive(root, drive, key.as_deref());
     let databases = databases(root, key.as_deref());
+    let mut by_sound = BySound::new(root, drive, &databases);
 
     let mut tracks = Vec::new();
     for written in &drive.written {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (Some(row), Some(stamp)) = (&written.row, stamps.get(&written.id)) else { continue };
-        let path = row.file_path.to_lowercase();
-        let details: Vec<Details> =
-            databases.iter().filter_map(|by_path| by_path.get(&path)).cloned().collect();
+        let Some(row) = &written.row else { continue };
+        // Nothing where it was put is no stamp at all, which is what a track
+        // that has moved looks like.
+        let gone = Stamp::default();
+        let stamp = stamps.get(&written.id).unwrap_or(&gone);
+        let said = |path: &str| -> Vec<Details> {
+            databases.iter().filter_map(|by_path| by_path.get(path)).cloned().collect()
+        };
+        let mut path = row.file_path.to_lowercase();
+        let mut details = said(&path);
+        // A track nothing lists where it was put may be listed under another
+        // name. One about to be written goes back where it was, so there is
+        // no point in looking for it.
+        let mut elsewhere_now = false;
+        if details.is_empty() && written.prep != 0 {
+            let ours = files.get(&written.id).map(PathBuf::as_path);
+            if let Some(now) = by_sound.find(&row.file_path, ours, stop) {
+                (details, path, elsewhere_now) = (said(&now), now, true);
+            }
+        }
         // A stick exported to again by rekordbox can have the track's analysis
         // under another name, with the file this program wrote left behind
         // looking as it always did.
@@ -254,9 +280,101 @@ pub fn look(ask: &Ask, stop: &AtomicBool) -> Looked {
         if still && written.held.as_ref() == Some(&held) {
             continue;
         }
-        tracks.push(Found { was: written.clone(), stamp: stamp.clone(), held, analysis, details });
+        let moved =
+            elsewhere_now.then(|| (details[details.len() - 1].file_path.clone(), at.clone()));
+        let (was, stamp) = (written.clone(), stamp.clone());
+        tracks.push(Found { was, stamp, held, analysis, details, moved });
     }
     Looked { root: root.clone(), tracks }
+}
+
+/// Finds a track on a drive by what it sounds like.
+///
+/// The audio is the track. What the file is called, what its tags say and so
+/// how big it is are all things another program can change, and rekordbox
+/// files a track under a folder of its own choosing. Reading audio off a stick
+/// is slow, so only what this collection has not already accounted for is
+/// looked at, and only a file as long as the track is read.
+struct BySound<'a> {
+    root: &'a Path,
+    strangers: Vec<Stranger>,
+}
+
+/// A file on the drive nothing here has claimed.
+struct Stranger {
+    /// In lower case, as the databases are looked up by.
+    path: String,
+    /// The file itself, spelled as the drive spells it.
+    at: PathBuf,
+    /// How long it plays, once that has been asked, where its header says.
+    secs: Option<Option<f64>>,
+    /// Decoded for one track, and kept for the next as long.
+    summary: Option<Summary>,
+}
+
+impl<'a> BySound<'a> {
+    fn new(root: &'a Path, drive: &Drive, databases: &[HashMap<String, Details>]) -> Self {
+        let ours: HashSet<String> = drive
+            .written
+            .iter()
+            .flat_map(|w| w.row.iter().chain(w.stems.iter().map(|(_, row)| row)))
+            .map(|row| row.file_path.to_lowercase())
+            .collect();
+        let listed: BTreeMap<&String, &Details> = databases.iter().flatten().collect();
+        let strangers = listed.into_iter().filter(|(path, _)| !ours.contains(*path));
+        let strange = |(path, details): (&String, &Details)| Stranger {
+            path: path.clone(),
+            at: root.join(details.file_path.trim_start_matches('/')),
+            secs: None,
+            summary: None,
+        };
+        Self { root, strangers: strangers.map(strange).collect() }
+    }
+
+    /// The path, in lower case, the drive lists the track under now. `was` is
+    /// where it was put, and is what to go by where it is still there.
+    fn find(&mut self, was: &str, ours: Option<&Path>, stop: &AtomicBool) -> Option<String> {
+        if self.strangers.is_empty() {
+            return None;
+        }
+        let put = self.root.join(was.trim_start_matches('/'));
+        let model = if put.is_file() { put.as_path() } else { ours? };
+        let long = header_secs(model)?;
+        let near: Vec<usize> = (0..self.strangers.len())
+            .filter(|i| {
+                let one = &mut self.strangers[*i];
+                let secs = *one.secs.get_or_insert_with(|| header_secs(&one.at));
+                secs.is_some_and(|secs| (secs - long).abs() <= recording::LENGTH_ROOM)
+            })
+            .collect();
+        if near.is_empty() {
+            return None;
+        }
+        // The hash of every candidate before any is decoded: it is usually
+        // the same file under another name, and reading costs less.
+        let hash = audio_sha256(model).ok()?;
+        let going = || !stop.load(Ordering::Relaxed);
+        let same = |i: &&usize| {
+            going() && audio_sha256(&self.strangers[**i].at).is_ok_and(|it| it == hash)
+        };
+        if let Some(found) = near.iter().find(same) {
+            return Some(self.strangers.remove(*found).path);
+        }
+        let model = Summary::of(model).ok()?;
+        for i in near {
+            if !going() {
+                return None;
+            }
+            let one = &mut self.strangers[i];
+            if one.summary.is_none() {
+                one.summary = Summary::of(&one.at).ok();
+            }
+            if one.summary.as_ref().is_some_and(|there| model.same_as(there).is_some()) {
+                return Some(self.strangers.remove(i).path);
+            }
+        }
+        None
+    }
 }
 
 fn read_analysis(root: &Path, analyze_path: &str) -> Result<Analysis> {
@@ -357,7 +475,7 @@ impl Named {
         }
     }
 
-    fn written(self, row: &booth_cli::export::pdb::Track) -> String {
+    pub fn written(self, row: &booth_cli::export::pdb::Track) -> String {
         match self {
             Self::Title => row.title.clone(),
             Self::Artist => row.artist.clone(),
@@ -402,7 +520,7 @@ impl Named {
         }
     }
 
-    fn put_in_row(self, row: &mut booth_cli::export::pdb::Track, value: &str) {
+    pub fn put_in_row(self, row: &mut booth_cli::export::pdb::Track, value: &str) {
         match self {
             Self::Title => row.title = value.into(),
             Self::Artist => row.artist = value.into(),
@@ -426,6 +544,49 @@ fn stars(rating: u8) -> String {
 
 fn is_stars(tag: &str) -> bool {
     tag.strip_suffix('\u{2605}').is_some_and(|n| n.trim().parse::<u8>().is_ok())
+}
+
+/// The stars a track has, 0 to 5, as a drive keeps them.
+pub fn rating(track: &Track) -> u8 {
+    let tag = track.tags.iter().find(|tag| is_stars(tag));
+    tag.and_then(|tag| tag.trim_end_matches('\u{2605}').trim().parse().ok()).unwrap_or(0u8).min(5)
+}
+
+/// Make a row on a drive say what the collection calls the track.
+///
+/// Only what the row alone holds. The genre and the key go with the prep, and
+/// a track whose prep changed is prepared again. A blank here is not an
+/// answer, so it leaves what the drive has.
+pub fn label(track: &Track, row: &mut booth_cli::export::pdb::Track) {
+    for (here, there) in [
+        (&track.title, &mut row.title),
+        (&track.artist, &mut row.artist),
+        (&track.album, &mut row.album),
+    ] {
+        if !here.is_empty() {
+            there.clone_from(here);
+        }
+    }
+    if let Some(year) = track.year.and_then(|year| year.try_into().ok()) {
+        row.year = year;
+    }
+    row.rating = rating(track);
+}
+
+/// Which of those a row on a drive has not got yet.
+pub fn labels_behind(track: &Track, row: &booth_cli::export::pdb::Track) -> Vec<&'static str> {
+    let mut then = row.clone();
+    label(track, &mut then);
+    [
+        ("title", then.title != row.title),
+        ("artist", then.artist != row.artist),
+        ("album", then.album != row.album),
+        ("year", then.year != row.year),
+        ("rating", then.rating != row.rating),
+    ]
+    .into_iter()
+    .filter_map(|(name, behind)| behind.then_some(name))
+    .collect()
 }
 
 /// The two databases spell one key two ways, and the collection a third.
@@ -552,7 +713,10 @@ pub fn weigh(track: &Track, found: &Found) -> Weighed {
         None => Parts::ALL,
     };
     let (mut take, mut ask) = (News::NONE, News::NONE);
-    match &written.held {
+    // Under another name it was put there by something that wrote the whole
+    // track afresh, grid and names and all, so nothing about it says which of
+    // the differences somebody meant.
+    match written.held.as_ref().filter(|_| found.moved.is_none()) {
         Some(held) => {
             parts = both(parts, differing(&held.marks, &found.held.marks));
             take.parts = without(parts, here);
@@ -560,7 +724,7 @@ pub fn weigh(track: &Track, found: &Found) -> Weighed {
         }
         // Never looked at, and as the last write left it, or with nothing to
         // say how that was: whatever differs is not a change to the stick.
-        None if as_written(written.theirs.as_ref(), &found.stamp) => {}
+        None if found.moved.is_none() && as_written(written.theirs.as_ref(), &found.stamp) => {}
         None => {
             parts.grid &= !close_grids(&now, &theirs);
             parts.phrases &= !close_phrases(&now, &theirs);
@@ -592,13 +756,12 @@ pub fn weigh(track: &Track, found: &Found) -> Weighed {
                 continue;
             }
             let untouched = match named {
-                // Never written to a drive, so the row says nothing about
-                // whether it was changed here.
-                Named::Rating => true,
+                // None is an answer here, as it is there.
+                Named::Rating => mine == was,
                 Named::Key => mine.is_empty() || camelot(&mine) == was,
                 _ => mine.is_empty() || mine == was,
             };
-            let into = if untouched { &mut take } else { &mut ask };
+            let into = if untouched && found.moved.is_none() { &mut take } else { &mut ask };
             into.names.push((named, there));
         }
     }
@@ -672,6 +835,9 @@ pub fn settle(
         row.color_id = colour.unwrap_or(row.color_id);
     }
     if open.is_empty() {
+        if let (Some(row), Some((file, analysis))) = (&mut written.row, &found.moved) {
+            (row.file_path, row.analyze_path) = (file.clone(), analysis.clone());
+        }
         written.theirs = Some(found.stamp.clone());
         written.held = Some(found.held);
         // The two agree now, so there is nothing to write. A stem on the drive

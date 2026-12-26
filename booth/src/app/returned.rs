@@ -36,8 +36,18 @@ pub(super) struct Returned {
     /// The file would not read. It is left alone rather than written over.
     unreadable: bool,
     said: Option<Said>,
+    /// What [`App::names_asked`] had when the write now running began.
+    pub(super) through_a_write: HashMap<u32, Vec<Asked>>,
     /// The sheet, and how many of what was taken it shows.
     sheet: Option<usize>,
+}
+
+/// A name or a rating changed on a drive, waiting on an answer.
+pub(super) struct Asked {
+    pub named: Named,
+    /// As the last write left it.
+    pub was: String,
+    pub there: String,
 }
 
 /// The line over the list, until it is dismissed or acted on: a stick goes in
@@ -130,7 +140,43 @@ impl App {
             let Some(drive) = drive.cloned() else { continue };
             self.returned.looked.insert(root.clone(), stamp);
             let key = self.config.onelibrary_key().map(str::to_string);
-            self.start(Job::DriveChanges(Box::new(Ask { drive, key })));
+            let files = drive
+                .written
+                .iter()
+                .filter_map(|w| Some((w.id, self.library.get(w.id)?.path.clone())))
+                .collect();
+            self.start(Job::DriveChanges(Box::new(Ask { drive, key, files })));
+        }
+    }
+
+    /// The names and ratings a drive has that nobody has answered for yet, by
+    /// track: what the drive's own record has, and what the drive says.
+    pub(super) fn names_asked(&self, root: &Path) -> HashMap<u32, Vec<Asked>> {
+        let asked = self.returned.questions.iter().filter(|q| q.root == root);
+        asked
+            .filter_map(|q| {
+                let row = q.written.row.as_ref()?;
+                let one = |(named, there): &(Named, String)| Asked {
+                    named: *named,
+                    was: named.written(row),
+                    there: there.clone(),
+                };
+                Some((q.id, q.news.names.iter().map(one).collect::<Vec<_>>()))
+            })
+            .filter(|(_, names)| !names.is_empty())
+            .collect()
+    }
+
+    /// Have the drive's record say what it did before the write about names
+    /// still being asked about, so that the next look asks again.
+    pub(super) fn keep_asking(&mut self) {
+        let asked = std::mem::take(&mut self.returned.through_a_write);
+        let Some(drive) = self.library.drives.get_mut(self.drive) else { return };
+        for written in &mut drive.written {
+            let (Some(names), Some(row)) = (asked.get(&written.id), &mut written.row) else {
+                continue;
+            };
+            names.iter().for_each(|one| one.named.put_in_row(row, &one.was));
         }
     }
 
@@ -767,6 +813,16 @@ mod tests {
             db.execute_batch(&format!("PRAGMA key = '{KEY}'; {sql}")).unwrap();
         }
 
+        /// What the drive calls its one track, and its stars.
+        fn listed(&self) -> (String, String, u32) {
+            let at = booth_cli::rekordbox::onelibrary::find(&self.dir.join("USB")).unwrap();
+            let db = rusqlite::Connection::open(at).unwrap();
+            db.execute_batch(&format!("PRAGMA key = '{KEY}'")).unwrap();
+            let sql = "SELECT title, coalesce((SELECT name FROM album WHERE album_id = \
+                       content.album_id), ''), rating FROM content";
+            db.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+        }
+
         /// As a build before this one would have recorded the drive.
         fn forget_digests(&mut self) {
             for written in &mut self.app.library.drives[0].written {
@@ -980,6 +1036,120 @@ mod tests {
         assert_eq!(booth.hot()[0], (1, 5_000));
         assert_eq!(booth.here().tags, ["3\u{2605}"]);
         assert!(booth.app.plan.is_empty());
+    }
+
+    #[test]
+    fn a_name_taken_off_a_stick_is_still_on_it_after_the_track_is_written_again() {
+        let mut booth = Booth::synced("name-stays");
+        let file = booth.here().path.clone();
+        booth.in_the_database("UPDATE content SET title = 'Night Drive', rating = 4");
+        booth.plug_in();
+        assert_eq!(booth.here().title, "Night Drive");
+        let before = std::fs::read(&file).unwrap();
+
+        let id = booth.id;
+        booth.app.library.get_mut(id).unwrap().cues[1].time_ms = 5_250;
+        booth.app.replan();
+        assert_eq!(booth.app.plan.update.len(), 1);
+        booth.sync();
+        assert_eq!(booth.listed(), ("Night Drive".into(), String::new(), 4));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the music was not to be touched");
+        booth.plug_in();
+        assert!(booth.app.plan.is_empty() && booth.app.returned.questions.is_empty());
+    }
+
+    #[test]
+    fn a_new_album_and_rating_reach_the_stick_without_preparing_the_track_again() {
+        let mut booth = Booth::synced("relabel");
+        let analysis = std::fs::metadata(&booth.files()[0]).unwrap().modified().unwrap();
+        let id = booth.id;
+        let track = booth.app.library.get_mut(id).unwrap();
+        track.album = "Livity".into();
+        track.tags.push("3\u{2605}".into());
+        booth.app.replan();
+        assert!(booth.app.plan.update.is_empty());
+        assert_eq!(booth.app.plan.relabel, [(id, "new album, rating".to_string())]);
+        booth.sync();
+        assert_eq!(booth.listed(), ("Marrow".into(), "Livity".into(), 3));
+        assert_eq!(std::fs::metadata(&booth.files()[0]).unwrap().modified().unwrap(), analysis);
+        booth.plug_in();
+        assert!(booth.app.plan.is_empty(), "{:?}", booth.app.plan);
+        assert!(booth.app.returned.said.is_none(), "its own names are not news");
+    }
+
+    #[test]
+    fn a_name_changed_in_both_places_is_still_asked_about_after_a_sync() {
+        let mut booth = Booth::synced("name-asked");
+        booth.in_the_database("UPDATE content SET title = 'Theirs'");
+        let id = booth.id;
+        booth.app.library.get_mut(id).unwrap().title = "Mine".into();
+        booth.plug_in();
+        assert_eq!(booth.app.returned.questions.len(), 1);
+        booth.app.replan();
+        booth.sync();
+        assert_eq!(booth.listed().0, "Theirs", "the write is not the answer");
+        booth.plug_in();
+        assert_eq!(booth.here().title, "Mine");
+        assert_eq!(booth.app.returned.questions.len(), 1);
+        booth.app.answer_returned(false, |_| true);
+        booth.sync();
+        assert_eq!(booth.listed().0, "Mine");
+        booth.plug_in();
+        assert!(booth.app.plan.is_empty() && booth.app.returned.questions.is_empty());
+    }
+
+    #[test]
+    fn a_track_put_on_the_stick_again_as_an_mp3_is_the_same_track() {
+        let mut booth = Booth::synced("converted");
+        let usb = booth.dir.join("USB");
+        let row = booth.app.library.drives[0].written[0].row.clone().unwrap();
+        booth.on_the_deck(|there| move_hot(there, 1, 5_000));
+        let was = usb.join(row.file_path.trim_start_matches('/'));
+        let audio = booth_cli::audio::decode::decode_file(&was).unwrap();
+        write_file(&usb.join("Contents/m.mp3"), &audio, Codec::Mp3, &EncodeOptions::default())
+            .unwrap();
+        std::fs::remove_file(was).unwrap();
+        std::fs::remove_file(usb.join(booth_cli::volume::LEGACY_DATABASE)).unwrap();
+        booth.in_the_database("UPDATE content SET path = '/Contents/m.mp3'");
+        booth.plug_in();
+        assert_eq!(booth.app.returned.questions.len(), 1);
+        booth.app.answer_returned(true, |_| true);
+        assert_eq!(booth.hot(), [(1, 5_000), (2, 8_250)]);
+    }
+
+    #[test]
+    fn a_track_filed_and_tagged_differently_on_the_stick_is_known_by_its_sound() {
+        let mut booth = Booth::synced("moved");
+        let usb = booth.dir.join("USB");
+        let row = booth.app.library.drives[0].written[0].row.clone().unwrap();
+        booth.on_the_deck(|there| move_hot(there, 1, 5_000));
+        // Another program's idea of where it goes, with tags of its own, and
+        // a stranger beside it that is no longer and no shorter in name only.
+        std::fs::create_dir_all(usb.join("Contents/Batu")).unwrap();
+        let to = usb.join("Contents/Batu/01 Marrow.flac");
+        let was = usb.join(row.file_path.trim_start_matches('/'));
+        std::fs::copy(&was, &to).unwrap();
+        std::fs::remove_file(was).unwrap();
+        let long = std::fs::metadata(&to).unwrap().len();
+        let tags = booth_cli::tag::Metadata {
+            title: Some("Marrow (a much longer title than the one it had) ".repeat(200)),
+            ..Default::default()
+        };
+        booth_cli::tag::write_tags(&to, &tags, booth_cli::tag::OnExisting::Overwrite, None)
+            .unwrap();
+        assert_ne!(std::fs::metadata(&to).unwrap().len(), long, "the size says nothing");
+        std::fs::remove_file(usb.join(booth_cli::volume::LEGACY_DATABASE)).unwrap();
+        booth.in_the_database("UPDATE content SET path = '/Contents/Batu/01 Marrow.flac'");
+
+        booth.plug_in();
+        assert_eq!(booth.hot(), [(1, 4_250), (2, 8_250)], "asked about, not taken");
+        assert_eq!(booth.app.returned.questions.len(), 1);
+        booth.app.answer_returned(true, |_| true);
+        assert_eq!(booth.hot(), [(1, 5_000), (2, 8_250)]);
+        let now = booth.app.library.drives[0].written[0].row.clone().unwrap();
+        assert_eq!(now.file_path, "/Contents/Batu/01 Marrow.flac");
+        booth.plug_in();
+        assert!(booth.app.returned.questions.is_empty());
     }
 
     #[test]

@@ -1396,6 +1396,11 @@ mod what_the_collection_knows {
                 downbeat_ms: None,
                 comment: String::new(),
                 genre: String::new(),
+                title: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                year: None,
+                rating: 0,
             },
         );
         assert_eq!(on_drive(&drive, &analysis, ".EXT"), measured);
