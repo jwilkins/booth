@@ -115,7 +115,8 @@ impl Column {
             Column::Energy => 64.0,
             Column::Genre => 120.0,
             Column::Stems => 88.0,
-            Column::Quality => 200.0,
+            // "FLAC, sounds like 128 kbps", which is the most it has to say.
+            Column::Quality => 176.0,
             Column::Location => 230.0,
         }
     }
@@ -126,10 +127,7 @@ impl Column {
     /// it said. A tempo cut short is a different tempo, so the ones that hold
     /// a measurement keep the width they were left at.
     fn stretches(self) -> bool {
-        matches!(
-            self,
-            Column::Artist | Column::Title | Column::Genre | Column::Quality | Column::Location
-        )
+        matches!(self, Column::Artist | Column::Title | Column::Genre | Column::Location)
     }
 
     /// The least width a column is still worth reading at, for deciding whether
@@ -144,7 +142,6 @@ impl Column {
             Column::Artist | Column::Location => 80.0,
             Column::Title => 110.0,
             Column::Genre => 50.0,
-            Column::Quality => 90.0,
             _ => width,
         }
     }
@@ -1467,8 +1464,9 @@ mod tests {
                 "{total} wide came out {}",
                 widths.total()
             );
-            // Every one but a playlist's order, which the collection has none of.
-            assert_eq!(widths.iter().count(), Column::ALL.len() - 1, "a column went missing");
+            // Every one but a playlist's order, which the collection has none
+            // of, and the quality, which is off until it is asked for.
+            assert_eq!(widths.iter().count(), Column::ALL.len() - 2, "a column went missing");
         }
     }
 
@@ -1508,10 +1506,21 @@ mod tests {
     }
 
     #[test]
+    fn the_list_of_low_quality_files_says_why_whatever_columns_are_on() {
+        let layout = Layout::default();
+        assert_eq!(layout.widths(1072.0).of(Column::Quality), None);
+        for total in [1072.0, 488.0] {
+            let widths = layout.widths_in_low_quality(total);
+            assert!(widths.of(Column::Quality).is_some_and(|width| width >= 170.0), "{total}");
+            assert!((widths.total() - total).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn the_only_column_turned_on_is_never_left_out() {
         let mut layout = Layout::default();
-        for column in Column::ALL.into_iter().filter(|column| *column != Column::Stems) {
-            layout.toggle(column);
+        for slot in &mut layout.columns {
+            slot.shown = slot.column == Column::Stems;
         }
         assert_eq!(layout.widths(40.0).of(Column::Stems), Some(40.0));
     }
@@ -1583,12 +1592,12 @@ mod tests {
         layout.toggle(Column::Location);
         let widths = layout.widths(1072.0);
         assert_eq!(widths.of(Column::Location), None, "a hidden column was still laid out");
-        assert_eq!(widths.iter().count(), Column::ALL.len() - 2);
+        assert_eq!(widths.iter().count(), Column::ALL.len() - 3);
         assert!((widths.total() - 1072.0).abs() < 0.01, "the row stopped filling the window");
 
         // And comes back where it was, at the width it had.
         layout.toggle(Column::Location);
-        assert_eq!(layout.widths(1072.0).iter().count(), Column::ALL.len() - 1);
+        assert_eq!(layout.widths(1072.0).iter().count(), Column::ALL.len() - 2);
     }
 
     #[test]

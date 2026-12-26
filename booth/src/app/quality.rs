@@ -512,14 +512,17 @@ impl App {
                                 path_label(ui, &track.path, color);
                                 let length =
                                     (track.duration_secs > 0.0).then(|| track.duration_text());
+                                let mut line = format!(
+                                    "{what}  {}",
+                                    duplicates::file_line(track, length.as_deref())
+                                );
+                                if let Some(note) = track.quality_note() {
+                                    line = format!("{line} \u{b7} {note}");
+                                }
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{what}  {}  {}",
-                                        duplicates::file_line(track, length.as_deref()),
-                                        track.quality_text()
-                                    ))
-                                    .font(theme::mono(10.0))
-                                    .color(theme::text()),
+                                    RichText::new(line)
+                                        .font(theme::mono(10.0))
+                                        .color(theme::text()),
                                 );
                             });
                         });

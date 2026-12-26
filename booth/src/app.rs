@@ -1708,7 +1708,9 @@ impl App {
         #[cfg(feature = "screenshot")]
         if std::env::var_os("BOOTH_OPEN_DUPES").is_some() {
             app.duplicates = Some(Dupes::default());
-            app.look_for_swaps();
+            // Now rather than as a job, since the picture is of the first frame.
+            let copies = crate::swap::copies(&app.library, &app.config.library_path);
+            app.take_offers(crate::swap::find(copies, &|| false).unwrap_or_default());
             if let Ok(also) = std::env::var("BOOTH_ALSO_KEEP") {
                 if let Ok(id) = also.parse::<u32>() {
                     app.duplicates.as_mut().unwrap().keeping.insert(id);
@@ -26074,11 +26076,11 @@ mod tests {
                 !layout.columns.iter().any(|s| s.column == rows::Column::Location && s.shown),
                 "the location column is still showing"
             );
-            // Location off, and a playlist's order, which the collection never
-            // lays out.
+            // Location off, a playlist's order, which the collection never
+            // lays out, and the quality, which is off until it is asked for.
             assert_eq!(
                 harness.state().config.columns.widths(900.0).iter().count(),
-                rows::Column::ALL.len() - 2
+                rows::Column::ALL.len() - 3
             );
 
             right_click(&mut harness, at);
