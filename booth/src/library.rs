@@ -1069,6 +1069,10 @@ pub struct Track {
     /// else: a file not named here is somebody's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub levelled: Option<Levelled>,
+    /// How good the file is, and which file that was said of. Read through
+    /// [`Track::quality`], which knows when it is out of date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<Box<crate::swap::Heard>>,
 }
 
 /// The files Booth wrote to bring a track to a level.
@@ -1246,6 +1250,7 @@ impl Track {
             protected: false,
             from_rekordbox: Kept::default(),
             levelled: None,
+            heard: None,
         }
     }
 
@@ -2513,7 +2518,7 @@ impl Library {
     }
 
     /// Which of a set of copies to keep. See [`Library::duplicate_groups`].
-    fn pick_keeper(&self, ids: &[u32], library_path: &Path) -> u32 {
+    pub(crate) fn pick_keeper(&self, ids: &[u32], library_path: &Path) -> u32 {
         // Most known first, because the copy that knows the most is the one
         // whose answer should stand where two of them disagree — and a
         // disagreement is decided in the keeper's favour unless somebody says
