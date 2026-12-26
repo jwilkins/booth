@@ -1176,6 +1176,9 @@ eight hex digits in each name, which every file starts with). They go where
 demucs looks, `~/.cache/torch/hub/checkpoints` (or `$TORCH_HOME/hub/checkpoints`
 where that is set), so a demucs that fetched them before is not asked about
 again, and any other program on the machine that runs demucs finds them too.
+demucs 4.1.0 looks on the Hugging Face hub before it looks there, and would
+fetch the same model again from it, so once the files are in Booth runs it
+with the hub switched off.
 Where there is no demucs to run at all — an Intel Mac without one installed —
 nothing is asked, and the separation says demucs is missing, as it always has.
 

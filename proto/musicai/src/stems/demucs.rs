@@ -26,6 +26,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::audio::decode::decode_file;
 use crate::audio::Audio;
+use crate::fetch;
 
 use super::StemSet;
 
@@ -128,6 +129,19 @@ impl Config {
     }
 }
 
+/// Whether every file of `model` is where torch keeps it, and so demucs should
+/// be kept off the network.
+///
+/// demucs 4.1.0 looks on the Hugging Face hub first, and falls back to torch's
+/// folder only when that fails. Left alone it downloads its model a second
+/// time, from somewhere nobody was asked about, with the copy Booth fetched
+/// sitting unread. Told the hub is offline it uses a hub copy it already has,
+/// or else fails at once (0.1 s, measured with huggingface-hub 2.6.0) and
+/// reads torch's.
+fn weights_in(model: &str, torch: &Path) -> bool {
+    fetch::demucs_weights(model).is_some_and(|files| fetch::missing(files, torch).is_empty())
+}
+
 /// Separate `input` by invoking demucs, reporting progress as it goes.
 ///
 /// Takes the path rather than decoded audio because demucs reads files itself.
@@ -159,6 +173,9 @@ pub fn separate(input: &Path, config: &Config, on_progress: &dyn Fn(u8)) -> Resu
         command.arg("-d").arg(device);
     }
     command.arg(&input);
+    if fetch::torch_checkpoints_dir().is_some_and(|dir| weights_in(&config.model, &dir)) {
+        command.env("HF_HUB_OFFLINE", "1");
+    }
 
     // Piped rather than inherited so that a GUI caller does not have demucs
     // writing over its terminal, and so the progress bar can be read as it is
@@ -368,6 +385,22 @@ mod tests {
         assert_eq!(bundled(), None);
     }
     use std::sync::Mutex;
+
+    #[test]
+    fn demucs_is_kept_off_the_network_only_once_all_of_its_model_is_here() {
+        let dir = std::env::temp_dir().join(format!("booth-demucs-has-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = fetch::demucs_weights("htdemucs_ft").unwrap();
+        for file in files {
+            assert!(!weights_in("htdemucs_ft", &dir), "with {} still to come", file.file);
+            std::fs::write(dir.join(file.file), b"weights").unwrap();
+        }
+        assert!(weights_in("htdemucs_ft", &dir));
+        assert!(!weights_in("htdemucs", &dir), "a different model");
+        assert!(!weights_in("mdx_extra", &dir), "one this knows nothing of");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A tqdm bar, drawn the way demucs draws one: carriage returns, no
     /// newline until it is finished.

@@ -85,8 +85,9 @@ pub const WHISPER_MODELS: [Download; 2] = [
 /// download nobody agreed to and whose progress arrives as bars Booth's
 /// separation progress parser misreads. So Booth fetches them first, once
 /// somebody has said yes, and puts them where demucs looks — see
-/// [`torch_checkpoints_dir`] — after which demucs finds them and fetches
-/// nothing.
+/// [`torch_checkpoints_dir`] — after which demucs reads them and fetches
+/// nothing, so long as it is kept from looking on the Hugging Face hub first:
+/// see [`crate::stems::demucs::separate`].
 ///
 /// The files are the ones demucs 4.1.0's `remote/files.txt` lists for those
 /// names, from the root its `pretrained.py` gives. Sizes as
