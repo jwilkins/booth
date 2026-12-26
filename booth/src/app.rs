@@ -454,6 +454,9 @@ pub struct App {
     /// The tracks those files belong to, worked out when either changes
     /// rather than by the sidebar on every frame.
     gone_tracks: std::collections::HashSet<u32>,
+    /// Tracks on a drive that the collection has its own copy of, with that
+    /// copy: see [`crate::missing::drive_copies`]. Worked out with the above.
+    drive_copies: std::collections::HashMap<u32, u32>,
     kept_drives: std::collections::HashMap<String, Seen>,
     /// Each drive's [`crate::history::stamp`] when its history was last read,
     /// so it is read again only once a player has written to it.
@@ -1550,6 +1553,7 @@ impl App {
             gone_watch: None,
             gone: None,
             gone_tracks: std::collections::HashSet::new(),
+            drive_copies: std::collections::HashMap::new(),
             drive_watch: None,
             kept_drives: std::collections::HashMap::new(),
             history_read: std::collections::HashMap::new(),
@@ -2225,6 +2229,10 @@ impl App {
         self.query = Query::parse(&self.text);
         self.match_gone();
 
+        // Asking for the copies is asking to see them.
+        let every_copy =
+            self.query.terms.iter().any(|term| matches!(term.test, query::Test::Duplicates(_)));
+        let playlist = self.library.playlists.iter().find(|p| p.name == self.playlist);
         let duplicates = self
             .query
             .terms
@@ -2253,12 +2261,16 @@ impl App {
                 View::Unprepared => track.unprepared(),
                 View::Attention => track.needs_attention().is_some(),
                 View::Missing => self.gone_tracks.contains(&track.id),
-                View::Playlist => self
-                    .library
-                    .playlists
-                    .iter()
-                    .find(|p| p.name == self.playlist)
-                    .is_some_and(|p| p.tracks.contains(&track.id)),
+                View::Playlist => playlist.is_some_and(|p| p.tracks.contains(&track.id)),
+            })
+            .filter(|track| {
+                every_copy
+                    || self.drive_copies.get(&track.id).is_none_or(|own| {
+                        // A playlist that names only the drive's copy would
+                        // lose the record altogether.
+                        self.view == View::Playlist
+                            && !playlist.is_some_and(|p| p.tracks.contains(own))
+                    })
             })
             .filter(|track| self.query.is_empty() || self.query.matches(track, &context))
             .map(|track| track.id)
@@ -3613,25 +3625,44 @@ impl App {
         }
         crate::debug!("{} not where the collection says", plural(gone.len(), "file"));
         self.gone = Some(gone);
-        match self.view {
-            View::Missing => self.rebuild(),
-            _ => self.match_gone(),
+        // A collection file gone or back shows or hides its copy on a drive.
+        if self.match_gone() || self.view == View::Missing {
+            self.rebuild();
         }
     }
 
     /// Which tracks the missing files belong to. By path, so a track that has
     /// just been given another file is not still missing until the next look.
-    fn match_gone(&mut self) {
+    ///
+    /// Works out [`App::drive_copies`] too, since a copy of a track that is
+    /// here is not missing, and says whether those changed. Before the first
+    /// look every file is taken as there, so the list does not open full of
+    /// copies and lose them a moment later.
+    fn match_gone(&mut self) -> bool {
+        let copies =
+            crate::missing::drive_copies(&self.library, &self.config.library_path, |path| {
+                self.gone.as_ref().is_none_or(|gone| !gone.contains(path))
+            });
+        let changed = copies != self.drive_copies;
+        self.drive_copies = copies;
         self.gone_tracks = match &self.gone {
             Some(gone) if !gone.is_empty() => self
                 .library
                 .tracks
                 .iter()
                 .filter(|track| track.parent.is_none() && gone.contains(&track.path))
+                .filter(|track| !self.drive_copies.contains_key(&track.id))
                 .map(|track| track.id)
                 .collect(),
             _ => Default::default(),
         };
+        changed
+    }
+
+    /// The collection as the list has it, without a drive's copies of what is
+    /// already here, so that a count beside a view is the rows it opens on.
+    fn own_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.library.tracks.iter().filter(|track| !self.drive_copies.contains_key(&track.id))
     }
 
     /// Ask, in the background, which tracks have no file, for the sheet that
@@ -3655,7 +3686,10 @@ impl App {
             job::Looking::Missing => self.open_missing_on(|path| !absent.contains(path)),
             job::Looking::Find => {
                 let here = crate::missing::Here::now();
-                let queue = crate::missing::queue(&self.library, &here, |p| !absent.contains(p));
+                let queue =
+                    crate::missing::queue(&self.library, &self.config.library_path, &here, |p| {
+                        !absent.contains(p)
+                    });
                 if let Some(sheet) = &mut self.finding {
                     sheet.queue = Some(queue);
                 }
@@ -3676,7 +3710,7 @@ impl App {
 
     fn open_missing_on(&mut self, exists: impl Fn(&Path) -> bool) {
         let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, exists);
+        let queue = crate::missing::queue(&self.library, &self.config.library_path, &here, exists);
         crate::info!("{} missing", plural(queue.len(), "track"));
         let mut sheet = self.missing.take().unwrap_or_default();
         sheet.queue = queue;
@@ -3689,7 +3723,10 @@ impl App {
     /// wanted record's place moves as others before it are settled.
     fn settle_missing(&mut self, finds: &[(String, PathBuf)]) {
         let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
+        let queue =
+            crate::missing::queue(&self.library, &self.config.library_path, &here, |path| {
+                path.exists()
+            });
         let mut gaps: Vec<(crate::missing::Gap, PathBuf, &String)> = finds
             .iter()
             .filter_map(|(was, path)| {
@@ -8207,11 +8244,19 @@ impl App {
     /// queries.
     fn collection(&mut self, ui: &mut Ui) {
         pane_label(ui, "Collection");
-        let all = self.library.tracks.len();
-        let unprepared = self.library.unprepared_count();
-        let attention = self.library.attention_count();
+        let all = self.own_tracks().count();
+        let unprepared = self.own_tracks().filter(|t| t.unprepared()).count();
+        let attention = self.own_tracks().filter(|t| t.needs_attention().is_some()).count();
 
-        self.view_row(ui, View::All, "All tracks", Some(all), theme::dim());
+        let copies = self.library.tracks.len() - all;
+        let row = self.view_row(ui, View::All, "All tracks", Some(all), theme::dim());
+        if copies > 0 {
+            row.on_hover_text(format!(
+                "Not counting {} on other drives of tracks already here. Search dupes:audio to \
+                 see them.",
+                plural(copies, "copy")
+            ));
+        }
         self.view_row(ui, View::Unprepared, "Not analysed", Some(unprepared), theme::dim());
         self.view_row(ui, View::Attention, "Needs attention", Some(attention), theme::alert());
         let missing = self.gone.as_ref().map(|_| self.gone_tracks.len());
@@ -13253,7 +13298,9 @@ impl App {
         // The walk for files nobody knows about is only honest over the whole
         // collection: with the list narrowed, every file outside the filter
         // would be reported as a stray.
-        let library = match ids.len() == self.library.tracks.len() {
+        // A copy the list leaves out is on a drive and outside the library
+        // folder, so it cannot be mistaken for a stray either.
+        let library = match ids.len() == self.own_tracks().count() {
             true => self.config.library_path.clone(),
             false => PathBuf::new(),
         };
@@ -19573,6 +19620,51 @@ mod tests {
             app.library.get_mut(gone).unwrap().path = there;
             app.rebuild();
             assert!(app.rows.is_empty());
+        }
+
+        #[test]
+        fn a_drives_copy_of_a_track_in_the_collection_is_neither_listed_nor_missing() {
+            let mut app = app("drive-copies");
+            let own = app.library.add(Path::new("/music/Sirens.flac"));
+            let copy = app.library.add(Path::new("/Volumes/polyclef02/Sirens.flac"));
+            let only = app.library.add(Path::new("/Volumes/polyclef02/Jarvik.flac"));
+            for (id, hash) in [(own, "SIRENS"), (copy, "SIRENS"), (only, "JARVIK")] {
+                app.library.get_mut(id).unwrap().audio_hash = hash.into();
+            }
+            app.library.add_playlist("Both", "").unwrap();
+            app.library.add_playlist("Drive only", "").unwrap();
+            app.library.playlists[0].tracks = vec![own, copy];
+            app.library.playlists[1].tracks = vec![copy];
+            let listed = |app: &mut App, view: View| {
+                app.view = view;
+                app.rebuild();
+                let mut ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
+                ids.sort();
+                ids
+            };
+            assert_eq!(listed(&mut app, View::All), [own, only]);
+            let off = |paths: &[&str]| paths.iter().map(PathBuf::from).collect();
+            app.take_gone(off(&[
+                "/Volumes/polyclef02/Sirens.flac",
+                "/Volumes/polyclef02/Jarvik.flac",
+            ]));
+            assert_eq!(listed(&mut app, View::Missing), [only]);
+            assert_eq!(app.own_tracks().count(), 2);
+
+            app.playlist = "Both".into();
+            assert_eq!(listed(&mut app, View::Playlist), [own]);
+            app.playlist = "Drive only".into();
+            assert_eq!(listed(&mut app, View::Playlist), [copy], "the playlist lost a record");
+
+            app.text = "dupes:audio".into();
+            assert_eq!(listed(&mut app, View::All), [own, copy], "asked for by name");
+            app.text.clear();
+
+            // The collection's own file goes, and the drive's is what is left.
+            listed(&mut app, View::All);
+            app.take_gone(off(&["/music/Sirens.flac"]));
+            let ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
+            assert!(ids.contains(&copy), "still hidden with the collection's own gone");
         }
 
         #[test]

@@ -126,10 +126,10 @@ impl App {
     fn guide_steps(&self) -> Vec<Step> {
         let drive = self.library.drives.get(self.drive).map(|d| d.label.as_str());
         let mut steps = steps(
-            self.library.attention_count(),
-            self.library.tracks.iter().filter(|t| t.incompatibility().is_some()).count(),
+            self.own_tracks().filter(|t| t.needs_attention().is_some()).count(),
+            self.own_tracks().filter(|t| t.incompatibility().is_some()).count(),
             self.review_count(),
-            self.library.unprepared_count(),
+            self.own_tracks().filter(|t| t.unprepared()).count(),
             self.analysing(),
             self.plan.add.len(),
             drive,
@@ -185,7 +185,7 @@ impl App {
             Step::Review(_) => self.reviewing = true,
             Step::Analyse { .. } => {
                 let ids: Vec<u32> =
-                    self.library.tracks.iter().filter(|t| !t.analyzed).map(|t| t.id).collect();
+                    self.own_tracks().filter(|t| !t.analyzed).map(|t| t.id).collect();
                 self.reviewing = false;
                 self.view = View::Unprepared;
                 self.rebuild();
