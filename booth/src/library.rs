@@ -711,9 +711,9 @@ pub struct CueMark {
     pub loop_end_ms: Option<u32>,
     /// Whether somebody put it there, rather than this program: placed, moved,
     /// named or coloured here, saved on a player, or brought across from
-    /// rekordbox. Cueing works round these — see [`beside_yours`] — because
-    /// there is no undo, and a cue set by ear is work nothing can measure
-    /// again.
+    /// rekordbox. Cueing works round these — see [`beside_yours`] — because a
+    /// cue set by ear is work nothing can measure again, and having to go and
+    /// find it in [`crate::versions`] is not the same as not losing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yours: bool,
 }
@@ -1748,6 +1748,13 @@ pub struct Drive {
     /// collection had none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<SettingsOnDrive>,
+    /// The playlists the last sync put on it, and the files in each.
+    ///
+    /// What is on the stick and not here was put there by something else,
+    /// another computer or rekordbox, and a sync leaves it there. `None` until
+    /// a sync has recorded it, for which see [`crate::sync::put_there`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub put: Option<Vec<booth_cli::export::keep::Put>>,
 }
 
 /// One My Settings file on a drive after its last sync.

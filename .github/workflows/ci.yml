@@ -1,9 +1,16 @@
 name: CI
 
-# Every push, so a branch is known good before anyone looks at it, and pull
-# requests from forks, which push events do not cover.
+# Every pull request, and main itself once something lands on it.
+#
+# One run for a pull request, not two, because `check` is a required check.
+# This used to run on every push and skip the pull request's own run when the
+# branch was in this repository, which left two results named `check` on the
+# same commit: the real one, minutes away, and a skipped one, there at once.
+# GitHub counts a skipped job as a pass, so the rule could be met by the run
+# that tested nothing.
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -13,11 +20,6 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # A pull request from a branch in this repository is already covered by the
-    # push that created it. Only fork pull requests need the second run.
-    if: >-
-      github.event_name == 'push' ||
-      github.event.pull_request.head.repo.full_name != github.repository
     steps:
       - uses: actions/checkout@v5
 

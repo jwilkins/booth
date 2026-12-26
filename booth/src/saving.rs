@@ -16,12 +16,16 @@
 //! The write itself is [`Library::save`], unchanged: a temporary file beside
 //! the real one, renamed over it, so a crash part-way leaves the last complete
 //! collection rather than half of a new one.
+//!
+//! Each copy is compared with the one before it on the way, to keep what a
+//! grid, a set of cues or the phrases were before it changed: see [`crate::versions`].
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::library::Library;
+use crate::versions::Seen;
 
 /// How far the writer has got, for [`Saver::flush`] to wait on.
 #[derive(Default)]
@@ -45,12 +49,13 @@ pub struct Saver {
 }
 
 impl Saver {
-    /// A writer for the collection at `path`.
+    /// A writer for the collection at `path`, which is as `seen` until the
+    /// first copy is handed over.
     ///
     /// A failure is held for [`Saver::failures`] rather than shown from here:
     /// the window asks every frame, and a failed save is rare enough that
     /// waiting for the next frame to say so costs nothing.
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, mut seen: Seen) -> Self {
         let (send, receive) = mpsc::channel::<(u64, Box<Library>)>();
         let (fail, failures) = mpsc::channel();
         let progress: Arc<(Mutex<Progress>, Condvar)> = Arc::default();
@@ -68,6 +73,15 @@ impl Saver {
                         newest = newer;
                     }
                     let (number, library) = newest;
+                    // First, so that what is about to be written over is
+                    // already kept if the program goes between the two.
+                    let folder = crate::versions::folder(&path);
+                    if let Some((count, why)) = seen.keep_changes(&library, &folder) {
+                        let _ = fail.send(format!(
+                            "could not keep the earlier grid, cues and phrases of {}: {why}",
+                            crate::library::plural(count, "track")
+                        ));
+                    }
                     let started = std::time::Instant::now();
                     match library.save(&path) {
                         Ok(()) => crate::debug!(
@@ -130,6 +144,12 @@ impl Saver {
         progress.done < progress.asked
     }
 
+    /// How many copies are done with, which moves each time the files change.
+    pub fn written(&self) -> u64 {
+        let (lock, _) = &*self.progress;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).done
+    }
+
     /// Wait until everything handed over so far is on disk.
     pub fn flush(&self) {
         let (lock, written) = &*self.progress;
@@ -178,7 +198,7 @@ mod tests {
     #[test]
     fn what_is_on_disk_after_a_flush_is_the_last_copy_handed_over() {
         let path = temp("last");
-        let saver = Saver::new(path.clone());
+        let saver = Saver::new(path.clone(), Seen::default());
         for count in 1..=50 {
             saver.save(with_tracks(count));
         }
@@ -190,7 +210,7 @@ mod tests {
     fn a_copy_handed_over_just_before_closing_is_still_written() {
         let path = temp("closing");
         {
-            let saver = Saver::new(path.clone());
+            let saver = Saver::new(path.clone(), Seen::default());
             saver.save(with_tracks(3));
         }
         assert_eq!(Library::load(&path).unwrap().tracks.len(), 3);
@@ -201,7 +221,7 @@ mod tests {
         let dir = temp("failing");
         // A folder where the file should be cannot be renamed over.
         std::fs::create_dir_all(&dir).unwrap();
-        let saver = Saver::new(dir);
+        let saver = Saver::new(dir, Seen::default());
         saver.save(with_tracks(1));
         saver.flush();
         let failures = saver.failures();

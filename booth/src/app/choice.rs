@@ -78,6 +78,7 @@ pub(super) struct Line {
     chosen: Option<bool>,
     enabled: bool,
     primary: bool,
+    stacked: bool,
 }
 
 impl Line {
@@ -91,6 +92,7 @@ impl Line {
             chosen: None,
             enabled: true,
             primary: false,
+            stacked: false,
         }
     }
 
@@ -180,6 +182,13 @@ impl Line {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// Each value on a row of its own, for values long enough to wrap: run
+    /// together, where one ends and the next begins has to be hunted for.
+    pub fn stacked(mut self) -> Self {
+        self.stacked = true;
         self
     }
 
@@ -273,8 +282,12 @@ fn draw(ui: &mut Ui, line: &Line, width: f32) -> bool {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (n, part) in line.parts.iter().enumerate() {
-                        if n > 0 {
-                            ui.label("   ");
+                        match (n, line.stacked) {
+                            (0, _) => {}
+                            (_, true) => ui.end_row(),
+                            (_, false) => {
+                                ui.label("   ");
+                            }
                         }
                         if !part.name.is_empty() {
                             // Non-breaking, so a name of two words ("from now
