@@ -30,6 +30,7 @@ mod find;
 mod guide;
 mod inbox;
 mod performance;
+mod returned;
 mod rulesets;
 mod tags;
 mod tasks;
@@ -520,6 +521,8 @@ pub struct App {
     wondering: Vec<Wondering>,
     /// What was last removed, while it can still be put back.
     removed: Option<undo::Removed>,
+    /// What sticks brought back changed. See `returned.rs`.
+    returned: returned::Returned,
     /// What the review inbox keeps beside the questions themselves: which
     /// were put off, what thresholds answered on their own, how many were
     /// answered today. The questions are the vectors above. See
@@ -1574,6 +1577,7 @@ impl App {
             stems_ahead: None,
             wondering: Vec::new(),
             removed: None,
+            returned: returned::Returned::default(),
             later: Vec::new(),
             applied: Vec::new(),
             confirmed: 0,
@@ -1824,6 +1828,7 @@ impl App {
                         app.open_versions(id);
                     }
                 }
+                "returned" => app.show_returned(),
                 // The inbox with something of each kind in it, at the spread
                 // of confidences a real batch comes back with: a picture of
                 // three matches at 99% is a picture of nothing to decide.
@@ -2066,6 +2071,7 @@ impl App {
     /// The middle of the window: the list, the prep editor, or neither.
     fn centre(&mut self, ui: &mut Ui) {
         self.undo_line(ui);
+        self.returned_line(ui);
         self.guide(ui);
         match (self.is_out(Pane::Browser), self.is_out(Pane::Prep)) {
             (false, false) => self.browser(ui),
@@ -2484,10 +2490,15 @@ impl App {
             // Without this the same question comes back on every sync.
             let Some(track) = self.library.get(id) else { continue };
             let settled = (sync::fingerprint(track), self.drive_now.get(&id).cloned());
+            let mine = crate::returned::marks_here(track);
             if let Some(drive) = self.library.drives.get_mut(self.drive) {
                 if let Some(written) = drive.written.iter_mut().find(|w| w.id == id) {
                     written.prep = settled.0;
                     written.theirs = settled.1;
+                    // Read again at the next look, now that this is what the
+                    // two agree on.
+                    written.held = None;
+                    written.mine = Some(mine);
                 }
             }
         }
@@ -2531,7 +2542,10 @@ impl App {
         }
         let found = sync::on_the_drive(&drive.path, &drive, self.config.onelibrary_key());
         let Some(drive) = self.library.drives.get_mut(self.drive) else { return };
-        for written in &mut drive.written {
+        // Not the ones that were carried: nothing was written for those, and a
+        // stamp taken now would record a cue moved on a player as agreed to by
+        // a collection that has never seen it.
+        for written in drive.written.iter_mut().filter(|w| w.theirs.is_none()) {
             if let Some(stamp) = found.get(&written.id) {
                 written.theirs = Some(stamp.clone());
             }
@@ -5321,6 +5335,7 @@ impl App {
                     // What the drive holds for each track now, so the next
                     // sheet can tell a player's edit from this program's own.
                     self.restamp_drive();
+                    self.returned.look_again(&path);
                     if self.config.keep_drives && !is_image {
                         let listing = crate::backup::listing(&path);
                         let state = crate::backup::digest(&listing);
@@ -5347,6 +5362,7 @@ impl App {
                         self.import(kept.adopted.clone());
                     }
                 }
+                Update::DriveLooked(looked) => self.take_what_changed(*looked),
                 Update::Played { drive, root, sessions } => {
                     self.take_history(&drive, &root, sessions);
                     changed = true;
@@ -5679,8 +5695,12 @@ impl App {
                     match result {
                         Ok(()) => {
                             crate::info!("finished {name}{took}");
-                            self.status = "done".into();
-                            self.job_ended(name, began_with);
+                            // Looking at a stick is not something anybody
+                            // asked for. What it found has been said already.
+                            if name != job::DRIVE_CHANGES {
+                                self.status = "done".into();
+                                self.job_ended(name, began_with);
+                            }
                         }
                         Err(message) => {
                             crate::error!("{name} failed{took}: {message}");
@@ -6094,6 +6114,10 @@ impl App {
             .filter_map(|id| self.library.get(*id))
             .map(|track| {
                 let before = drive.written.iter().find(|w| w.id == track.id);
+                // Neither written now nor settled on the sheet, so what was
+                // known about the drive's copy is still what is known.
+                let untouched = before
+                    .filter(|w| carry.carried.contains(&w.id) && !kept_theirs.contains(&w.id));
                 Written {
                     id: track.id,
                     // The collection's prep either way, including for a track
@@ -6109,7 +6133,12 @@ impl App {
                     // files this describes.
                     theirs: match kept_theirs.contains(&track.id) {
                         true => self.drive_now.get(&track.id).cloned(),
-                        false => None,
+                        false => untouched.and_then(|w| w.theirs.clone()),
+                    },
+                    held: untouched.and_then(|w| w.held),
+                    mine: match untouched {
+                        Some(w) => w.mine,
+                        None => Some(crate::returned::marks_here(track)),
                     },
                     // Kept only where the parent's row is: a stem being
                     // written again gets its row back from what the write
@@ -7131,6 +7160,9 @@ impl App {
         if self.versions.is_some() {
             self.versions_sheet(ctx);
         }
+        if self.returned.showing() {
+            self.returned_sheet(ctx);
+        }
         if self.performance {
             self.performance_window(ctx);
         }
@@ -7692,7 +7724,7 @@ impl App {
     /// screen in — so the answer matches what is actually in front of the eye
     /// rather than the order the fields happen to be declared in.
     fn close_top_sheet(&mut self) -> bool {
-        if self.versions.take().is_some() {
+        if self.versions.take().is_some() || self.returned.close() {
             return true;
         }
         if self.tag_update.take().is_some() {
@@ -7839,6 +7871,7 @@ impl App {
         });
         watch.want_listings(listings);
         let Some(found) = watch.newest() else { return };
+        self.look_for_changes(&found);
 
         for crate::watch::Found { root, stamp, listing } in found {
             let name = drive_name(&root, "");
@@ -12307,6 +12340,17 @@ impl App {
                         }
                         ui.separator();
                         if ui
+                            .button("Changes from drives\u{2026}")
+                            .on_hover_text(
+                                "What was changed on a drive while it was away, with a way to \
+                                 undo each one.",
+                            )
+                            .clicked()
+                        {
+                            self.returned.open();
+                            ui.close();
+                        }
+                        if ui
                             .button("Add a drive\u{2026}")
                             .on_hover_text("Point at another mounted USB stick.")
                             .clicked()
@@ -14264,6 +14308,18 @@ impl App {
                         {
                             changed = true;
                         }
+                        ui.label(
+                            RichText::new(policy.blurb()).color(theme::dim()).size(theme::SMALL),
+                        );
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(14.0);
+                    pane_label(ui, "Changes made on a drive");
+                    for policy in crate::config::OnDriveChanges::ALL {
+                        changed |= ui
+                            .radio_value(&mut self.config.on_drive_changes, policy, policy.label())
+                            .changed();
                         ui.label(
                             RichText::new(policy.blurb()).color(theme::dim()).size(theme::SMALL),
                         );
@@ -16592,9 +16648,9 @@ impl App {
         ui.label(
             RichText::new(
                 "Keeping the drive's leaves the track exactly as the deck left it: it is not \
-                 prepared again, and its row and playlists carry through. Nothing here can read \
-                 a player's edits back, so what it changed will not appear in the collection — \
-                 which is why this asks rather than picking for you.",
+                 prepared again, and its row and playlists carry through. What the deck changed \
+                 replaces what is here, and what was here can be put back from the track's \
+                 history.",
             )
             .font(theme::mono(10.0))
             .color(theme::dim()),

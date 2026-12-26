@@ -2384,6 +2384,10 @@ track as changed**, once, because the drive genuinely does not have them.
 
 ### When the player has edited it too
 
+Most of what a player changes has come in before a sync is opened — see
+[what was changed on a stick comes back](#what-was-changed-on-a-stick-comes-back).
+What follows is the last check before anything is written over.
+
 A CDJ-3000X can move a cue, re-grid a track or rename a phrase on the deck, and
 it writes that back to the stick. So a sync is not a copy — it is two sides that
 may both have moved.
@@ -2714,6 +2718,39 @@ rather than links — but the copied half can: `PIONEER` could become one
 `PIONEER.zip` with the links beside it, which is the next step once there are
 enough of these to see what they cost. The log line after each one says how
 much was carried, which is the number that decides it.
+
+## What was changed on a stick comes back
+
+Plug in a stick this collection has synced and it is read, off the window's
+thread, for anything that has changed since: the grid, the hot cues, the memory
+cues, the phrases, and the title, artist, album, genre, key and rating. What was
+changed there and not here comes in. A line above the list says how many tracks,
+with **See changes…** and **Undo import** beside it.
+
+The stick is compared with itself rather than with the collection. The two
+differ without anybody having touched either — a stick keeps a tempo to two
+decimals and a phrase to the beat — so what each part of a track said is noted
+when the two last agreed, and only a part that has moved since is looked at.
+
+It is decided a part at a time. Hot cues set on a deck and a grid slid here are
+two changes and both are kept. The same part changed in both places is a
+question, and nothing is touched until it is answered. So is a stick written
+before those notes were kept whose files have changed since: something did it and
+nothing says what.
+
+**Changes from drives…** in the drive menu lists what has come in, each with an
+**Undo**, and what is waiting on an answer. Undo puts back only what came from
+the stick and only where nobody has changed it since. The older grids, cues and
+phrases are in the track's own history as well. The music files are never
+written: a title from a stick changes the collection, not the tag.
+
+**Settings ▸ Changes made on a drive** is *Import when I plug it in*, or *Ask me
+first*.
+
+A grid that is not one steady tempo still comes back as a tempo and a downbeat,
+because that is all a collection keeps. My Tags and track colours are not
+brought in. A stick this collection has never written is left alone: there is
+nothing to say what on it is a change.
 
 ## What was played comes back
 

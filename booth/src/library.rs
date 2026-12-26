@@ -1661,6 +1661,27 @@ impl Stamp {
     }
 }
 
+/// A digest of each part of a track's prep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marks {
+    pub grid: u64,
+    pub hot: u64,
+    pub memory: u64,
+    pub phrases: u64,
+}
+
+/// What a drive was holding for a track, in digest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub marks: Marks,
+    /// All of its stems' analysis files together.
+    pub stems: u64,
+    /// Its names, key, rating and colour in the databases. `None` when neither
+    /// could be read.
+    #[serde(default)]
+    pub details: Option<u64>,
+}
+
 /// One track as it was written to a drive.
 ///
 /// The fingerprint is what makes an update distinguishable from an addition
@@ -1678,6 +1699,17 @@ pub struct Written {
     /// answered, so nothing is refused on the strength of it.
     #[serde(default)]
     pub theirs: Option<Stamp>,
+    /// What those files and the databases said then, in digest.
+    ///
+    /// `theirs` says a file was touched and this says whether what is in it
+    /// changed, and which part. Absent until the drive has been looked at
+    /// after a write: see [`crate::returned`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+    /// What the collection's own side of it was, part by part, so that a cue
+    /// moved here and a grid slid on a player are two changes and not a clash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mine: Option<Marks>,
     /// The row this track has in the drive's own database.
     ///
     /// Kept because a second write is only given what changed — preparing a

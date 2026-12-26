@@ -70,7 +70,7 @@ fn phrase_words(phrases: &[Phrase]) -> String {
 }
 
 /// The wanted parts of a version, each by the name its tick has.
-fn words(version: &Version, parts: Parts) -> Vec<(&'static str, String)> {
+pub(super) fn words(version: &Version, parts: Parts) -> Vec<(&'static str, String)> {
     [
         (parts.grid, "grid", grid_words(version)),
         (parts.hot, "hot cues", cue_words(&version.hot_cues())),

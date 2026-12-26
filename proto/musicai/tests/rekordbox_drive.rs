@@ -1289,6 +1289,26 @@ mod what_the_collection_knows {
     }
 
     #[test]
+    fn a_grid_slid_by_hand_is_the_grid_that_goes_on_the_drive() {
+        let grid = |name: &str, downbeat_ms| {
+            let (_scratch, drive, analysis) =
+                exported_with(name, Prep { bpm: Some(128.0), downbeat_ms, ..Prep::default() });
+            let dat = on_drive(&drive, &analysis, ".DAT");
+            booth_cli::rekordbox::anlz::read(&dat).unwrap().grid.beats
+        };
+        let tracked = grid("slid-tracked", None);
+        // Set in the tenth bar, a beat and a bit off where the tracker has it.
+        let bar = 1_875;
+        let one = tracked.iter().find(|beat| beat.number == 1).unwrap().time_ms;
+        let phase = (one + 500) % bar;
+        let slid = grid("slid-by-hand", Some(phase + 9 * bar));
+        assert_eq!((slid[0].number, slid[0].time_ms), (1, phase));
+        assert_eq!((slid[4].number, slid[4].time_ms), (1, phase + bar));
+        assert!(slid.iter().all(|beat| beat.tempo_x100 == 12_800));
+        assert!(slid.last().unwrap().time_ms > 59_000, "it runs to the end of the track");
+    }
+
+    #[test]
     fn a_section_renamed_by_hand_is_the_section_that_goes_on_the_drive() {
         // Two sections in milliseconds, as a collection keeps them, against a
         // track the detector would divide differently.
@@ -1373,6 +1393,7 @@ mod what_the_collection_knows {
                 cues: Vec::new(),
                 parts: Vec::new(),
                 beat_ms: Vec::new(),
+                downbeat_ms: None,
                 comment: String::new(),
                 genre: String::new(),
             },

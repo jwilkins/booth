@@ -71,6 +71,10 @@ with a free key.
   only current players have been seen to play a drive from here — a CDJ-3000X, a CDJ-1500X on
   firmware 1.10 and a CDJ-3000 on firmware 3.22; see
   [what it does not do yet](booth/README.md#what-it-does-not-do-yet).)
+- **Brings home what changed on the stick.** Plug it back in and grids, hot cues, memory cues,
+  phrases, names, keys and ratings changed on a deck or another computer are imported, with an
+  undo. Something changed in both places is asked about. (Not yet tried against a real player's
+  edits.)
 - **Keeps a copy of every drive.** Databases and analysis copied, audio hard-linked, so a backup
   of a 64 GB stick costs megabytes. What a player recorded having played comes back as playlists.
   Music on the stick the collection does not have is copied in, and a track the collection
