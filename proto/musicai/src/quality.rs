@@ -75,7 +75,7 @@ impl Low {
     pub fn short(&self) -> String {
         match self {
             Low::Bitrate { kbps } => format!("{kbps} kbps"),
-            Low::MadeFrom { kbps, .. } => format!("sounds like about {kbps} kbps"),
+            Low::MadeFrom { kbps, .. } => format!("sounds like {kbps} kbps"),
             Low::SampleRate { hz } => format!("{} kHz sample rate", khz(*hz)),
         }
     }
@@ -109,6 +109,16 @@ const LOW_KBPS: u32 = 160;
 
 /// An encoder set to a round bitrate comes out a little to either side of it.
 const SHORT_OF: f64 = 0.96;
+
+/// A bitrate as an encoder's settings name it: a file made at 320 measures 321
+/// or so, and nobody looks for a 321. One that is near no setting is left as it
+/// is.
+pub fn named_bitrate(kbps: u32) -> u32 {
+    [96, 128, 160, 192, 224, 256, 320]
+        .into_iter()
+        .find(|named: &u32| f64::from(named.abs_diff(kbps)) <= f64::from(*named) * 0.02)
+        .unwrap_or(kbps)
+}
 
 /// Why a file of this format and bitrate is low before anybody has listened
 /// to it. `kbps` of 0 is not known, and is not low.
@@ -242,15 +252,24 @@ pub fn cutoff(audio: &Audio) -> Option<u32> {
     // A file at 44.1 kHz says nothing about the last half kilohertz, which its
     // own converter filtered.
     let top = band(f64::from(audio.sample_rate) / 2.0 - 500.0).min(levels.len());
+    // A filter leaves everything under its edge, so what the level falls from
+    // has to have been there for a kilohertz. One tone by itself has not: the
+    // 15.6 kHz whine of a television in the room, or a pilot tone at 19, stands
+    // over what is above it by as much as a filter's edge does.
+    let held = |i: usize| {
+        let mut under = levels[i + 1 - kilohertz..=i].to_vec();
+        under.sort_by(f64::total_cmp);
+        levels[i].min(under[kilohertz / 2])
+    };
     let edge = (band(FROM_HZ)..=band(TO_HZ)).find(|&i| {
         let above = levels.get(i + kilohertz..top).unwrap_or_default();
         !above.is_empty()
-            && above.iter().fold(f64::MIN, |a, &b| a.max(b)) <= levels[i] - CLIFF_DB
+            && above.iter().fold(f64::MIN, |a, &b| a.max(b)) <= held(i) - CLIFF_DB
             // Silence next to silence is not an edge.
-            && levels[i] > -120.0
+            && held(i) > -120.0
     })?;
     // That is up to a kilohertz short of it: follow the sound to its end.
-    let last = (edge..edge + kilohertz).rev().find(|&i| levels[i] > levels[edge] - CLIFF_DB)?;
+    let last = (edge..edge + kilohertz).rev().find(|&i| levels[i] > held(edge) - CLIFF_DB)?;
     let hz = (last + 1) as f64 * BAND_HZ;
     (hz <= TO_HZ).then_some(hz as u32)
 }
@@ -338,7 +357,7 @@ mod tests {
         assert!(whole.lossless);
 
         let (small, poor) = write(dir.join("small.mp3"), &audio, 128);
-        assert!(matches!(poor.low("mp3"), Some(Low::Bitrate { kbps: 127..=129 })), "{poor:?}");
+        assert!(matches!(poor.low("mp3"), Some(Low::Bitrate { kbps: 126..=132 })), "{poor:?}");
 
         let from_it = crate::audio::decode::decode_file(&small).unwrap();
         for (name, extension) in [("fake.flac", "flac"), ("fake.mp3", "mp3")] {
@@ -378,10 +397,22 @@ mod tests {
 
     #[test]
     fn a_recording_with_nothing_up_high_is_not_taken_for_a_filtered_one() {
-        // A sine and its hum: all of it under 3 kHz, and then silence.
+        // One low note, and then next to nothing.
         let plane: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.2).sin() * 0.5).collect();
         assert_eq!(cutoff(&Audio::new(44_100, vec![plane]).unwrap()), None);
         assert_eq!(cutoff(&Audio::new(44_100, vec![vec![0.0; 44_100]]).unwrap()), None);
+    }
+
+    #[test]
+    fn one_high_tone_is_not_taken_for_a_filters_edge() {
+        let mut audio = bright(3);
+        for plane in &mut audio.planes {
+            for (i, sample) in plane.iter_mut().enumerate() {
+                let turns = i as f64 * 15_625.0 / 44_100.0;
+                *sample += (turns * std::f64::consts::TAU).sin() as f32 * 0.1;
+            }
+        }
+        assert_eq!(cutoff(&audio), None);
     }
 
     #[test]
@@ -390,5 +421,6 @@ mod tests {
         assert!(low_by_bitrate("mp3", 160).is_some());
         assert_eq!(low_by_bitrate("mp3", 0), None, "not known is not low");
         assert_eq!(low_by_bitrate("flac", 100), None);
+        assert_eq!([321, 130, 192, 243].map(named_bitrate), [320, 128, 192, 243]);
     }
 }

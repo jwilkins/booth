@@ -82,16 +82,27 @@ impl Track {
     /// What the Quality column says.
     pub fn quality_text(&self) -> String {
         let format = self.format.to_uppercase();
+        match (self.quality_note(), self.low_quality()) {
+            (Some(note), Some(Low::MadeFrom { .. } | Low::SampleRate { .. })) => {
+                format!("{format}, {note}")
+            }
+            (Some(kbps), _) => format!("{kbps} {format}"),
+            (None, _) => format,
+        }
+    }
+
+    /// The same without the format, for beside something that names it. There
+    /// is nothing to add about a lossless file that sounds like one.
+    pub fn quality_note(&self) -> Option<String> {
+        if let Some(low @ (Low::MadeFrom { .. } | Low::SampleRate { .. })) = self.low_quality() {
+            return Some(low.short());
+        }
         let lossless = match self.quality() {
             Some(quality) => quality.lossless,
             None => matches!(self.format.as_str(), "flac" | "wav" | "wave" | "aif" | "aiff"),
         };
-        match (self.low_quality(), lossless, self.kbps()) {
-            (Some(low @ Low::MadeFrom { .. }), ..) => format!("{format}, {}", low.short()),
-            (Some(low @ Low::SampleRate { .. }), ..) => format!("{format}, {}", low.short()),
-            (_, false, kbps) if kbps > 0 => format!("{kbps} kbps {format}"),
-            _ => format,
-        }
+        let kbps = booth_cli::quality::named_bitrate(self.kbps());
+        (!lossless && kbps > 0).then(|| format!("{kbps} kbps"))
     }
 
     /// For putting files in order of quality: roughly the bitrate of the MP3
@@ -483,6 +494,58 @@ fn take_file(track: &mut Track, from: &Track) {
     }
 }
 
+/// Bring across what folding duplicates together leaves out: the words, the
+/// remixer, the genre, and a grid or phrases that somebody settled.
+///
+/// `was` is the track that stays as it was before the folding, which is what
+/// says whether it had any of its own.
+fn carry(track: &mut Track, was: &Track, goes: &Track) {
+    if track.remixer.trim().is_empty() {
+        track.remixer.clone_from(&goes.remixer);
+    }
+    // One somebody chose beats one that was heard or read.
+    let chosen = goes.genre_chosen && !was.genre_chosen;
+    if !goes.genre.trim().is_empty() && (was.genre.trim().is_empty() || chosen) {
+        track.genre.clone_from(&goes.genre);
+        track.genre_confidence = goes.genre_confidence;
+        track.genre_chosen = goes.genre_chosen;
+    }
+    let by_hand = |t: &Track| t.words_from == crate::library::WordsFrom::ByHand;
+    if !goes.lyrics.is_empty() && (was.lyrics.is_empty() || (by_hand(goes) && !by_hand(was))) {
+        track.lyrics.clone_from(&goes.lyrics);
+        track.refrains.clone_from(&goes.refrains);
+        track.sounds.clone_from(&goes.sounds);
+        track.lyrics_aligned = goes.lyrics_aligned;
+        track.words_from = goes.words_from;
+        track.heard_surely = goes.heard_surely;
+        track.language.clone_from(&goes.language);
+        track.instrumental = goes.instrumental;
+    }
+    // Set on a beat by hand, or brought from rekordbox.
+    let settled = |t: &Track| {
+        t.has_grid && (t.from_rekordbox.grid || t.downbeat_ms.is_some() || !t.beat_marks.is_empty())
+    };
+    if goes.has_grid && (!was.has_grid || (settled(goes) && !settled(was))) {
+        track.bpm = goes.bpm;
+        track.has_grid = true;
+        track.grid_confidence = goes.grid_confidence;
+        track.beats = goes.beats;
+        track.beat_ms.clone_from(&goes.beat_ms);
+        track.downbeat_ms = goes.downbeat_ms;
+        track.beat_marks.clone_from(&goes.beat_marks);
+        track.tempo_octave.clone_from(&goes.tempo_octave);
+        track.from_rekordbox.grid = goes.from_rekordbox.grid;
+    }
+    let theirs = goes.from_rekordbox.phrases && !was.from_rekordbox.phrases;
+    if !goes.phrases.is_empty() && (was.phrases.is_empty() || theirs) {
+        track.phrases.clone_from(&goes.phrases);
+        track.from_rekordbox.phrases = goes.from_rekordbox.phrases;
+    }
+    if track.cues == goes.cues {
+        track.from_rekordbox.cues |= goes.from_rekordbox.cues;
+    }
+}
+
 /// Make a swap in the collection. No file is touched.
 ///
 /// The track that knows the most about the record is the one that stays, as
@@ -539,7 +602,11 @@ pub fn swap(library: &mut Library, library_path: &Path, offer: &Offer) -> Result
     if yours(gone) && !yours(kept) {
         picks.insert(Field::Cues, Side::Other);
     }
+    let (stays, goes) = (library.get(kept).cloned(), library.get(gone).cloned());
     library.merge_copy(kept, gone, &picks);
+    if let (Some(track), Some(was), Some(goes)) = (library.get_mut(kept), stays, goes) {
+        carry(track, &was, &goes);
+    }
     library.remove(gone);
     if let Some(track) = library.get_mut(kept) {
         take_file(track, &to);
@@ -964,6 +1031,40 @@ mod tests {
     }
 
     #[test]
+    fn what_only_the_track_that_goes_knew_is_on_the_one_that_stays() {
+        let folder = Folder::new("carry");
+        let (mut library, mp3, flac, offer) = prepared(&folder);
+        let track = library.get_mut(mp3).unwrap();
+        (track.remixer, track.genre, track.genre_chosen) = ("Kowton".into(), "Techno".into(), true);
+        track.lyrics =
+            vec![crate::library::Lyric { start_ms: 500, end_ms: 900, text: "hey".into() }];
+        (track.has_grid, track.bpm) = (true, 130.0);
+        // The FLAC knows more, was analysed, and heard another genre.
+        let track = library.get_mut(flac).unwrap();
+        (track.artist, track.title, track.album) = ("Batu".into(), "Reez".into(), "X".into());
+        (track.year, track.tags, track.analyzed) = (Some(2016), vec!["a".into(), "b".into()], true);
+        (track.genre, track.has_grid, track.bpm) = ("House".into(), true, 65.0);
+        let done = swap(&mut library, &folder.0, &offer).unwrap();
+        assert_eq!(done.kept, flac);
+        let track = library.get(flac).unwrap();
+        assert_eq!((track.remixer.as_str(), track.genre.as_str()), ("Kowton", "Techno"));
+        assert_eq!((track.lyrics[0].start_ms, track.lyrics[0].end_ms), (475, 875));
+        // The downbeat was set by hand, so the grid under it goes with it.
+        assert_eq!((track.bpm, track.downbeat_ms), (130.0, Some(975)));
+    }
+
+    #[test]
+    fn a_better_file_that_is_not_there_is_not_swapped_to() {
+        let folder = Folder::new("absent");
+        let (mut library, ..) = prepared(&folder);
+        let (_, _, _, offer) = prepared(&folder);
+        std::fs::remove_file(&offer.to.1).unwrap();
+        let before = library.clone();
+        assert!(swap(&mut library, &folder.0, &offer).is_err());
+        assert_eq!(library.tracks, before.tracks);
+    }
+
+    #[test]
     fn only_a_file_nothing_plays_from_is_left_behind() {
         let folder = Folder::new("left");
         let (mut library, mp3, _, offer) = prepared(&folder);
@@ -992,7 +1093,7 @@ mod tests {
             Quality { kbps: 320, sample_rate: 44_100, cutoff_hz: Some(16_750), lossless: false };
         track.heard = Some(Box::new(Heard { audio_hash: "one".into(), secs: 60.0, quality }));
         track.bitrate_kbps = 320;
-        assert_eq!(track.quality_text(), "MP3, sounds like about 128 kbps");
+        assert_eq!(track.quality_text(), "MP3, sounds like 128 kbps");
         track.audio_hash = "another".into();
         assert_eq!((track.quality(), track.low_quality()), (None, None));
     }
