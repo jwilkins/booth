@@ -3934,7 +3934,12 @@ mod tests {
         let mut library = crate::library::Library::new();
         let gone = library.add(Path::new("/old/Peverelist/Sirens.flac"));
         library.get_mut(gone).unwrap().bytes = 10;
-        let queue = crate::missing::queue(&library, &crate::missing::Here::default(), |_| false);
+        let queue = crate::missing::queue(
+            &library,
+            Path::new(""),
+            &crate::missing::Here::default(),
+            |_| false,
+        );
         let (tx, rx) = channel();
         let reporter =
             Channel { tx, cancel: Arc::new(AtomicBool::new(false)), wake: Arc::new(|| {}) };
@@ -3997,7 +4002,9 @@ mod tests {
         (track.bytes, track.audio_hash) = (read.bytes, read.audio_hash.clone());
         (track.artist, track.title) = ("Peverelist".into(), "Sirens".into());
         let queue =
-            crate::missing::queue(&library, &crate::missing::Here::default(), |p| p.exists());
+            crate::missing::queue(&library, Path::new(""), &crate::missing::Here::default(), |p| {
+                p.exists()
+            });
         let (tx, rx) = channel();
         let reporter =
             Channel { tx, cancel: Arc::new(AtomicBool::new(false)), wake: Arc::new(|| {}) };

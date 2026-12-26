@@ -74,7 +74,11 @@ fn a_folder_of_music_becomes_a_drive_a_player_can_read() {
         *collection.get_mut(id).unwrap() = record;
     }
     assert_eq!(collection.tracks.len(), 2);
-    assert_eq!(collection.unprepared_count(), 2, "nothing has been listened to yet");
+    assert_eq!(
+        collection.tracks.iter().filter(|t| t.unprepared()).count(),
+        2,
+        "nothing has been listened to yet"
+    );
 
     // -- analyse: every track gets a grid, phrases and cues
     for id in collection.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
@@ -90,7 +94,11 @@ fn a_folder_of_music_becomes_a_drive_a_player_can_read() {
         track.phrases = analyzed.6;
         track.analyzed = true;
     }
-    assert_eq!(collection.unprepared_count(), 0, "everything should have a grid now");
+    assert_eq!(
+        collection.tracks.iter().filter(|t| t.unprepared()).count(),
+        0,
+        "everything should have a grid now"
+    );
     for track in &collection.tracks {
         assert!(track.bpm > 0.0, "{} has no tempo", track.title);
         assert!(!track.cues.is_empty(), "{} has no cues", track.title);
