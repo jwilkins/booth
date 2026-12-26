@@ -11,6 +11,64 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.2.8 — 25 December 2026
+
+A sync that keeps the playlists another computer put on a USB drive, earlier
+grids, cues and phrases that can be put back, track lengths in the list, and
+missing files in the sidebar.
+
+**USB drives**
+
+- Syncing a drive that another computer had written took every other playlist
+  off the player, leaving the music there with nothing listing it. Playlists and
+  tracks that this collection didn't put on the drive now stay, whether another
+  copy of Booth or rekordbox did, and **Keep** on the sync sheet names them.
+- To put back what an earlier sync took off, open **Sync** on the computer that
+  put it there. **Put back** counts the tracks still on the drive that nothing
+  lists, and **Write to drive** lists them again without copying them. Every
+  computer that writes to the drive needs this version, because an older one
+  still drops them.
+- A playlist of the same name in the same folder becomes one: this collection's
+  order, then the rest of what was in it.
+- A playlist you renamed or deleted since the drive was last written stays on it
+  the first time, because older versions didn't record which were theirs.
+- **Take these off the drive** makes the drive only this collection's, for one
+  write. The drive's databases are copied to `~/.cache/booth/drive-databases/`
+  before that, and before a write that keeps things.
+- A drive whose databases can't be read isn't written unless you tick **Write
+  without keeping it**.
+- `booth-cli add` no longer fails on some drives rekordbox wrote.
+
+**Earlier grids, cues and phrases**
+
+- Each time a track's grid, hot cues, memory cues or phrases change, the way
+  they were is kept, up to 100 for each track. **Restore grid, cues or
+  phrases…**, on the selected track and in its right-click menu, shows them and
+  puts back the ones you tick. What a restore replaces is kept too.
+- It starts with this version, so changes made before it can't be brought back.
+
+**The list**
+
+- A **Length** column, after Title, which sorts. Until a track is analysed the
+  length is the one its file gives.
+- Numbers keep their width when the window or a panel is resized, and the names
+  share the rest. Where there is no room, whole columns drop out, Stems first,
+  and come back when there is. The header's right-click menu marks them **(no
+  room)**.
+- A column can be dragged as wide as there is room for, and double-clicking its
+  boundary fits it to what is in it.
+- Number columns go back to their usual widths once, the first time this version
+  opens.
+
+**Missing files**
+
+- **Missing**, in the sidebar's collection section, counts and lists the tracks
+  whose file isn't where the collection says. It keeps itself up to date as
+  drives come and go.
+- Location shows a path from its beginning, in red where the file isn't there.
+- A folder whose name only starts like your home folder's is no longer shortened
+  to `~`.
+
 ## 0.2.7 — 24 December 2026
 
 rekordbox's phrases read as rekordbox has them, a way to put your ruleset's hot
