@@ -27068,6 +27068,55 @@ mod tests {
         }
 
         #[test]
+        fn copies_nobody_has_analysed_get_their_length_from_the_file_once_they_are_shown() {
+            let (mut app, dir, keep, other) = two_copies("dupe-header");
+            for id in [keep, other] {
+                // Three seconds of silence, written a minute ago: one written
+                // just now is left alone, in case somebody is still writing it.
+                let track = app.library.get_mut(id).unwrap();
+                track.path.set_extension("wav");
+                track.duration_secs = 0.0;
+                let (rate, bytes) = (8_000u32, 3 * 8_000u32);
+                let mut wav = Vec::new();
+                wav.extend(b"RIFF");
+                wav.extend((36 + bytes).to_le_bytes());
+                wav.extend(b"WAVEfmt ");
+                wav.extend(16u32.to_le_bytes());
+                wav.extend([1, 0, 1, 0]);
+                wav.extend(rate.to_le_bytes());
+                wav.extend(rate.to_le_bytes());
+                wav.extend([1, 0, 8, 0]);
+                wav.extend(b"data");
+                wav.extend(bytes.to_le_bytes());
+                wav.resize(wav.len() + bytes as usize, 128);
+                std::fs::write(&track.path, wav).unwrap();
+                let file = std::fs::File::options().write(true).open(&track.path).unwrap();
+                let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+                file.set_modified(earlier).unwrap();
+            }
+            app.duplicates = Some(Dupes::default());
+            let mut harness = Harness::new_ui_state(
+                |ui, app: &mut App| {
+                    let ctx = ui.ctx().clone();
+                    app.duplicates_sheet(&ctx);
+                },
+                app,
+            );
+            harness.run();
+            assert_eq!(harness.query_all_by_label_contains("length not read yet").count(), 2);
+            for _ in 0..500 {
+                harness.state_mut().take_reread();
+                if harness.state().library.get(other).unwrap().duration_secs > 0.0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            harness.run();
+            assert_eq!(harness.query_all_by_label_contains("0:03 \u{00B7} ").count(), 2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn resting_on_a_copy_shows_what_is_known_about_it() {
             let (mut app, dir, _, other) = two_copies("dupe-popup");
             app.library.get_mut(other).unwrap().genre = "Dubstep".into();
