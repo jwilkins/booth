@@ -149,18 +149,18 @@ else
 	unset BOOTH_WHISPER_CLI BOOTH_WHISPER_LICENSE
 fi
 
-# -- demucs, so separating stems needs nothing installed --------------------
+# -- the separators, so making stems needs nothing installed ----------------
 #
-# Its own Python, PyTorch and demucs, for Apple silicon: see
+# A Python with PyTorch, demucs and mlx-audio-separator, for Apple silicon: see
 # scripts/bundle-demucs.sh for why not Intel, and for what is pinned. About
-# 380 MB in the bundle and a hundred in the disk image, against a separation
+# 670 MB in the bundle and 170 in the disk image, against a separation
 # that otherwise starts with a Python install. Not fatal, for the reason the
 # recogniser is not.
-echo "==> building demucs"
+echo "==> building the separators"
 if "$REPO/scripts/bundle-demucs.sh" "$DIST/demucs"; then
 	export BOOTH_DEMUCS_DIR=$DIST/demucs
 else
-	echo "::warning::demucs did not build; this app has no separator of its own"
+	echo "::warning::demucs and mlx-audio-separator did not build; this app has no separator of its own"
 	unset BOOTH_DEMUCS_DIR
 fi
 

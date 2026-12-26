@@ -287,8 +287,13 @@ pub fn locate(program: &OsStr) -> Option<PathBuf> {
         if Path::new(program).components().count() > 1 {
             return None;
         }
-        let candidate = pipx_bin_dir()?.join(program);
-        candidate.is_file().then_some(candidate)
+        // Homebrew's too: an app started from the Finder inherits launchd's
+        // `PATH`, `/usr/bin:/bin:/usr/sbin:/sbin`, and not the shell's.
+        pipx_bin_dir()
+            .into_iter()
+            .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
     })
 }
 

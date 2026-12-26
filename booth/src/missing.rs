@@ -217,6 +217,58 @@ impl Here {
     }
 }
 
+/// The drive a path is on, by the name it mounts under, plugged in or not:
+/// `/Volumes/NAME/…` on a Mac, `/media/USER/NAME/…` and
+/// `/run/media/USER/NAME/…` on Linux.
+pub fn drive_of(path: &Path) -> Option<String> {
+    let mut parts = path.components().skip(1).map(|c| c.as_os_str());
+    let name = match parts.next()?.to_str()? {
+        "Volumes" => parts.next(),
+        "media" => parts.nth(1),
+        "run" if parts.next()? == "media" => parts.nth(1),
+        _ => None,
+    };
+    path.is_absolute().then_some(name?.to_string_lossy().into_owned())
+}
+
+/// The tracks on a drive that the collection has its own copy of, each with
+/// that copy.
+///
+/// The same recording by the hash of its audio, so retagging either changes
+/// nothing. The collection's own is one in `library_path`, which may itself be
+/// on a drive, or anywhere on this computer's disk. It has to be there: a
+/// drive's copy of a file that has gone is the only one left, and hiding it
+/// would hide the way back.
+///
+/// `there` is asked only about files that would stand in for one on a drive.
+pub fn drive_copies(
+    library: &Library,
+    library_path: &Path,
+    there: impl Fn(&Path) -> bool,
+) -> HashMap<u32, u32> {
+    let own_library = !library_path.as_os_str().is_empty();
+    // An empty hash is a file nobody has read, which is evidence of nothing.
+    let (away, own): (Vec<&Track>, Vec<&Track>) = library
+        .tracks
+        .iter()
+        .filter(|t| {
+            t.parent.is_none() && !t.audio_hash.is_empty() && !t.path.as_os_str().is_empty()
+        })
+        .partition(|t| {
+            drive_of(&t.path).is_some() && !(own_library && t.path.starts_with(library_path))
+        });
+    let wanted: std::collections::HashSet<&str> =
+        away.iter().map(|t| t.audio_hash.as_str()).collect();
+    let mut kept: HashMap<&str, u32> = HashMap::new();
+    for track in own {
+        let hash = track.audio_hash.as_str();
+        if wanted.contains(hash) && !kept.contains_key(hash) && there(&track.path) {
+            kept.insert(hash, track.id);
+        }
+    }
+    away.iter().filter_map(|t| Some((t.id, *kept.get(t.audio_hash.as_str())?))).collect()
+}
+
 /// Where `was` is, as this computer sees it.
 pub fn whereabouts(was: &str, here: &Here) -> Whereabouts {
     let service = service_of(was);
@@ -229,16 +281,9 @@ pub fn whereabouts(was: &str, here: &Here) -> Whereabouts {
     }
     let parts: Vec<String> =
         path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    // `/Volumes/NAME/…` on a Mac, `/media/USER/NAME/…` and `/run/media/USER/NAME/…`
-    // on Linux. Plugged in, it would not be missing, so a drive that is
-    // mounted now is not the answer.
-    let drive = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["/", "Volumes", name, ..] => Some(name.to_string()),
-        ["/", "media", _, name, ..] => Some(name.to_string()),
-        ["/", "run", "media", _, name, ..] => Some(name.to_string()),
-        _ => None,
-    };
-    if let Some(name) = drive {
+    // Plugged in, it would not be missing, so a drive that is mounted now is
+    // not the answer.
+    if let Some(name) = drive_of(path) {
         let plugged =
             here.volumes.iter().any(|v| v.file_name().is_some_and(|n| n == name.as_str()));
         if !plugged {
@@ -301,12 +346,23 @@ pub fn rating_of(track: &Track) -> u8 {
 /// Everything missing, most missed first.
 ///
 /// `exists` is asked about each track's file — a parameter so the tests can
-/// say which files are there without making them.
-pub fn queue(library: &Library, here: &Here, exists: impl Fn(&Path) -> bool) -> Vec<Missing> {
+/// say which files are there without making them. A copy on a drive of
+/// something the collection has is not missing: see [`drive_copies`].
+pub fn queue(
+    library: &Library,
+    library_path: &Path,
+    here: &Here,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<Missing> {
     let mut found: Vec<Missing> = Vec::new();
+    let copies = drive_copies(library, library_path, &exists);
     for track in &library.tracks {
         // A stem is not a record anybody bought; its parent is.
-        if track.parent.is_some() || track.path.as_os_str().is_empty() || exists(&track.path) {
+        if track.parent.is_some()
+            || track.path.as_os_str().is_empty()
+            || copies.contains_key(&track.id)
+            || exists(&track.path)
+        {
             continue;
         }
         let was = track.path.to_string_lossy().into_owned();
@@ -1786,13 +1842,53 @@ mod tests {
             ..Wanted::default()
         });
 
-        let queue = queue(&library, &here(), |path| path.starts_with("/here"));
+        let queue = queue(&library, Path::new(""), &here(), |path| path.starts_with("/here"));
         let order: Vec<&str> = queue.iter().map(|m| m.was.as_str()).collect();
         assert_eq!(
             order,
             ["/gone/d.flac", "/gone/b.flac", "/v4/catalog/tracks/1/", "/gone/a.flac"],
             "five stars first, the more played of those first, and a file that is there not at all"
         );
+    }
+
+    /// A collection of files by path, each with the hash of its audio.
+    fn holding(files: &[(&str, &str)]) -> Library {
+        let mut library = Library::new();
+        for (path, hash) in files {
+            let id = library.add(Path::new(path));
+            library.get_mut(id).unwrap().audio_hash = hash.to_string();
+        }
+        library
+    }
+
+    #[test]
+    fn a_copy_on_a_drive_is_not_missing_while_the_collection_has_the_same_audio() {
+        let library = holding(&[
+            ("/Volumes/OLD/a.flac", "A"),
+            ("/Users/dj/Music/a.flac", "A"),
+            ("/Volumes/OLD/b.flac", "B"),
+            ("/Users/dj/Music/b.flac", "OTHER"),
+            // Never read, either of them, so nothing says they are the same.
+            ("/Volumes/OLD/c.flac", ""),
+            ("/Users/dj/Music/c.flac", ""),
+        ]);
+        let missing = |there: &dyn Fn(&Path) -> bool| -> Vec<String> {
+            queue(&library, Path::new(""), &here(), there).into_iter().map(|m| m.was).collect()
+        };
+        let mut found = missing(&|p| p.starts_with("/Users"));
+        found.sort();
+        assert_eq!(found, ["/Volumes/OLD/b.flac", "/Volumes/OLD/c.flac"]);
+        // With the collection's own gone as well, both are.
+        assert!(missing(&|_| false).contains(&"/Volumes/OLD/a.flac".to_string()));
+    }
+
+    #[test]
+    fn a_library_folder_on_a_drive_is_the_collection_and_not_a_copy_of_it() {
+        let library =
+            holding(&[("/Volumes/OLD/a.flac", "A"), ("/Volumes/MUSIC/Booth/a.flac", "A")]);
+        let copies = |at: &str| drive_copies(&library, Path::new(at), |_| true);
+        assert_eq!(copies("/Volumes/MUSIC/Booth"), HashMap::from([(1, 2)]));
+        assert!(copies("/Users/dj/Music").is_empty(), "two drives, and neither is the collection");
     }
 
     #[test]

@@ -628,6 +628,23 @@ fn stems_options(ui: &mut egui::Ui, settings: &mut Settings) {
         })
         .weak(),
     );
+    if args.backend == Backend::Roformer {
+        ui.horizontal(|ui| {
+            ui.label("Program");
+            let mut shown = args
+                .roformer
+                .roformer_bin
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            let edit = egui::TextEdit::singleline(&mut shown)
+                .hint_text("audio-separator or mlx-audio-separator, if not found by itself");
+            if ui.add(edit).changed() {
+                let named = shown.trim();
+                args.roformer.roformer_bin = (!named.is_empty()).then(|| PathBuf::from(named));
+            }
+        });
+    }
 
     ui.horizontal(|ui| {
         ui.label("Write");

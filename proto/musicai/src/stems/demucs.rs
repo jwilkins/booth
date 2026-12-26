@@ -26,6 +26,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::audio::decode::decode_file;
 use crate::audio::Audio;
+use crate::fetch;
 
 use super::StemSet;
 
@@ -37,15 +38,21 @@ use super::StemSet;
 /// the app running under Rosetta can still start it, since it is a process of
 /// its own, and on an Intel Mac it is passed over for a demucs on the path.
 pub fn bundled() -> Option<PathBuf> {
-    let launcher = in_the_app(&std::env::current_exe().ok()?)?;
+    carried("demucs")
+}
+
+/// One of the launchers in the bundle's Python, by name, where it is there
+/// and this Mac can run it: demucs, and the RoFormer's program beside it.
+pub(super) fn carried(launcher: &str) -> Option<PathBuf> {
+    let launcher = in_the_app(&std::env::current_exe().ok()?, launcher)?;
     (launcher.is_file() && on_apple_silicon()).then_some(launcher)
 }
 
-/// Where the bundled launcher is, for a program at `exe` inside an app:
-/// `Contents/MacOS/<exe>` to `Contents/Resources/demucs/bin/demucs`.
-fn in_the_app(exe: &Path) -> Option<PathBuf> {
+/// Where a bundled launcher is, for a program at `exe` inside an app:
+/// `Contents/MacOS/<exe>` to `Contents/Resources/demucs/bin/<launcher>`.
+fn in_the_app(exe: &Path, launcher: &str) -> Option<PathBuf> {
     let contents = exe.parent()?.parent()?;
-    Some(contents.join("Resources").join("demucs").join("bin").join("demucs"))
+    Some(contents.join("Resources").join("demucs").join("bin").join(launcher))
 }
 
 /// Whether this Mac is Apple silicon, whatever this program was built for.
@@ -122,6 +129,19 @@ impl Config {
     }
 }
 
+/// Whether every file of `model` is where torch keeps it, and so demucs should
+/// be kept off the network.
+///
+/// demucs 4.1.0 looks on the Hugging Face hub first, and falls back to torch's
+/// folder only when that fails. Left alone it downloads its model a second
+/// time, from somewhere nobody was asked about, with the copy Booth fetched
+/// sitting unread. Told the hub is offline it uses a hub copy it already has,
+/// or else fails at once (0.1 s, measured with huggingface-hub 2.6.0) and
+/// reads torch's.
+fn weights_in(model: &str, torch: &Path) -> bool {
+    fetch::demucs_weights(model).is_some_and(|files| fetch::missing(files, torch).is_empty())
+}
+
 /// Separate `input` by invoking demucs, reporting progress as it goes.
 ///
 /// Takes the path rather than decoded audio because demucs reads files itself.
@@ -153,6 +173,9 @@ pub fn separate(input: &Path, config: &Config, on_progress: &dyn Fn(u8)) -> Resu
         command.arg("-d").arg(device);
     }
     command.arg(&input);
+    if fetch::torch_checkpoints_dir().is_some_and(|dir| weights_in(&config.model, &dir)) {
+        command.env("HF_HUB_OFFLINE", "1");
+    }
 
     // Piped rather than inherited so that a GUI caller does not have demucs
     // writing over its terminal, and so the progress bar can be read as it is
@@ -346,12 +369,12 @@ mod tests {
     #[test]
     fn the_bundled_demucs_is_looked_for_in_the_apps_resources() {
         assert_eq!(
-            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth")),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth"), "demucs"),
             Some(PathBuf::from("/Applications/Booth.app/Contents/Resources/demucs/bin/demucs"))
         );
         assert_eq!(
-            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth-cli")),
-            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth")),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth-cli"), "demucs"),
+            in_the_app(Path::new("/Applications/Booth.app/Contents/MacOS/booth"), "demucs"),
             "the command-line tool finds the same one"
         );
     }
@@ -362,6 +385,22 @@ mod tests {
         assert_eq!(bundled(), None);
     }
     use std::sync::Mutex;
+
+    #[test]
+    fn demucs_is_kept_off_the_network_only_once_all_of_its_model_is_here() {
+        let dir = std::env::temp_dir().join(format!("booth-demucs-has-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = fetch::demucs_weights("htdemucs_ft").unwrap();
+        for file in files {
+            assert!(!weights_in("htdemucs_ft", &dir), "with {} still to come", file.file);
+            std::fs::write(dir.join(file.file), b"weights").unwrap();
+        }
+        assert!(weights_in("htdemucs_ft", &dir));
+        assert!(!weights_in("htdemucs", &dir), "a different model");
+        assert!(!weights_in("mdx_extra", &dir), "one this knows nothing of");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A tqdm bar, drawn the way demucs draws one: carriage returns, no
     /// newline until it is finished.

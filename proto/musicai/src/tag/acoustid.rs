@@ -84,7 +84,7 @@ impl Client {
     }
 
     /// Identify a fingerprint, returning candidates best-first.
-    pub fn lookup(&mut self, fingerprint: &Fingerprint) -> Result<Vec<Candidate>> {
+    pub fn lookup(&self, fingerprint: &Fingerprint) -> Result<Vec<Candidate>> {
         if self.api_key.trim().is_empty() {
             bail!(
                 "no AcoustID API key. Get a free one at https://acoustid.org/new-application \
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn missing_key_is_reported_before_any_request() {
-        let mut client = Client::new("  ".to_string(), Duration::from_millis(1));
+        let client = Client::new("  ".to_string(), Duration::from_millis(1));
         let fingerprint = Fingerprint { compressed: "x".into(), duration_secs: 100 };
         let err = client.lookup(&fingerprint).unwrap_err();
         assert!(err.to_string().contains("acoustid.org/new-application"), "{err}");

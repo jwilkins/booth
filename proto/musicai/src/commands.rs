@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
 use crate::analysis;
@@ -309,6 +309,25 @@ fn is_ours(ours: &[Put], file_path: &str) -> bool {
     ours.iter().flat_map(|put| &put.files).any(|file| file.eq_ignore_ascii_case(file_path))
 }
 
+/// Whether the file already on the drive under this one's name is this one.
+///
+/// By the audio and not by what it is called. A title is somebody's opinion
+/// and changes, so one that differs is not another song and one that agrees is
+/// not the same one. It is only gone by where the audio cannot be read.
+fn same_song(
+    args: &ExportArgs,
+    prepared: &Prepared,
+    from: &Path,
+    there: &crate::rekordbox::pdb::Track,
+) -> bool {
+    let titles = || prepared.track.as_ref().is_some_and(|track| track.title == there.title);
+    let Some(root) = &args.drive else { return titles() };
+    let at = root.join(there.file_path.trim_start_matches('/'));
+    // Listed and not there: nothing would be copied over.
+    !at.exists()
+        || crate::recording::compare(from, &at).map_or_else(|_| titles(), |same| same.is_some())
+}
+
 /// Build a drive: the audio, the analysis files, and the database that indexes
 /// them.
 /// Returns the drive's rows and the files they were made from, so that a
@@ -428,7 +447,10 @@ pub fn export(
                         // Another song somebody else put there, whose name
                         // happens to be the same. Copying this one over it
                         // would leave their playlists playing it.
-                        Some(row) if row.title != track.title && !is_ours(ours, &row.file_path) => {
+                        Some(row)
+                            if !is_ours(ours, &row.file_path)
+                                && !same_song(args, &prepared, path, row) =>
+                        {
                             failures.push((
                                 path.clone(),
                                 anyhow::anyhow!(
@@ -1676,13 +1698,22 @@ fn prepare(
         Some((bytes, _)) => bytes.len() as u32,
         None => std::fs::metadata(path).map(|m| m.len() as u32).unwrap_or(0),
     };
+    // Only for the record itself: a stem is looked up under its parent, whose
+    // title would make four rows of one name. The folder above stays the one
+    // the tags give, so that a corrected artist is a changed row and not a
+    // second copy of the audio somewhere else on the drive.
+    let named = supplied.filter(|_| parent.is_none());
+    let said = |of: fn(&crate::export::Prep) -> &String| {
+        named.map(of).filter(|name| !name.is_empty()).cloned()
+    };
     let track = pdb::Track {
         id,
-        title: metadata.title.clone().unwrap_or_else(|| stem_of(filename)),
-        artist,
-        album: metadata
-            .album
-            .clone()
+        title: said(|prep| &prep.title)
+            .or_else(|| metadata.title.clone())
+            .unwrap_or_else(|| stem_of(filename)),
+        artist: said(|prep| &prep.artist).unwrap_or(artist),
+        album: said(|prep| &prep.album)
+            .or_else(|| metadata.album.clone())
             .or_else(|| parent_tags.as_ref().and_then(|tags| tags.album.clone()))
             .unwrap_or_default(),
         key: key.clone(),
@@ -1715,12 +1746,11 @@ fn prepare(
         file_size,
         track_number: metadata.track_number.unwrap_or(0),
         disc_number: metadata.disc_number.unwrap_or(0) as u16,
-        year: metadata
-            .date
-            .as_deref()
-            .and_then(|d| d.get(..4))
-            .and_then(|y| y.parse().ok())
+        year: named
+            .and_then(|prep| prep.year?.try_into().ok())
+            .or_else(|| metadata.date.as_deref()?.get(..4)?.parse().ok())
             .unwrap_or(0),
+        rating: named.map(|prep| prep.rating).unwrap_or_default(),
         ..pdb::Track::default()
     };
 
@@ -2315,10 +2345,10 @@ pub fn stems(args: &StemsArgs, reporter: &dyn Reporter) -> Result<()> {
 pub fn stems_files(args: &StemsArgs, files: &[PathBuf], reporter: &dyn Reporter) -> Result<()> {
     let config = dsp::Config::from(&args.dsp);
 
-    // Resolve demucs once, before any work starts. Doing it per file would ask
+    // Resolve the separator once, before any work starts. Doing it per file would ask
     // the same question repeatedly, and finding out that it is missing after
     // separating half a library would be worse still.
-    let demucs_bin = match args.backend {
+    let separator_bin = match args.backend {
         Backend::Demucs => Some(install::ensure_available(
             args.demucs.demucs_bin.as_os_str(),
             args.demucs.install_demucs,
@@ -2327,18 +2357,9 @@ pub fn stems_files(args: &StemsArgs, files: &[PathBuf], reporter: &dyn Reporter)
         // Found rather than installed: a Python program with PyTorch behind
         // it is not something to put on somebody's machine from here, and
         // the error says what to type.
-        Backend::Roformer => Some(
-            install::locate(args.roformer.roformer_bin.as_os_str())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "{} is not installed or not on PATH. Install it with \
-                         `pipx install \"audio-separator[cpu]\"` (`[gpu]` on an NVIDIA card), \
-                         point at it with --roformer-bin, or use --backend demucs or dsp.",
-                        args.roformer.roformer_bin.display()
-                    )
-                })?
-                .into_os_string(),
-        ),
+        Backend::Roformer => {
+            Some(roformer::find(args.roformer.roformer_bin.as_deref())?.into_os_string())
+        }
     };
 
     let encode = EncodeOptions {
@@ -2364,7 +2385,7 @@ pub fn stems_files(args: &StemsArgs, files: &[PathBuf], reporter: &dyn Reporter)
         if progress.cancelled() {
             break;
         }
-        match separate_one(path, args, &config, &encode, demucs_bin.as_deref(), reporter) {
+        match separate_one(path, args, &config, &encode, separator_bin.as_deref(), reporter) {
             Ok(written) => {
                 for line in written {
                     reporter.event(Event::Line(line));
@@ -2385,7 +2406,7 @@ fn separate_one(
     args: &StemsArgs,
     config: &dsp::Config,
     encode: &EncodeOptions,
-    demucs_bin: Option<&std::ffi::OsStr>,
+    separator_bin: Option<&std::ffi::OsStr>,
     reporter: &dyn Reporter,
 ) -> Result<Vec<String>> {
     let track = path
@@ -2416,7 +2437,7 @@ fn separate_one(
             let work_dir = args.out_dir.join(".demucs-work");
             let mut demucs_config = demucs::Config::new(work_dir.clone());
             // Already resolved, and possibly to somewhere not on PATH.
-            demucs_config.program = demucs_bin
+            demucs_config.program = separator_bin
                 .map(|p| p.to_os_string())
                 .unwrap_or_else(|| args.demucs.demucs_bin.clone().into_os_string());
             demucs_config.model = args.model();
@@ -2437,9 +2458,10 @@ fn separate_one(
         Backend::Roformer => {
             let work_dir = args.out_dir.join(".roformer-work");
             let mut config = roformer::Config::new(work_dir.clone());
-            config.program = demucs_bin
-                .map(|p| p.to_os_string())
-                .unwrap_or_else(|| args.roformer.roformer_bin.clone().into_os_string());
+            // Already resolved, before the first file was started.
+            if let Some(program) = separator_bin {
+                config.program = program.to_os_string();
+            }
             config.vocal_model = args.roformer.roformer_model.clone();
             config.rest_model = args.rest_model();
             config.shifts = args.shifts();

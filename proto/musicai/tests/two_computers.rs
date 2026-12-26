@@ -162,14 +162,11 @@ fn another_song_of_the_same_name_is_not_copied_over() {
     let elsewhere = scratch.path("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let other = elsewhere.join("a.flac");
-    std::fs::copy(&song, &other).unwrap();
-    booth_cli::tag::write_tags(
-        &other,
-        &booth_cli::tag::Metadata { title: Some("Another".into()), ..Default::default() },
-        booth_cli::tag::OnExisting::Overwrite,
-        None,
-    )
-    .unwrap();
+    // The same length and the same title, and something else to listen to.
+    let mut audio = booth_cli::audio::decode::decode_file(&song).unwrap();
+    audio.planes.iter_mut().for_each(|plane| plane.reverse());
+    let codec = booth_cli::audio::encode::Codec::Flac;
+    booth_cli::audio::encode::write_file(&other, &audio, codec, &Default::default()).unwrap();
     let drive = scratch.path("USB");
     Computer::default().sync(&drive, &[("", "Mine", &[&song])]);
     let before =
@@ -187,6 +184,27 @@ fn another_song_of_the_same_name_is_not_copied_over() {
         std::fs::read(drive.join(legacy_tracks(&drive)[0].file_path.trim_start_matches('/')));
     assert_eq!(before.unwrap(), after.unwrap(), "the audio was replaced");
     assert_eq!(has(&browse(&drive), "Mine"), ["a.flac"]);
+}
+
+#[test]
+fn a_song_another_computer_has_retagged_is_still_that_song() {
+    let scratch = Scratch::new("two-retagged");
+    let song = write_song(&scratch, "a.flac");
+    let elsewhere = scratch.path("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let retagged = elsewhere.join("a.flac");
+    std::fs::copy(&song, &retagged).unwrap();
+    booth_cli::tag::write_tags(
+        &retagged,
+        &booth_cli::tag::Metadata { title: Some("Another".into()), ..Default::default() },
+        booth_cli::tag::OnExisting::Overwrite,
+        None,
+    )
+    .unwrap();
+    let drive = scratch.path("USB");
+    Computer::default().sync(&drive, &[("", "Mine", &[&song])]);
+    Computer::default().sync(&drive, &[("", "Yours", &[&retagged])]);
+    assert_eq!(legacy_tracks(&drive).len(), 1, "one recording is one track");
 }
 
 /// The same on databases rekordbox wrote: two real exports out of

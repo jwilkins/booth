@@ -21,6 +21,11 @@ on:
         description: "Attach the build to this release (blank: build only)"
         required: false
         type: string
+      separate:
+        description: "Also separate a few seconds with the app's own separators (fetches 300 MB of models)"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -67,6 +72,8 @@ jobs:
       # belongs in this repository's secrets rather than in the workflow. Set
       # BOOTH_SIGN_IDENTITY and BOOTH_NOTARY_PROFILE here once there is one.
       - name: Check the app is put together properly
+        env:
+          SEPARATE: ${{ inputs.separate }}
         run: |
           set -euo pipefail
           app=dist/Booth.app
@@ -102,7 +109,14 @@ jobs:
           if [ -e "$app/Contents/Resources/demucs" ]; then
             "$app/Contents/Resources/demucs/bin/demucs" --help >/dev/null
             "$app/Contents/Resources/demucs/python/bin/python3" -c "import torch, demucs.api"
+            # mlx-audio-separator beside it, by its launcher and by the parts
+            # of it that are compiled.
+            "$app/Contents/Resources/demucs/bin/mlx-audio-separator" --help >/dev/null
+            "$app/Contents/Resources/demucs/python/bin/python3" -c "import mlx.core, mlx_audio_io, mlx_audio_separator.core"
             du -sh "$app/Contents/Resources/demucs" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$SEPARATE" = true ]; then
+            scripts/check-separators.sh "$app"
           fi
           # And it still holds after all of that has run: nothing in the
           # bundle writes into the bundle.

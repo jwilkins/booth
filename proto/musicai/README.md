@@ -300,7 +300,18 @@ brew install ffmpeg                                        # it shells out to ff
 booth-cli stems --backend roformer track.flac
 ```
 
-`[gpu]` on an NVIDIA card; `[cpu]` is also the Apple Silicon one. Python 3.12 or 3.13, not 3.14: the
+Or its port to Apple's MLX, [mlx-audio-separator](https://github.com/ssmall256/mlx-audio-separator),
+which takes the same models and options, needs no ffmpeg, and is what Booth.app carries on Apple
+silicon with macOS 14:
+
+```sh
+pipx install --python python3.12 "mlx-audio-separator[convert]"   # [convert] is not optional: it reads the models
+```
+
+Without `--roformer-bin`, the one in Booth.app is run, else `mlx-audio-separator`,
+else `audio-separator`, whichever is found first.
+
+For `audio-separator`, `[gpu]` on an NVIDIA card; `[cpu]` is also the Apple Silicon one. Python 3.12 or 3.13, not 3.14: the
 RoFormer code checks its own types with beartype, `audio-separator` pins a beartype that predates
 3.14, and under 3.14 it dies instantiating the model with a message about `stft_window_fn` and a
 type hint beartype does not support. `booth-cli` recognises that failure and says which Python to
@@ -319,11 +330,11 @@ alone, and slow on a CPU.
 
 `audio-separator` fetches the weights it is asked for the first time it is asked, into
 `~/.cache/booth/models/audio-separator/` (`--roformer-models` to put them elsewhere; its own
-default is under `/tmp`, which is a gigabyte fetched again after every reboot). They are
+default is under `/tmp`, which is all of it fetched again after every reboot). They are
 community-trained and come with no stated licence, which is why nothing here copies them
 anywhere. `--roformer-model` names another of its RoFormers (`audio-separator --list_models`),
 `--roformer-rest-model` another demucs for the rest — `--quality` picks `htdemucs_ft.yaml` or
-`htdemucs.yaml` otherwise — and `--roformer-bin` says where the program is.
+`htdemucs.yaml` otherwise — and `--roformer-bin` says where the program is, or the folder it is in.
 
 Two things it does that are worth knowing. It works at 44.1 kHz whatever it is given, so a record
 at another rate gets its stems brought back to that rate here: a stem keeps its parent's rate.
@@ -338,7 +349,10 @@ single this is a GPU or Apple Silicon feature; the three stems summed back to th
 correlation of 0.997, a tenth of a decibel down; and the vocal stem was digital silence — zero,
 not quiet — wherever nobody spoke, so the words detector found the eight spoken stretches and
 nothing else, where the built-in separator's stem gave it one stretch covering everything. The
-weights are 640 MB for the RoFormer and 340 MB for `htdemucs_ft`. `tests/roformer_backend.rs` is
+weights are 205 MB for the RoFormer and 340 MB for `htdemucs_ft`. (The measurement was made with
+viperx's epoch 317, the RoFormer this used until 0.2.8; `--roformer-model
+model_bs_roformer_ep_317_sdr_12.9755.ckpt` still runs it. The one it uses now is run with a
+corrected config, from a `booth` folder under the models one.) `tests/roformer_backend.rs` is
 the measurement; see [Tests](#tests) for how to run it.
 
 ### The built-in separator (`--backend dsp`)

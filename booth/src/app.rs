@@ -380,13 +380,16 @@ pub struct App {
     /// Downloads that have finished since the window was last shut, for it
     /// to say how each went.
     downloaded: Vec<Downloaded>,
-    /// demucs's model, waiting on a yes before anything separates.
+    /// The separator's models, waiting on a yes before anything separates.
     weights_ahead: Option<WeightsAhead>,
     /// Where demucs keeps its weights, where there is a demucs on this
     /// machine to keep them for: looked up once, at start. `None` in a test
     /// that does not set it, so that what the machine running the tests has
     /// installed does not decide what they see.
     demucs_weights: Option<PathBuf>,
+    /// Where the RoFormer's program keeps its models. `None` in a test that
+    /// does not set it, for the same reason.
+    roformer_weights: Option<booth_cli::stems::roformer::Weights>,
     /// Set while the My Settings sheet is open: the players' and the mixer's
     /// settings, as against this program's.
     my_settings: bool,
@@ -466,6 +469,9 @@ pub struct App {
     /// The tracks those files belong to, worked out when either changes
     /// rather than by the sidebar on every frame.
     gone_tracks: std::collections::HashSet<u32>,
+    /// Tracks on a drive that the collection has its own copy of, with that
+    /// copy: see [`crate::missing::drive_copies`]. Worked out with the above.
+    drive_copies: std::collections::HashMap<u32, u32>,
     kept_drives: std::collections::HashMap<String, Seen>,
     /// Each drive's [`crate::history::stamp`] when its history was last read,
     /// so it is read again only once a player has written to it.
@@ -1451,6 +1457,7 @@ impl App {
         // and three hundred megabytes fetched first would be for nothing.
         app.demucs_weights = booth_cli::stems::install::locate(std::ffi::OsStr::new("demucs"))
             .and(booth_cli::fetch::torch_checkpoints_dir());
+        app.roformer_weights = booth_cli::stems::roformer::Weights::usual();
 
         // The device is opened once, at startup, and kept: opening one per
         // track costs a noticeable gap and, on some hosts, a click.
@@ -1542,6 +1549,7 @@ impl App {
             downloaded: Vec::new(),
             weights_ahead: None,
             demucs_weights: None,
+            roformer_weights: None,
             my_settings: false,
             settings_taken: None,
             settings_over: false,
@@ -1567,6 +1575,7 @@ impl App {
             gone_watch: None,
             gone: None,
             gone_tracks: std::collections::HashSet::new(),
+            drive_copies: std::collections::HashMap::new(),
             drive_watch: None,
             kept_drives: std::collections::HashMap::new(),
             history_read: std::collections::HashMap::new(),
@@ -2253,6 +2262,10 @@ impl App {
         self.query = Query::parse(&self.text);
         self.match_gone();
 
+        // Asking for the copies is asking to see them.
+        let every_copy =
+            self.query.terms.iter().any(|term| matches!(term.test, query::Test::Duplicates(_)));
+        let playlist = self.library.playlists.iter().find(|p| p.name == self.playlist);
         let duplicates = self
             .query
             .terms
@@ -2282,12 +2295,16 @@ impl App {
                 View::Attention => track.needs_attention().is_some(),
                 View::Missing => self.gone_tracks.contains(&track.id),
                 View::LowQuality => track.low_quality().is_some(),
-                View::Playlist => self
-                    .library
-                    .playlists
-                    .iter()
-                    .find(|p| p.name == self.playlist)
-                    .is_some_and(|p| p.tracks.contains(&track.id)),
+                View::Playlist => playlist.is_some_and(|p| p.tracks.contains(&track.id)),
+            })
+            .filter(|track| {
+                every_copy
+                    || self.drive_copies.get(&track.id).is_none_or(|own| {
+                        // A playlist that names only the drive's copy would
+                        // lose the record altogether.
+                        self.view == View::Playlist
+                            && !playlist.is_some_and(|p| p.tracks.contains(own))
+                    })
             })
             .filter(|track| self.query.is_empty() || self.query.matches(track, &context))
             .map(|track| track.id)
@@ -2392,6 +2409,10 @@ impl App {
             },
             None => Plan::default(),
         };
+        if let Some(root) = self.library.drives.get(self.drive).map(|drive| drive.path.clone()) {
+            let asked = self.names_asked(&root);
+            self.plan.relabel.retain(|(id, _)| !asked.contains_key(id));
+        }
     }
 
     /// Ask the drive what has happened to it since it was last written.
@@ -2819,6 +2840,11 @@ impl App {
     /// The next job is the first one asked for that would not write what a
     /// running job reads, or read what one writes (see [`job::Claims`]); one
     /// that would waits, and those behind it in its queue go ahead.
+    ///
+    /// With every long worker busy, an analysis small enough for the cores
+    /// they leave idle starts as well (see [`Job::fits`]). It is not counted
+    /// as one of them, so however many small ones arrive, the next worker to
+    /// come free still goes to the job that has waited longest.
     fn pump(&mut self) {
         if self.foreground.is_none() {
             if let Some(job) = self.foreground_queued.pop_front() {
@@ -2830,12 +2856,24 @@ impl App {
                 self.foreground = Some(Runner::start(job, self.wake.clone()));
             }
         }
+        let cores = self.config.workers.threads(Queue::Quick);
         for queue in Queue::BACKGROUND {
-            while self.working.iter().filter(|w| w.runner.queue == queue).count()
-                < self.config.workers.of(queue)
-            {
+            loop {
+                let free = self.working.iter().filter(|w| w.runner.queue == queue && !w.extra);
+                let free = free.count() < self.config.workers.of(queue);
+                let spare = match queue {
+                    Queue::Long => cores.saturating_sub(self.heavy_threads()),
+                    _ => 0,
+                };
+                if !free && spare == 0 {
+                    break;
+                }
                 let mut next = None;
-                for (at, job) in self.queued.iter().enumerate().filter(|(_, j)| j.queue() == queue)
+                for (at, job) in self
+                    .queued
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, job)| job.queue() == queue && (free || job.fits(spare)))
                 {
                     let claims = job.claims();
                     match self.working.iter().find(|w| w.claims.clash(&claims)) {
@@ -2852,7 +2890,7 @@ impl App {
                 }
                 let Some((at, claims)) = next else { break };
                 let Some((job, asked)) = self.take_queued(at) else { break };
-                self.begin(job, claims, asked.elapsed());
+                self.begin(job, claims, asked.elapsed(), !free);
             }
         }
     }
@@ -2866,8 +2904,19 @@ impl App {
         Some((job, asked))
     }
 
-    /// Hand a job to a worker of its queue.
-    fn begin(&mut self, job: Job, claims: job::Claims, waited: std::time::Duration) {
+    /// The threads long work and separations have between them. A separation
+    /// counts as every core, which is what its separator uses.
+    fn heavy_threads(&self) -> usize {
+        self.working
+            .iter()
+            .filter(|w| matches!(w.runner.queue, Queue::Long | Queue::Stems))
+            .map(|w| w.threads)
+            .sum()
+    }
+
+    /// Hand a job to a worker of its queue, or start it as an `extra` beside
+    /// them.
+    fn begin(&mut self, job: Job, claims: job::Claims, waited: std::time::Duration, extra: bool) {
         crate::info!(
             "started {} as {} work ({} running)",
             job.name(),
@@ -2883,10 +2932,18 @@ impl App {
             Job::ReadTags { run, .. } => Some(*run),
             _ => None,
         };
-        let threads = self.config.workers.threads(job.queue());
+        let (queue, width) = (job.queue(), job.width());
+        let threads = match queue {
+            Queue::Stems => self.config.workers.threads(queue),
+            _ => self.config.workers.share(queue, width, self.heavy_threads()),
+        };
+        let even = self.config.workers.threads(queue).min(width).max(1);
         self.working.push(tasks::Working {
             runner: Runner::start_with(job, self.wake.clone(), threads),
             claims,
+            threads,
+            spread: threads as f64 / even as f64,
+            extra,
             started: std::time::Instant::now(),
             waited,
             company: 0.0,
@@ -3650,25 +3707,44 @@ impl App {
         }
         crate::debug!("{} not where the collection says", plural(gone.len(), "file"));
         self.gone = Some(gone);
-        match self.view {
-            View::Missing => self.rebuild(),
-            _ => self.match_gone(),
+        // A collection file gone or back shows or hides its copy on a drive.
+        if self.match_gone() || self.view == View::Missing {
+            self.rebuild();
         }
     }
 
     /// Which tracks the missing files belong to. By path, so a track that has
     /// just been given another file is not still missing until the next look.
-    fn match_gone(&mut self) {
+    ///
+    /// Works out [`App::drive_copies`] too, since a copy of a track that is
+    /// here is not missing, and says whether those changed. Before the first
+    /// look every file is taken as there, so the list does not open full of
+    /// copies and lose them a moment later.
+    fn match_gone(&mut self) -> bool {
+        let copies =
+            crate::missing::drive_copies(&self.library, &self.config.library_path, |path| {
+                self.gone.as_ref().is_none_or(|gone| !gone.contains(path))
+            });
+        let changed = copies != self.drive_copies;
+        self.drive_copies = copies;
         self.gone_tracks = match &self.gone {
             Some(gone) if !gone.is_empty() => self
                 .library
                 .tracks
                 .iter()
                 .filter(|track| track.parent.is_none() && gone.contains(&track.path))
+                .filter(|track| !self.drive_copies.contains_key(&track.id))
                 .map(|track| track.id)
                 .collect(),
             _ => Default::default(),
         };
+        changed
+    }
+
+    /// The collection as the list has it, without a drive's copies of what is
+    /// already here, so that a count beside a view is the rows it opens on.
+    fn own_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.library.tracks.iter().filter(|track| !self.drive_copies.contains_key(&track.id))
     }
 
     /// Ask, in the background, which tracks have no file, for the sheet that
@@ -3692,7 +3768,10 @@ impl App {
             job::Looking::Missing => self.open_missing_on(|path| !absent.contains(path)),
             job::Looking::Find => {
                 let here = crate::missing::Here::now();
-                let queue = crate::missing::queue(&self.library, &here, |p| !absent.contains(p));
+                let queue =
+                    crate::missing::queue(&self.library, &self.config.library_path, &here, |p| {
+                        !absent.contains(p)
+                    });
                 if let Some(sheet) = &mut self.finding {
                     sheet.queue = Some(queue);
                 }
@@ -3713,7 +3792,7 @@ impl App {
 
     fn open_missing_on(&mut self, exists: impl Fn(&Path) -> bool) {
         let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, exists);
+        let queue = crate::missing::queue(&self.library, &self.config.library_path, &here, exists);
         crate::info!("{} missing", plural(queue.len(), "track"));
         let mut sheet = self.missing.take().unwrap_or_default();
         sheet.queue = queue;
@@ -3726,7 +3805,10 @@ impl App {
     /// wanted record's place moves as others before it are settled.
     fn settle_missing(&mut self, finds: &[(String, PathBuf)]) {
         let here = crate::missing::Here::now();
-        let queue = crate::missing::queue(&self.library, &here, |path| path.exists());
+        let queue =
+            crate::missing::queue(&self.library, &self.config.library_path, &here, |path| {
+                path.exists()
+            });
         let mut gaps: Vec<(crate::missing::Gap, PathBuf, &String)> = finds
             .iter()
             .filter_map(|(was, path)| {
@@ -4209,7 +4291,7 @@ impl App {
         }
         let ids: Vec<u32> = waiting.iter().map(|(id, _)| *id).collect();
         // Every separation comes through here, so this is the one place it
-        // can be held until demucs's own model is in.
+        // can be held until the separator's own models are in.
         if self.weights_first(&ids) {
             return;
         }
@@ -4230,6 +4312,7 @@ impl App {
             tracks: waiting,
             stems_in: self.config.stems_location(),
             backend: self.config.separator.to_cli(),
+            program: self.config.separator_program(),
             quality: self.config.stem_quality.to_cli(),
         });
     }
@@ -5224,6 +5307,9 @@ impl App {
         // once at the end of the batch rather than once per track.
         let mut paced = false;
 
+        // Whether a job gave up a file, which something may be waiting for.
+        let mut let_go = false;
+
         for (from, update) in updates {
             // The foreground's own bookkeeping, which is not the queue
             // indicator's: that reports the long work, and a decode finishing
@@ -5250,6 +5336,14 @@ impl App {
                 }
             }
             match update {
+                Update::LetGo(paths) => {
+                    if let Some(work) = from.and_then(|at| self.working.get_mut(at)) {
+                        for path in &paths {
+                            work.claims.reads.remove(path);
+                        }
+                        let_go = true;
+                    }
+                }
                 Update::Absent { wanted_by, paths } => self.files_looked_for(wanted_by, &paths),
                 Update::TagsWritten { id, path, result } => {
                     self.file_tags_written(id, &path, result)
@@ -5358,6 +5452,7 @@ impl App {
                         (drive.path.clone(), drive.label.clone(), drive.is_image);
                     // What the drive holds for each track now, so the next
                     // sheet can tell a player's edit from this program's own.
+                    self.keep_asking();
                     self.restamp_drive();
                     self.returned.look_again(&path);
                     if self.config.keep_drives && !is_image {
@@ -5728,6 +5823,7 @@ impl App {
                         ran,
                         tracks: work.progress.1,
                         company: work.company / ran.as_secs_f64().max(1e-3),
+                        spread: work.spread,
                         failed: result.is_err(),
                     });
                     match result {
@@ -5824,11 +5920,12 @@ impl App {
             self.rebuild();
         }
         // Whatever was queued behind this — the copy an import turned up, say —
-        // starts now. Only when a worker came free: with every one busy there
-        // is nothing to start, and working out which waiting job could go is
-        // a pass over each one's files that need not happen every frame.
+        // starts now. Only when a worker came free or a job let go of a file
+        // others may want: otherwise there is nothing new to start, and working
+        // out which waiting job could go is a pass over each one's files that
+        // need not happen every frame.
         self.flush_retags();
-        if foreground_finished || !ended.is_empty() {
+        if foreground_finished || !ended.is_empty() || (let_go && !self.queued.is_empty()) {
             self.pump();
         }
     }
@@ -6009,7 +6106,16 @@ impl App {
         // What is carried through from the last write and what has to be made
         // again — the rule for both, including how a stem follows its parent,
         // is in `sync::carry`.
-        let carry = sync::carry(&self.library, &drive, &plan);
+        let mut carry = sync::carry(&self.library, &drive, &plan);
+        // A name changed on the drive as well and not answered for stays on
+        // the drive as it is, or the write would be the answer.
+        let asked = self.names_asked(&drive.path);
+        for (from, row) in &mut carry.already {
+            let track = self.library.tracks.iter().find(|track| track.path == *from);
+            for one in track.and_then(|track| asked.get(&track.id)).into_iter().flatten() {
+                one.named.put_in_row(row, &one.there);
+            }
+        }
 
         // Which stem came from which track, so each one takes its parent's
         // grid, cues, key and phrases rather than being listened to alone, and
@@ -6139,8 +6245,16 @@ impl App {
         args.prepared = wanted
             .iter()
             .filter_map(|id| self.library.get(*id))
-            .map(|track| (track.path.clone(), sync::prep(track)))
+            .map(|track| match asked.get(&track.id) {
+                None => (track.path.clone(), sync::prep(track)),
+                Some(names) => {
+                    let mut there = track.clone();
+                    names.iter().for_each(|one| one.named.put(&mut there, &one.there));
+                    (track.path.clone(), sync::prep(&there))
+                }
+            })
             .collect();
+        self.returned.through_a_write = asked;
 
         // The drive's record is everything that should be on it once this is
         // done, not the part being written now. Recording only the part is how
@@ -6519,7 +6633,8 @@ enum FetchedFor {
     Genre,
     /// A recogniser's weights: the words are read with them from now on.
     Recogniser,
-    /// demucs's weights, and the tracks whose separation is waiting on them.
+    /// A separator's models, and the tracks whose separation is waiting on
+    /// them.
     Separating(Vec<u32>),
 }
 
@@ -6530,7 +6645,7 @@ impl FetchedFor {
             FetchedFor::Genre => "Then every track analysed is heard for its genre.".into(),
             FetchedFor::Recogniser => "Then the words are read with it.".into(),
             FetchedFor::Separating(tracks) if tracks.is_empty() => {
-                "Then demucs separates without fetching anything itself.".into()
+                "Then stems are made without fetching anything more.".into()
             }
             FetchedFor::Separating(tracks) => {
                 format!("Then {} separated.", plural_be(tracks.len(), "track"))
@@ -6595,12 +6710,18 @@ impl Fetching {
         self.files.contains(&download)
     }
 
-    /// The server it comes from, for saying where without a URL.
+    /// The server the file coming down now is from: the RoFormer's models
+    /// come from two.
     fn from(&self) -> &str {
-        let url = self.files.first().map(|file| file.url).unwrap_or_default();
-        let host = url.split("://").nth(1).unwrap_or(url);
-        host.split('/').next().unwrap_or(host)
+        let at = self.at.load(std::sync::atomic::Ordering::Relaxed);
+        self.files.get(at).or(self.files.last()).map(|file| host(file.url)).unwrap_or_default()
     }
+}
+
+/// The server in a URL, for saying where without the whole of it.
+fn host(url: &str) -> &str {
+    let host = url.split("://").nth(1).unwrap_or(url);
+    host.split('/').next().unwrap_or(host)
 }
 
 /// A download that has finished, kept for the Downloads window to say how.
@@ -6610,26 +6731,77 @@ struct Downloaded {
     color: Color32,
 }
 
-/// demucs's model, waiting on somebody to say whether to fetch it.
+/// A separator's models, waiting on somebody to say whether to fetch them.
 ///
-/// demucs fetches its own the first time it is run, which is three hundred
-/// megabytes nobody was asked about, behind a separation whose progress bar
-/// then jumps about while it happens. So the separation is held here, the
+/// demucs and the RoFormer's program each fetch their own the first time they
+/// are run, which is hundreds of megabytes nobody was asked
+/// about, behind a separation whose progress bar then jumps about while it
+/// happens. So the separation is held here, the
 /// download is described, and nothing starts until somebody says yes.
 struct WeightsAhead {
-    /// The name demucs runs it by: `htdemucs_ft`.
-    model: &'static str,
-    /// The files of it not already there.
-    files: Vec<&'static booth_cli::fetch::Download>,
-    /// Where they go: where demucs will look.
-    into: PathBuf,
+    wanted: WeightsWanted,
     /// The tracks whose separation waits on the answer.
     tracks: Vec<u32>,
 }
 
+/// What the separator chosen in Settings has still to fetch.
+#[derive(Clone)]
+struct WeightsWanted {
+    /// Which separator they are for.
+    separator: crate::config::Separator,
+    /// The name demucs runs its model by: `htdemucs_ft`. The RoFormer splits
+    /// what the voice leaves behind with the same one.
+    model: &'static str,
+    /// The files not already there.
+    files: Vec<&'static booth_cli::fetch::Download>,
+    /// Where they go: where the separator will look.
+    into: PathBuf,
+}
+
+impl WeightsWanted {
+    /// All of it together, in a few words.
+    fn name(&self) -> String {
+        match self.separator {
+            crate::config::Separator::Demucs => format!("demucs's {} model", self.model),
+            crate::config::Separator::Roformer => "the RoFormer's models".to_string(),
+        }
+    }
+
+    /// Where it comes from and how much of it from each, a line for each
+    /// server.
+    fn sources(&self) -> Vec<String> {
+        let mut by_host: Vec<(&str, Vec<&booth_cli::fetch::Download>)> = Vec::new();
+        for file in &self.files {
+            let from = host(file.url);
+            match by_host.iter_mut().find(|(host, _)| *host == from) {
+                Some((_, files)) => files.push(file),
+                None => by_host.push((from, vec![file])),
+            }
+        }
+        by_host
+            .into_iter()
+            .map(|(host, files)| {
+                let what = match files.contains(&&booth_cli::fetch::ROFORMER_VOICE) {
+                    true => "BS-RoFormer, for the voice",
+                    false => self.model,
+                };
+                let whose = match host {
+                    "dl.fbaipublicfiles.com" => "Meta's server, ",
+                    _ => "",
+                };
+                format!(
+                    "{what}: {}, {}, from {whose}{host}.",
+                    plural(files.len(), "file"),
+                    booth_cli::fetch::size(files.iter().map(|file| file.bytes).sum())
+                )
+            })
+            .collect()
+    }
+}
+
 impl App {
     /// Start fetching these files into `into`, unless one of them is already
-    /// coming down, and open the Downloads window to show it coming.
+    /// coming down to there, and open the Downloads window to show it coming.
     fn fetch(
         &mut self,
         files: Vec<&'static booth_cli::fetch::Download>,
@@ -6638,7 +6810,10 @@ impl App {
         for_what: FetchedFor,
     ) {
         if files.is_empty()
-            || self.fetching.iter().any(|now| files.iter().any(|file| now.holds(file)))
+            || self
+                .fetching
+                .iter()
+                .any(|now| now.into == into && files.iter().any(|file| now.holds(file)))
         {
             return;
         }
@@ -6703,8 +6878,8 @@ impl App {
     ///
     /// A model that came down is put to use there and then, because fetching
     /// it was the asking: the genre model switches hearing the genre on, a
-    /// recogniser's weights become the ones the words are read with, and
-    /// demucs's model lets the separations waiting on it start.
+    /// recogniser's weights become the ones the words are read with, and a
+    /// separator's models let the separations waiting on them start.
     fn collect_fetched(&mut self) {
         let mut finished = Vec::new();
         let mut at = 0;
@@ -6760,10 +6935,10 @@ impl App {
                 format!("{name} is in, and the words are read with it")
             }
             FetchedFor::Separating(tracks) if tracks.is_empty() => {
-                format!("{name} is in, where demucs looks for it")
+                format!("downloaded {name}")
             }
             FetchedFor::Separating(tracks) => {
-                format!("{name} is in, and {} separated now", plural_be(tracks.len(), "track"))
+                format!("downloaded {name}, and {} separated now", plural_be(tracks.len(), "track"))
             }
         };
         self.note(said.clone(), theme::go());
@@ -6782,49 +6957,58 @@ impl App {
         }
     }
 
-    /// Where demucs keeps its weights, where there is a demucs to keep them
-    /// for and the weights for this quality are known.
+    /// What the separator chosen in Settings would fetch for itself if it were
+    /// run now; `None` where there is nothing to ask about.
     ///
-    /// Returns the model's name, the files of it that are not there yet, and
-    /// where they go; `None` where there is nothing to ask about.
-    fn weights_wanted(
-        &self,
-    ) -> Option<(&'static str, Vec<&'static booth_cli::fetch::Download>, PathBuf)> {
-        if self.config.separator != crate::config::Separator::Demucs {
-            return None;
-        }
-        let into = self.demucs_weights.clone()?;
+    /// That includes there being no such separator on this machine: the
+    /// separation says so, and models fetched first would be for nothing.
+    fn weights_wanted(&self) -> Option<WeightsWanted> {
+        let separator = self.config.separator;
         let model = self.config.stem_quality.to_cli().model();
-        let files = booth_cli::fetch::demucs_weights(model)?;
-        let missing = booth_cli::fetch::missing(files, &into);
-        (!missing.is_empty()).then_some((model, missing, into))
+        let (files, into) = match separator {
+            crate::config::Separator::Demucs => {
+                let into = self.demucs_weights.clone()?;
+                let files = booth_cli::fetch::demucs_weights(model)?;
+                (booth_cli::fetch::missing(files, &into), into)
+            }
+            crate::config::Separator::Roformer => {
+                let weights = self.roformer_weights.as_ref()?;
+                let program = self.config.separator_program();
+                booth_cli::stems::roformer::find(program.as_deref()).ok()?;
+                (weights.missing(model)?, weights.models.clone())
+            }
+        };
+        (!files.is_empty()).then_some(WeightsWanted { separator, model, files, into })
     }
 
-    /// Whether a separation of these has to wait for demucs's weights, and
-    /// if so, see that it does.
+    /// Whether a separation of these has to wait for the separator's models,
+    /// and if so, see that it does.
     ///
-    /// It waits where demucs would otherwise fetch them itself. Where they are
-    /// already coming down the tracks join the ones waiting on them; where
-    /// they are not, the question is put, once for however many separations
-    /// are asked for while it is on screen.
+    /// It waits where the separator would otherwise fetch them itself. Where
+    /// they are already coming down the tracks join the ones waiting on them;
+    /// where they are not, the question is put, once for however many
+    /// separations are asked for while it is on screen.
     fn weights_first(&mut self, ids: &[u32]) -> bool {
-        let Some((model, missing, into)) = self.weights_wanted() else { return false };
+        let Some(wanted) = self.weights_wanted() else { return false };
+        // Any of them rather than all: the RoFormer's two qualities share the
+        // voice's model, and what one lacks once the other is in is asked
+        // about then.
         let coming = self.fetching.iter_mut().find(|now| {
             matches!(now.for_what, FetchedFor::Separating(_))
-                && missing.iter().all(|file| now.holds(file))
+                && now.into == wanted.into
+                && wanted.files.iter().any(|file| now.holds(file))
         });
         if let Some(coming) = coming {
             if let FetchedFor::Separating(tracks) = &mut coming.for_what {
                 let new: Vec<u32> = ids.iter().copied().filter(|id| !tracks.contains(id)).collect();
                 tracks.extend(new);
             }
-            self.note(
-                format!(
-                    "{} waiting on demucs's model, which is coming down",
-                    plural_be(ids.len(), "track")
-                ),
-                theme::dim(),
+            let said = format!(
+                "{} waiting for {} to download",
+                plural_be(ids.len(), "track"),
+                coming.name
             );
+            self.note(said, theme::dim());
             return true;
         }
         match &mut self.weights_ahead {
@@ -6833,10 +7017,7 @@ impl App {
                     ids.iter().copied().filter(|id| !ahead.tracks.contains(id)).collect();
                 ahead.tracks.extend(new);
             }
-            None => {
-                self.weights_ahead =
-                    Some(WeightsAhead { model, files: missing, into, tracks: ids.to_vec() });
-            }
+            None => self.weights_ahead = Some(WeightsAhead { wanted, tracks: ids.to_vec() }),
         }
         true
     }
@@ -7286,6 +7467,47 @@ struct Checked {
     /// Absent means nobody has touched its row, which leaves it alone: a
     /// choice nobody has made is not a reason to change anything.
     names: std::collections::HashMap<u32, NameEdit>,
+}
+
+/// Where the RoFormer's program is, and which one that comes to, said here
+/// rather than left to a separation that fails. Returns whether it changed.
+fn separator_program(ui: &mut Ui, config: &mut Config) -> bool {
+    let mut changed = false;
+    let edit = ui
+        .horizontal(|ui| {
+            ui.label("Program");
+            ui.add(
+                egui::TextEdit::singleline(&mut config.separator_program)
+                    .desired_width(ui.available_width())
+                    .hint_text("Path to audio-separator or mlx-audio-separator")
+                    .font(theme::mono(11.0)),
+            )
+        })
+        .inner
+        .on_hover_text(
+            "Leave empty to use the one Booth comes with, or whichever is installed. A folder \
+             with either program in it works too.",
+        );
+    changed |= edit.changed();
+    match booth_cli::stems::roformer::find(config.separator_program().as_deref()) {
+        Ok(program) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Runs").color(theme::dim()).size(theme::SMALL));
+                path_label(ui, &program, theme::dim());
+            });
+        }
+        Err(_) => {
+            let say = match config.separator_program().is_some() {
+                true => "There is no program there.",
+                false => {
+                    "Neither audio-separator nor mlx-audio-separator was found. Install one, or \
+                     give its path above."
+                }
+            };
+            ui.label(RichText::new(say).color(theme::amber()).size(theme::SMALL));
+        }
+    }
+    changed
 }
 
 /// One row of the check's sheet for a track whose file name disagrees with its
@@ -8286,11 +8508,19 @@ impl App {
     /// queries.
     fn collection(&mut self, ui: &mut Ui) {
         pane_label(ui, "Collection");
-        let all = self.library.tracks.len();
-        let unprepared = self.library.unprepared_count();
-        let attention = self.library.attention_count();
+        let all = self.own_tracks().count();
+        let unprepared = self.own_tracks().filter(|t| t.unprepared()).count();
+        let attention = self.own_tracks().filter(|t| t.needs_attention().is_some()).count();
 
-        self.view_row(ui, View::All, "All tracks", Some(all), theme::dim());
+        let copies = self.library.tracks.len() - all;
+        let row = self.view_row(ui, View::All, "All tracks", Some(all), theme::dim());
+        if copies > 0 {
+            row.on_hover_text(format!(
+                "Not counting {} on other drives of tracks already here. Search dupes:audio to \
+                 see them.",
+                plural(copies, "copy")
+            ));
+        }
         self.view_row(ui, View::Unprepared, "Not analysed", Some(unprepared), theme::dim());
         self.view_row(ui, View::Attention, "Needs attention", Some(attention), theme::alert());
         let missing = self.gone.as_ref().map(|_| self.gone_tracks.len());
@@ -8298,7 +8528,7 @@ impl App {
             "Tracks whose file is not where the collection says: moved, deleted, or on a \
              drive that is not plugged in.",
         );
-        let low = self.library.tracks.iter().filter(|t| t.low_quality().is_some()).count();
+        let low = self.own_tracks().filter(|t| t.low_quality().is_some()).count();
         self.view_row(ui, View::LowQuality, "Low quality", Some(low), theme::amber())
             .on_hover_text(
                 "Files with a low bitrate, and files that sound as if they were made from one. \
@@ -13435,7 +13665,9 @@ impl App {
         // The walk for files nobody knows about is only honest over the whole
         // collection: with the list narrowed, every file outside the filter
         // would be reported as a stray.
-        let library = match ids.len() == self.library.tracks.len() {
+        // A copy the list leaves out is on a drive and outside the library
+        // folder, so it cannot be mistaken for a stray either.
+        let library = match ids.len() == self.own_tracks().count() {
             true => self.config.library_path.clone(),
             false => PathBuf::new(),
         };
@@ -14535,12 +14767,15 @@ impl App {
                             RichText::new(separator.blurb()).color(theme::dim()).size(theme::SMALL),
                         );
                     }
+                    if self.config.separator == crate::config::Separator::Roformer {
+                        changed |= separator_program(ui, &mut self.config);
+                    }
                     ui.label(
                         RichText::new(
-                            "Neither comes with Booth: `pipx install demucs`, or `pipx install \
-                             \"audio-separator[cpu]\"`, which fetches its models the first time \
-                             it runs. The RoFormer's voice is what the words are read against, \
-                             and stems already made are not made again by changing this.",
+                            "On Apple silicon Booth comes with both; the RoFormer needs macOS \
+                             14. Elsewhere, install demucs or audio-separator yourself. Each \
+                             needs models, and Booth asks before downloading them: up to 340 \
+                             MB for demucs, 540 MB for the RoFormer. Changing this does not remake stems you already have.",
                         )
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -15993,15 +16228,34 @@ impl App {
         }
     }
 
-    /// demucs's model, before anything is fetched or separated.
+    /// The separator's models, before anything is fetched or separated.
     ///
     /// What is worth knowing before saying yes: how big, from whom, and where
     /// it goes; and that a smaller model would do at the other quality.
     fn weights_sheet(&mut self, ctx: &egui::Context) {
         let Some(ahead) = &self.weights_ahead else { return };
-        let (model, files, into, tracks) =
-            (ahead.model, ahead.files.clone(), ahead.into.clone(), ahead.tracks.clone());
-        let bytes: u64 = files.iter().map(|file| file.bytes).sum();
+        let (wanted, tracks) = (ahead.wanted.clone(), ahead.tracks.clone());
+        let model = wanted.model;
+        let bytes: u64 = wanted.files.iter().map(|file| file.bytes).sum();
+        let (title, why, whose) = match wanted.separator {
+            crate::config::Separator::Demucs => (
+                "Download demucs's model?",
+                "Separating with demucs needs its model, and this machine does not have it \
+                 yet. demucs would fetch it on the first separation without asking; Booth \
+                 fetches it instead, once, and checks each file against its digest before \
+                 demucs is let near it.",
+                "which is where demucs looks: fetched once for every program on this machine \
+                 that runs it",
+            ),
+            crate::config::Separator::Roformer => (
+                "Download the RoFormer's models?",
+                "Separating with the RoFormer needs one model for the voice and one for the \
+                 drums, bass and the rest, and this machine does not have them all yet. Booth \
+                 fetches what is missing, once, and checks each file against its digest. The \
+                 voice model was trained by a volunteer, and no licence is stated for it.",
+                "which is where the RoFormer's program looks",
+            ),
+        };
         let size = booth_cli::fetch::size(bytes);
         let named: Vec<String> = tracks
             .iter()
@@ -16012,49 +16266,34 @@ impl App {
         let mut open = true;
         let mut go = false;
         let mut not_now = false;
-        choice::sheet(ctx, "weights", "demucs's model first")
+        choice::sheet(ctx, "weights", title)
             .open(&mut open)
             .resizable(false)
             .default_width(600.0)
             .max_height(sheet_height(ctx))
             .frame(sheet_frame())
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Separating with demucs needs its model, and this machine does not \
-                         have it yet. demucs would fetch it on the first separation without \
-                         asking; Booth fetches it instead, once, and checks each file \
-                         against its digest before demucs is let near it.",
-                    )
-                    .color(theme::text())
-                    .size(theme::SMALL),
-                );
+                ui.label(RichText::new(why).color(theme::text()).size(theme::SMALL));
                 ui.add_space(8.0);
+                for source in wanted.sources() {
+                    ui.label(RichText::new(source).color(theme::amber()).size(theme::SMALL));
+                }
                 ui.label(
-                    RichText::new(format!(
-                        "{model}: {}, {size}, from Meta's server, dl.fbaipublicfiles.com.",
-                        plural(files.len(), "file")
-                    ))
-                    .color(theme::amber())
-                    .size(theme::SMALL),
+                    RichText::new(format!("Into {}, {whose}.", home_tilde(&wanted.into)))
+                        .color(theme::dim())
+                        .size(theme::SMALL),
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Into {}, which is where demucs looks: fetched once for every \
-                         program on this machine that runs it.",
-                        home_tilde(&into)
-                    ))
-                    .color(theme::dim())
-                    .size(theme::SMALL),
-                );
-                if let Some(smaller) =
-                    booth_cli::fetch::demucs_weights("htdemucs").filter(|_| model == "htdemucs_ft")
-                {
+                if let Some(smaller) = booth_cli::fetch::demucs_weights("htdemucs").filter(|_| {
+                    // Only where it would save anything: demucs's own part
+                    // of the RoFormer's download may be in already.
+                    model == "htdemucs_ft"
+                        && wanted.files.iter().any(|f| *f != &booth_cli::fetch::ROFORMER_VOICE)
+                }) {
                     let size = booth_cli::fetch::size(smaller.iter().map(|f| f.bytes).sum());
                     ui.label(
                         RichText::new(format!(
-                            "Standard quality, in Settings, separates with htdemucs instead: \
-                             {size}, and faster, if less cleanly."
+                            "Standard quality, in Settings, separates with htdemucs instead of \
+                             {model}: {size}, and faster, if less cleanly."
                         ))
                         .color(theme::dim())
                         .size(theme::SMALL),
@@ -16078,16 +16317,16 @@ impl App {
                 ui.add_space(12.0);
                 let shown = [
                     choice::Line::now("Not now", "Nothing is downloaded and nothing is separated.")
-                        .same("model", "none on this machine")
+                        .same("models", "not all on this machine")
                         .same("separations", "waiting"),
                     choice::Line::change(
                         format!("Download {size}"),
                         "Comes down in a window of its own while everything else here carries \
                          on, and the separations start once it is in.",
                     )
-                    .diff("model", "none on this machine", &format!("{model}, {size}"))
+                    .diff("models", "not all on this machine", &format!("{size} more"))
                     .diff("separations", "waiting", "start once it is in")
-                    .context("Checked against its digest before demucs is let near it.")
+                    .context("Each file is checked against its digest before it is used.")
                     .primary(),
                 ];
                 match choice::lines(ui, &shown) {
@@ -16099,28 +16338,18 @@ impl App {
 
         if go {
             self.weights_ahead = None;
-            self.fetch(
-                files,
-                into,
-                format!("demucs's {model} model"),
-                FetchedFor::Separating(tracks),
-            );
+            let name = wanted.name();
+            self.fetch(wanted.files, wanted.into, name, FetchedFor::Separating(tracks));
         } else if not_now || !open {
             self.decline_weights();
         }
     }
 
-    /// No to demucs's model: nothing fetched, and nothing separated.
+    /// No to the separator's models: nothing fetched, and nothing separated.
     fn decline_weights(&mut self) {
         let Some(ahead) = self.weights_ahead.take() else { return };
         self.let_go_of_cues(&ahead.tracks);
-        self.note(
-            format!(
-                "nothing separated: demucs's {} model was not fetched, and demucs needs it",
-                ahead.model
-            ),
-            theme::dim(),
-        );
+        self.note(format!("no stems made: {} not downloaded", ahead.wanted.name()), theme::dim());
     }
 
     /// A track's words, open for correcting by hand.
@@ -17100,7 +17329,11 @@ impl App {
                         ui,
                         "Update",
                         &self.update_text(),
-                        if self.plan.update.is_empty() { "—" } else { "analysis only" },
+                        match (self.plan.update.is_empty(), self.plan.relabel.is_empty()) {
+                            (true, true) => "—",
+                            (true, false) => "names only",
+                            (false, _) => "analysis only",
+                        },
                     );
                     sheet_line(ui, "Remove", &self.names(&self.plan.remove), "—");
                     self.stick_lines(ui, &mut others_off);
@@ -17123,7 +17356,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space(74.0);
                         let changes = self.plan.add.len()
-                            + self.plan.update.len()
+                            + self.plan.changed()
                             + self.plan.remove.len()
                             + self.plan.new_stems.len();
                         if ui
@@ -17338,7 +17571,7 @@ impl App {
             let size = self.library.get(*id).map(|track| track.bytes).unwrap_or(0);
             lines.push((format!("+  {}  ({})", named(*id), sync::bytes(size)), theme::go()));
         }
-        for (id, what) in &self.plan.update {
+        for (id, what) in self.plan.update.iter().chain(&self.plan.relabel) {
             lines.push((format!("~  {}  \u{2014} {what}", named(*id)), theme::amber()));
         }
         for id in &self.plan.remove {
@@ -17455,16 +17688,15 @@ impl App {
     }
 
     fn update_text(&self) -> String {
-        match self.plan.update.len() {
-            0 => "none".to_string(),
-            _ => {
-                let first = &self.plan.update[0];
+        match self.plan.update.iter().chain(&self.plan.relabel).next() {
+            None => "none".to_string(),
+            Some(first) => {
                 let name = self
                     .library
                     .get(first.0)
                     .map(|t| format!("{} \u{201c}{}\u{201d}", t.artist, t.title))
                     .unwrap_or_default();
-                format!("{} — {name}: {}", plural(self.plan.update.len(), "track"), first.1)
+                format!("{} — {name}: {}", plural(self.plan.changed(), "track"), first.1)
             }
         }
     }
@@ -19204,7 +19436,12 @@ mod tests {
             for &queue in queues {
                 for _ in 0..queue.workers() {
                     let (release, held) = std::sync::mpsc::channel();
-                    app.start(Job::Hold { queue, until: held, claims: Default::default() });
+                    app.start(Job::Hold {
+                        queue,
+                        until: held,
+                        claims: Default::default(),
+                        width: usize::MAX,
+                    });
                     senders.push(release);
                 }
             }
@@ -19344,6 +19581,35 @@ mod tests {
         }
 
         #[test]
+        fn settings_takes_a_path_for_the_roformers_program_and_says_what_it_will_run() {
+            let mut app = app("settings-separator");
+            let folder = app.library_path().with_file_name("venv");
+            std::fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("mlx-audio-separator");
+            app.config.separator_program = program.display().to_string();
+            app.settings = true;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 8000.0))
+                .build_state(|ctx, app: &mut App| app.settings_sheet(ctx), app);
+            harness.run();
+            assert!(
+                harness.query_by_label("There is no program there.").is_none(),
+                "demucs is chosen, and the RoFormer's program is no part of that"
+            );
+
+            harness.state_mut().config.separator = crate::config::Separator::Roformer;
+            harness.run();
+            harness.get_by_label("There is no program there.");
+
+            // There now, and named by its folder.
+            std::fs::write(&program, b"").unwrap();
+            harness.state_mut().config.separator_program = folder.display().to_string();
+            harness.run();
+            assert!(harness.query_by_label("There is no program there.").is_none());
+            harness.get_by_label(&program.display().to_string());
+        }
+
+        #[test]
         fn a_download_that_fails_or_is_stopped_changes_no_setting() {
             let mut app = app("fetch-failed");
             let genre = &booth_cli::fetch::GENRE_MODEL;
@@ -19363,7 +19629,7 @@ mod tests {
             app.separate_tracks(&[id]);
             let ahead = app.weights_ahead.as_ref().expect("separated without asking");
             assert_eq!(
-                (ahead.model, ahead.files.len(), ahead.tracks.clone()),
+                (ahead.wanted.model, ahead.wanted.files.len(), ahead.tracks.clone()),
                 ("htdemucs_ft", 4, vec![id])
             );
             assert!(!app.running() && app.separating.is_empty(), "something started");
@@ -19395,7 +19661,7 @@ mod tests {
             app.config.stem_quality = crate::config::Quality::Standard;
             app.separate_tracks(&[id]);
             let ahead = app.weights_ahead.as_ref().unwrap();
-            assert_eq!((ahead.model, ahead.files.len()), ("htdemucs", 1));
+            assert_eq!((ahead.wanted.model, ahead.wanted.files.len()), ("htdemucs", 1));
         }
 
         #[test]
@@ -19425,6 +19691,7 @@ mod tests {
             let (tx, done) = std::sync::mpsc::channel();
             let mut coming = finished(ft(), FetchedFor::Separating(vec![]), Ok(PathBuf::new()));
             coming.done = done;
+            coming.into = app.demucs_weights.clone().unwrap();
             app.fetching.push(coming);
             // Asked for meanwhile: no question, it waits.
             app.separate_tracks(&[id]);
@@ -19473,7 +19740,7 @@ mod tests {
             harness.run();
             harness.get_by_label_contains("htdemucs_ft: 4 files, 337 MB, from Meta's server");
             harness.get_by_label_contains("torch-checkpoints, which is where demucs looks");
-            harness.get_by_label_contains("separates with htdemucs instead: 84 MB");
+            harness.get_by_label_contains("separates with htdemucs instead of htdemucs_ft: 84 MB");
             harness.get_by_label_contains("Waiting on it: 1 separation.");
             // Downloading for real would go to the network; the button is
             // there, and saying no is checked instead.
@@ -19482,6 +19749,94 @@ mod tests {
             harness.run();
             assert!(harness.state().weights_ahead.is_none());
             assert!(harness.state().fetching.is_empty());
+        }
+
+        /// An app separating with the RoFormer, whose program is an empty file
+        /// and whose models folder and torch folder start empty.
+        fn with_roformer(name: &str) -> (App, u32) {
+            let (mut app, id) = separating(name);
+            app.config.separator = crate::config::Separator::Roformer;
+            let program = app.library_path().with_file_name("audio-separator");
+            std::fs::write(&program, b"").unwrap();
+            app.config.separator_program = program.display().to_string();
+            app.roformer_weights = Some(booth_cli::stems::roformer::Weights {
+                models: app.library_path().with_file_name("models"),
+                torch: app.demucs_weights.clone(),
+            });
+            (app, id)
+        }
+
+        /// A file as long as a download should be, without the bytes: what is
+        /// there is told by its length.
+        fn as_long_as(dir: &std::path::Path, file: &booth_cli::fetch::Download) {
+            std::fs::create_dir_all(dir).unwrap();
+            let made = std::fs::File::create(dir.join(file.file)).unwrap();
+            made.set_len(file.bytes).unwrap();
+        }
+
+        #[test]
+        fn separating_with_the_roformer_asks_before_its_models_are_fetched() {
+            let (mut app, id) = with_roformer("roformer-asked");
+            app.separate_tracks(&[id]);
+            let ahead = app.weights_ahead.as_ref().expect("separated without asking");
+            assert_eq!((ahead.wanted.files.len(), ahead.tracks.clone()), (5, vec![id]));
+            assert!(!app.running() && app.separating.is_empty() && app.fetching.is_empty());
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.weights_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("BS-RoFormer, for the voice: 1 file, 205 MB, from github.com.");
+            harness.get_by_label_contains("htdemucs_ft: 4 files, 337 MB, from Meta's server");
+            harness.get_by_label("Download 541 MB");
+            harness.get_by_label("Not now").click_accesskit();
+            harness.run();
+            let app = harness.state();
+            assert!(app.weights_ahead.is_none() && app.fetching.is_empty());
+            assert!(app.separating.is_empty(), "no was taken for yes");
+        }
+
+        #[test]
+        fn the_roformer_does_not_ask_for_demucs_s_model_again_and_starts_once_it_has_the_voice_s() {
+            let (mut app, id) = with_roformer("roformer-shares");
+            let weights = app.roformer_weights.clone().unwrap();
+            for file in ft() {
+                as_long_as(weights.torch.as_ref().unwrap(), file);
+            }
+            app.separate_tracks(&[id]);
+            let wanted = app.weights_ahead.take().unwrap().wanted;
+            assert_eq!(wanted.files, vec![&booth_cli::fetch::ROFORMER_VOICE]);
+
+            as_long_as(&weights.models, &booth_cli::fetch::ROFORMER_VOICE);
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none(), "asked about models already there");
+            assert!(app.separating.contains(&id));
+        }
+
+        #[test]
+        fn a_separation_at_the_other_quality_waits_on_the_voice_model_already_coming() {
+            // Both qualities need the voice's model, so what is coming has
+            // some of what is wanted and not all of it.
+            let (mut app, id) = with_roformer("roformer-quality");
+            let (_tx, done) = std::sync::mpsc::channel();
+            let files = app.weights_wanted().unwrap().files;
+            let mut coming = finished(files, FetchedFor::Separating(vec![]), Ok(PathBuf::new()));
+            coming.done = done;
+            coming.into = app.roformer_weights.as_ref().unwrap().models.clone();
+            app.fetching.push(coming);
+            app.config.stem_quality = crate::config::Quality::Standard;
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none());
+            assert_eq!(app.fetching[0].for_what, FetchedFor::Separating(vec![id]));
+        }
+
+        #[test]
+        fn with_no_roformer_to_run_nothing_is_asked() {
+            let (mut app, id) = with_roformer("roformer-none");
+            app.config.separator_program = "/nowhere/audio-separator".into();
+            app.separate_tracks(&[id]);
+            assert!(app.weights_ahead.is_none());
+            assert!(app.separating.contains(&id), "the separation is what says so");
         }
 
         #[test]
@@ -19767,6 +20122,51 @@ mod tests {
             app.library.get_mut(gone).unwrap().path = there;
             app.rebuild();
             assert!(app.rows.is_empty());
+        }
+
+        #[test]
+        fn a_drives_copy_of_a_track_in_the_collection_is_neither_listed_nor_missing() {
+            let mut app = app("drive-copies");
+            let own = app.library.add(Path::new("/music/Sirens.flac"));
+            let copy = app.library.add(Path::new("/Volumes/polyclef02/Sirens.flac"));
+            let only = app.library.add(Path::new("/Volumes/polyclef02/Jarvik.flac"));
+            for (id, hash) in [(own, "SIRENS"), (copy, "SIRENS"), (only, "JARVIK")] {
+                app.library.get_mut(id).unwrap().audio_hash = hash.into();
+            }
+            app.library.add_playlist("Both", "").unwrap();
+            app.library.add_playlist("Drive only", "").unwrap();
+            app.library.playlists[0].tracks = vec![own, copy];
+            app.library.playlists[1].tracks = vec![copy];
+            let listed = |app: &mut App, view: View| {
+                app.view = view;
+                app.rebuild();
+                let mut ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
+                ids.sort();
+                ids
+            };
+            assert_eq!(listed(&mut app, View::All), [own, only]);
+            let off = |paths: &[&str]| paths.iter().map(PathBuf::from).collect();
+            app.take_gone(off(&[
+                "/Volumes/polyclef02/Sirens.flac",
+                "/Volumes/polyclef02/Jarvik.flac",
+            ]));
+            assert_eq!(listed(&mut app, View::Missing), [only]);
+            assert_eq!(app.own_tracks().count(), 2);
+
+            app.playlist = "Both".into();
+            assert_eq!(listed(&mut app, View::Playlist), [own]);
+            app.playlist = "Drive only".into();
+            assert_eq!(listed(&mut app, View::Playlist), [copy], "the playlist lost a record");
+
+            app.text = "dupes:audio".into();
+            assert_eq!(listed(&mut app, View::All), [own, copy], "asked for by name");
+            app.text.clear();
+
+            // The collection's own file goes, and the drive's is what is left.
+            listed(&mut app, View::All);
+            app.take_gone(off(&["/music/Sirens.flac"]));
+            let ids: Vec<u32> = app.rows.iter().map(|row| row.id).collect();
+            assert!(ids.contains(&copy), "still hidden with the collection's own gone");
         }
 
         #[test]
@@ -20276,7 +20676,7 @@ mod tests {
                 claims: job::Claims,
             ) -> std::sync::mpsc::Sender<()> {
                 let (release, held) = std::sync::mpsc::channel();
-                app.start(Job::Hold { queue, until: held, claims });
+                app.start(Job::Hold { queue, until: held, claims, width: usize::MAX });
                 release
             }
 
@@ -20355,6 +20755,49 @@ mod tests {
             }
 
             #[test]
+            fn tags_are_written_once_the_analysis_is_through_with_that_file_not_with_them_all() {
+                let mut app = app("queues-let-go");
+                let analysis = hold(&mut app, Queue::Long, reads("/music/a.flac"));
+                let retag = hold(&mut app, Queue::Quick, writes("/music/a.flac"));
+                assert_eq!(running_in(&app, Queue::Quick), 0);
+
+                analysis.send(()).unwrap();
+                until(&mut app, |app| app.queued.is_empty());
+                assert_eq!(running_in(&app, Queue::Quick), 1);
+                assert_eq!(running_in(&app, Queue::Long), 1, "the analysis has more to do");
+
+                drop((analysis, retag));
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
+            fn one_track_analyses_fill_the_cores_and_do_not_keep_a_long_job_from_its_turn() {
+                let mut app = app("queues-extras");
+                let cores = app.config.workers.threads(Queue::Quick);
+                let one_track = |app: &mut App| {
+                    let (release, held) = std::sync::mpsc::channel::<()>();
+                    let claims = Default::default();
+                    app.start(Job::Hold { queue: Queue::Long, until: held, claims, width: 1 });
+                    release
+                };
+                let mut held: Vec<_> = (0..cores.max(2)).map(|_| one_track(&mut app)).collect();
+                assert_eq!(running_in(&app, Queue::Long), cores.max(2), "cores sat idle");
+
+                // One that wants every core waits, and another small one behind
+                // it. The first worker to come free is the big one's, though
+                // the small one would have fitted.
+                let big = hold(&mut app, Queue::Long, Default::default());
+                held.push(one_track(&mut app));
+                assert_eq!(app.queued.len(), 2);
+                drop(held.remove(0));
+                until(&mut app, |app| app.queued.len() == 1);
+                assert_eq!(app.queued[0].width(), 1, "the big job lost its turn");
+
+                drop((held, big));
+                until(&mut app, |app| app.working.is_empty());
+            }
+
+            #[test]
             fn a_long_worker_more_in_the_settings_starts_a_long_job_that_was_waiting() {
                 let mut app = app("queues-more-workers");
                 let held: Vec<_> =
@@ -20403,7 +20846,12 @@ mod tests {
             /// A job that runs until the sender it returns is dropped.
             fn hold(app: &mut App, queue: Queue) -> std::sync::mpsc::Sender<()> {
                 let (release, held) = std::sync::mpsc::channel();
-                app.start(Job::Hold { queue, until: held, claims: Default::default() });
+                app.start(Job::Hold {
+                    queue,
+                    until: held,
+                    claims: Default::default(),
+                    width: usize::MAX,
+                });
                 release
             }
 
@@ -20588,6 +21036,7 @@ mod tests {
                         folder: folder.clone(),
                     },
                     backend: booth_cli::stems::Backend::Demucs,
+                    program: None,
                     quality: booth_cli::cli::StemQuality::Standard,
                 });
                 // Past demucs loading its model, and into the separation.
@@ -22098,6 +22547,7 @@ mod tests {
                     queue: Queue::Long,
                     until: held,
                     claims: Default::default(),
+                    width: usize::MAX,
                 });
 
                 app.analyze_tracks(&[id]);
@@ -23707,6 +24157,7 @@ mod tests {
                         queue: Queue::Long,
                         until: held,
                         claims: Default::default(),
+                        width: usize::MAX,
                     });
                     assert!(app.running());
 
@@ -28137,6 +28588,9 @@ mod tests {
                     row: Some(booth_cli::export::pdb::Track {
                         id: 1,
                         file_path: "/Contents/Peverelist/Sirens.flac".into(),
+                        title: app.library.get(id).unwrap().title.clone(),
+                        artist: app.library.get(id).unwrap().artist.clone(),
+                        album: app.library.get(id).unwrap().album.clone(),
                         ..Default::default()
                     }),
                     ..Default::default()

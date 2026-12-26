@@ -57,7 +57,7 @@ impl Client {
 
     /// Look up a recording by MBID, including enough of its releases to work
     /// out album, date and track number.
-    pub fn lookup_recording(&mut self, mbid: &str) -> Result<Recording> {
+    pub fn lookup_recording(&self, mbid: &str) -> Result<Recording> {
         let url = format!(
             "{BASE_URL}/recording/{mbid}?fmt=json\
              &inc=artist-credits+releases+release-groups+media"

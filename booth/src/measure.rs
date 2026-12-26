@@ -113,14 +113,15 @@ pub struct Outcome {
 pub fn measure(library: &Library, files: &[OnDisk], reader: &Reader) -> Option<Vec<Outcome>> {
     let there: HashMap<&Path, &OnDisk> = files.iter().map(|f| (f.path.as_path(), f)).collect();
     // Every track with a file, as a hole the shape of itself.
-    let all: Vec<(Missing, &OnDisk)> = missing::queue(library, &Here::default(), |_| false)
-        .into_iter()
-        .filter(|m| matches!(m.gap, Gap::Track(_)))
-        .filter_map(|m| {
-            let file = *there.get(Path::new(&m.was))?;
-            Some((Missing { bytes: file.bytes, ..m }, file))
-        })
-        .collect();
+    let all: Vec<(Missing, &OnDisk)> =
+        missing::queue(library, Path::new(""), &Here::default(), |_| false)
+            .into_iter()
+            .filter(|m| matches!(m.gap, Gap::Track(_)))
+            .filter_map(|m| {
+                let file = *there.get(Path::new(&m.was))?;
+                Some((Missing { bytes: file.bytes, ..m }, file))
+            })
+            .collect();
     let every = all.len().div_ceil(TRACKS).max(1);
     let asked: Vec<&(Missing, &OnDisk)> = all.iter().step_by(every).collect();
 

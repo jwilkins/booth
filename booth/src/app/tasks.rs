@@ -26,6 +26,13 @@ pub(super) struct Working {
     pub runner: Runner,
     /// What it reads and writes, which a job waiting to start is held to.
     pub claims: job::Claims,
+    /// How many threads it was started with.
+    pub threads: usize,
+    /// Those over an even share: see [`crate::telemetry::Ended::spread`].
+    pub spread: f64,
+    /// Whether it was started on cores the long workers left idle, rather
+    /// than by one of them: see [`Job::fits`].
+    pub extra: bool,
     pub started: std::time::Instant,
     /// How long it waited for a worker, for the performance numbers.
     pub waited: std::time::Duration,

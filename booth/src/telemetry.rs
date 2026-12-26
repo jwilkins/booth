@@ -293,13 +293,33 @@ impl Workers {
     }
 
     /// How many threads each of a queue's jobs spreads its tracks over: the
-    /// rule at [`Queue::threads`], with the long workers as set here.
+    /// rule at [`Queue::threads`], with the long workers as set here. What a
+    /// long job is really given is [`Self::share`], which is never less.
     pub fn threads(self, queue: Queue) -> usize {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         match queue {
             Queue::Long => (cores / self.of(Queue::Long)).max(1),
             _ => cores,
         }
+    }
+
+    /// How many threads to start a job of `queue` with, when the heavy work
+    /// already running has `used` and the job can use `width` at most.
+    ///
+    /// Long work used to get an even share for each worker whether or not
+    /// another was running, so an analysis with nothing beside it ran on half
+    /// the processor. It gets what is free now, and never less than the even
+    /// share, so a second big job starting beside the first still gets going.
+    /// The two together then run more threads than there are cores, half as
+    /// many again at most with two workers; they are the threads that give
+    /// way, and it ends when the first job does.
+    pub fn share(self, queue: Queue, width: usize, used: usize) -> usize {
+        let cores = self.threads(Queue::Quick);
+        let most = match queue {
+            Queue::Long => cores.saturating_sub(used).max(self.threads(queue)),
+            _ => cores,
+        };
+        most.min(width).max(1)
     }
 }
 
@@ -480,6 +500,11 @@ pub struct Ended<'a> {
     pub tracks: usize,
     /// The average number of other jobs in its queue while it ran.
     pub company: f64,
+    /// Its threads, over what an even share between the workers would have
+    /// been. A track's time is multiplied by it, so that a job which had the
+    /// whole processor because it was alone is not mistaken for one that a
+    /// second job would have slowed down.
+    pub spread: f64,
     pub failed: bool,
 }
 
@@ -635,7 +660,7 @@ impl Telemetry {
         // is neither, and counting it as either would blur the comparison the
         // long workers' suggestion rests on.
         if job.tracks > 0 {
-            let per_track = job.ran / job.tracks as u32;
+            let per_track = job.ran.mul_f64(job.spread) / job.tracks as u32;
             if job.company < 0.25 {
                 stats.per_track_alone.add(per_track);
             } else if job.company >= 0.75 {
@@ -902,6 +927,7 @@ mod tests {
             ran: Duration::from_secs(per_track_secs * 10),
             tracks: 10,
             company,
+            spread: 1.0,
             failed: false,
         });
     }
@@ -916,6 +942,39 @@ mod tests {
         let said = suggest(&t.pooled());
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!((said[0].queue, said[0].from, said[0].to), (Queue::Long, 2, 1));
+    }
+
+    #[test]
+    fn a_job_that_had_every_core_because_it_was_alone_is_not_proof_that_sharing_is_slow() {
+        // The same work a core either way: alone it had twice the threads and
+        // took half the time.
+        let mut t = Telemetry::start(None, Workers { quick: 3, long: 2 });
+        for _ in 0..5 {
+            for (secs, company, spread) in [(40, 0.0, 2.0), (80, 1.0, 1.0)] {
+                t.ended(Ended {
+                    name: "analysing",
+                    queue: Queue::Long,
+                    waited: Duration::ZERO,
+                    ran: Duration::from_secs(secs),
+                    tracks: 10,
+                    company,
+                    spread,
+                    failed: false,
+                });
+            }
+        }
+        assert!(suggest(&t.pooled()).is_empty(), "{:?}", suggest(&t.pooled()));
+    }
+
+    #[test]
+    fn a_long_job_gets_the_cores_nothing_is_using_and_never_less_than_its_even_share() {
+        let workers = Workers { quick: 3, long: 2 };
+        let cores = workers.threads(Queue::Quick);
+        let even = workers.threads(Queue::Long);
+        assert_eq!(workers.share(Queue::Long, usize::MAX, 0), cores, "alone");
+        assert_eq!(workers.share(Queue::Long, usize::MAX, cores), even, "beside a big one");
+        assert_eq!(workers.share(Queue::Long, 1, 0), 1, "one track is one thread");
+        assert_eq!(workers.share(Queue::Quick, usize::MAX, cores), cores);
     }
 
     #[test]
@@ -947,6 +1006,7 @@ mod tests {
                 ran: Duration::from_secs(1),
                 tracks: 1,
                 company: 2.0,
+                spread: 1.0,
                 failed: false,
             });
         }
