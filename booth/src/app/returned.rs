@@ -599,6 +599,7 @@ impl App {
             held: Held::default(),
             analysis: None,
             details: Vec::new(),
+            moved: None,
         };
         self.returned.questions.push(Question {
             root: "/Volumes/SANDISK".into(),
