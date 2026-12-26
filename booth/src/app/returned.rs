@@ -336,7 +336,7 @@ impl App {
     pub(super) fn returned_line(&mut self, ui: &mut Ui) {
         let Some(said) = &self.returned.said else { return };
         let (mut undo, mut see, mut dismiss) = (None, false, false);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&said.text).color(theme::text()));
             see = ui
                 .button("See changes\u{2026}")
