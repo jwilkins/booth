@@ -38,6 +38,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("booth/src/log.rs", 1, "Booth's own log, rolled over"),
     ("booth/src/config.rs", 1, "a copy into the library, from its half-written name"),
     ("proto/musicai/src/fetch.rs", 1, "a downloaded model, from its half-written name"),
+    ("proto/musicai/src/stems/roformer.rs", 1, "a model's second copy, from its half-written name"),
     ("proto/musicai/src/export/landing.rs", 1, "a file on a drive being written, not the library"),
 ];
 

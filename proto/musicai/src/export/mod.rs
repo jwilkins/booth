@@ -333,6 +333,18 @@ pub struct Prep {
     /// as the key: the exporter can only measure what it is handed, and the
     /// collection has had the whole track and perhaps a person's correction.
     pub genre: String,
+    /// What the track is called, who by and on what, as the collection has
+    /// them. Empty means the file's own tags are read instead.
+    ///
+    /// A name can have come from a player or been typed over, and the file is
+    /// not always told. Read from the tags alone, a name taken in off a stick
+    /// went back on it as it was before.
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub year: Option<u32>,
+    /// Stars, 0 to 5, where nothing is no rating.
+    pub rating: u8,
 }
 
 impl Prep {
@@ -346,6 +358,11 @@ impl Prep {
             && self.downbeat_ms.is_none()
             && self.comment.is_empty()
             && self.genre.is_empty()
+            && self.title.is_empty()
+            && self.artist.is_empty()
+            && self.album.is_empty()
+            && self.year.is_none()
+            && self.rating == 0
     }
 }
 

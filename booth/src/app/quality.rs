@@ -29,6 +29,9 @@ pub(super) struct Swaps {
     /// disk, and the sheet is drawn sixty times a second.
     undoable: Vec<usize>,
     left_behind: Vec<usize>,
+    /// Whether the old files are about to go to the trash, and what that costs
+    /// is being said.
+    trash_asked: bool,
 }
 
 /// What was pressed.
@@ -38,6 +41,9 @@ pub(super) enum Act {
     Swap,
     Undo(usize),
     UndoAll,
+    /// Say what trashing the old files costs, and ask.
+    AskTrash,
+    KeepOld,
     Trash,
 }
 
@@ -48,7 +54,7 @@ impl App {
     /// The tracks whose sound nobody has judged, and their files. Not one that
     /// is missing, which cannot be, or bought with a lock on it.
     pub(super) fn unheard(&self) -> impl Iterator<Item = &Track> {
-        self.library.tracks.iter().filter(|track| {
+        self.own_tracks().filter(|track| {
             track.role == Role::Track
                 && track.quality().is_none()
                 && !track.protected
@@ -158,7 +164,10 @@ impl App {
 
     /// Do what was pressed in the sheet.
     pub(super) fn act_on_swaps(&mut self, act: Act) {
+        // Anything else pressed changes what was being asked about.
+        self.swaps.trash_asked = act == Act::AskTrash;
         match act {
+            Act::AskTrash | Act::KeepOld => return,
             Act::Listen => return self.listen_for_quality(),
             Act::Swap => self.make_swaps(),
             Act::Undo(n) => self.undo_swaps(&[n]),
@@ -583,6 +592,9 @@ impl App {
                         }
                     });
             });
+        let left = &self.swaps.left_behind;
+        let bytes: u64 = left.iter().filter_map(|n| done.get(*n)).map(|d| d.from.bytes).sum();
+        let old = format!("{} ({})", plural(left.len(), "old file"), sync::bytes(bytes));
         ui.horizontal_wrapped(|ui| {
             if ui
                 .small_button("Undo all swaps")
@@ -591,27 +603,41 @@ impl App {
             {
                 act = Some(Act::UndoAll);
             }
-            let left = &self.swaps.left_behind;
-            let bytes: u64 = left.iter().filter_map(|n| done.get(*n)).map(|d| d.from.bytes).sum();
             if !left.is_empty()
+                && !self.swaps.trash_asked
                 && ui
-                    .small_button(
-                        RichText::new(format!(
-                            "Move {} to the trash  ({})",
-                            plural(left.len(), "old file"),
-                            sync::bytes(bytes)
-                        ))
-                        .color(theme::alert()),
-                    )
-                    .on_hover_text(
-                        "The files nothing plays from now. A swap can be undone after this only \
-                         by putting its file back from the trash first.",
-                    )
+                    .small_button(format!("Move {old} to the trash\u{2026}"))
+                    .on_hover_text("Says what that means for undoing a swap, and asks.")
                     .clicked()
             {
-                act = Some(Act::Trash);
+                act = Some(Act::AskTrash);
             }
         });
+        if !left.is_empty() && self.swaps.trash_asked {
+            let one = left.len() == 1;
+            ui.label(
+                RichText::new(format!(
+                    "Move {old} to the trash? No track in Booth plays {it} now, but another \
+                     program, such as rekordbox, may. {swaps} can be undone after this only by \
+                     putting {it} back from the trash first, and not at all once the trash is \
+                     emptied.",
+                    it = if one { "it" } else { "them" },
+                    swaps = if one { "Its swap" } else { "Their swaps" },
+                ))
+                .color(theme::text()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Keep").on_hover_text("Leaves the old files where they are.").clicked()
+                {
+                    act = Some(Act::KeepOld);
+                }
+                let trash = RichText::new("Move to the trash").color(theme::alert());
+                if ui.button(trash).on_hover_text("Moves the old files to the trash now.").clicked()
+                {
+                    act = Some(Act::Trash);
+                }
+            });
+        }
         ui.add_space(8.0);
         act
     }
@@ -719,7 +745,17 @@ mod tests {
         assert!(app.left_by_a_swap(&window.dir.join("a.wav")));
 
         harness.run();
-        assert!(harness.query_by_label_contains("Move 1 old file to the trash").is_some());
+        harness.get_by_label_contains("Move 1 old file").click();
+        harness.run();
+        harness.run();
+        // Said on the sheet, not in a hover, and nothing gone yet.
+        assert!(harness.query_by_label_contains("not at all once the trash is emptied").is_some());
+        assert!(window.dir.join("a.wav").exists());
+        harness.get_by_label("Keep").click();
+        harness.run();
+        harness.run();
+        assert!(harness.query_by_label("Move to the trash").is_none());
+        assert!(window.dir.join("a.wav").exists());
         harness.get_by_label("Undo all swaps").click();
         harness.run();
         let app = harness.state_mut();

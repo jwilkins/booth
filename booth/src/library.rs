@@ -2548,14 +2548,6 @@ impl Library {
         ids.iter().max_by_key(|id| score(id)).copied().unwrap_or(ids[0])
     }
 
-    pub fn unprepared_count(&self) -> usize {
-        self.tracks.iter().filter(|t| t.unprepared()).count()
-    }
-
-    pub fn attention_count(&self) -> usize {
-        self.tracks.iter().filter(|t| t.needs_attention().is_some()).count()
-    }
-
     // -- persistence -------------------------------------------------------
 
     /// Where the collection is kept.
