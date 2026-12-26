@@ -1109,7 +1109,7 @@ Two choices in Settings, **demucs** by default:
 - **demucs** — three stems from one program. **Booth.app carries it** on
   Apple silicon: demucs 4.1.0 with PyTorch 2.6.0 in a Python of its own, at
   `Booth.app/Contents/Resources/demucs`, so nothing needs installing. Its
-  model is fetched once, **after asking**: see *demucs's model* below. Intel
+  model is fetched once, **after asking**: see *The separators' models* below. Intel
   Macs are not carried: PyTorch stopped
   publishing Intel Mac builds after 2.2, and demucs 4.1.0 needs `sphn`, which
   publishes nothing for them. There, and in a build from source, it is
@@ -1132,9 +1132,10 @@ Two choices in Settings, **demucs** by default:
   else, or to use one of your own rather than Booth's, give its path in Settings
   with RoFormer chosen: the program, or a folder with it in. Settings says which
   one will run, and a path that leads nowhere is an error rather than a reason
-  to run another. It fetches
-  its models the first time it runs, into
-  `~/.cache/booth/models/audio-separator/`. Measured on the test
+  to run another. Its models
+  are about 1 GB, fetched once, **after asking**, into
+  `~/.cache/booth/models/audio-separator/`: see *The separators' models* below.
+  Measured on the test
   record, its vocal stem is silent — zero — wherever nobody sings, and the
   words read off the record cut by it came back line for line.
 
@@ -1143,7 +1144,7 @@ a kit already on disk stays, and **Remake stems** is what asks for a new one. On
 command line it is `--backend demucs|roformer|dsp`.
 
 
-### demucs's model
+### The separators' models
 
 demucs needs its model's weights to separate anything, and would fetch them
 itself on the first separation: 84 MB for `htdemucs`, which **standard**
@@ -1170,14 +1171,24 @@ again, and any other program on the machine that runs demucs finds them too.
 Where there is no demucs to run at all — an Intel Mac without one installed —
 nothing is asked, and the separation says demucs is missing, as it always has.
 
-The RoFormer's program still fetches its own weights, about 1 GB of them, without asking:
-they are community-trained and come without a stated licence, which is a
-reason to leave them where their author put them.
+**The RoFormer is asked about the same way.** It needs two models: 639 MB for
+the voice, from the GitHub release it was first published in, and the same
+demucs weights for the rest. Booth fetches both into
+`~/.cache/booth/models/audio-separator/` and checks them, so its program finds
+them there and fetches nothing but a list of models and a few lines of settings,
+some thirty kilobytes. demucs's weights are not fetched twice: ones already
+there for demucs are used, and only the voice's model is asked about. The
+voice's model is community-trained and comes without a stated licence, which
+the sheet says, and which is a reason it is fetched from where its author put
+it and not carried in the app.
+
+Only the app asks. `booth-cli` and the batch window leave each separator to
+fetch its own models the first time it runs.
 
 ### The Downloads window
 
 **Every download comes down in a window of its own**, beside the main one:
-demucs's model, the recogniser's weights, the genre model. It says how far
+the separators' models, the recogniser's weights, the genre model. It says how far
 each has got, file by file where there are several, from where and into
 where, and what follows when it is in; a download can be stopped from it,
 keeping what has come down to carry on next time.

@@ -26,7 +26,8 @@
 //! its author measures it at about twice the speed on Apple silicon, and it is
 //! the one Booth.app carries. See [`find`] for which is run.
 //!
-//! Like the demucs backend, nothing here installs or downloads anything.
+//! Like the demucs backend, nothing here installs or downloads anything, and
+//! the app asks before either program does: see [`Weights`].
 //! `audio-separator` is Python with PyTorch behind it, installed as
 //! `pipx install --python python3.12 "audio-separator[cpu]"` (`[gpu]` on an
 //! NVIDIA card; the `[cpu]` extra is also the Apple Silicon one, where it
@@ -81,6 +82,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::audio::decode::decode_file;
 use crate::audio::resample::resample;
 use crate::audio::Audio;
+use crate::fetch::{self, Download};
 
 use super::{demucs, install, StemSet};
 
@@ -160,6 +162,90 @@ impl Config {
             false => 1,
         }
     }
+}
+
+/// Where the weights both passes need are kept, for finding out which are
+/// missing before either program goes and gets them.
+///
+/// Both programs download whatever they do not find, without asking: 640 MB
+/// for the voice, and demucs's own weights for the rest. So the app puts the
+/// question first and fetches them itself, and the programs, finding a file
+/// under the name they look for, fetch nothing but a list of models and a
+/// few lines of settings for each, some thirty kilobytes in all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Weights {
+    /// Where the program is told to keep its models.
+    pub models: PathBuf,
+    /// Where torch keeps the weights demucs fetches: see
+    /// [`fetch::torch_checkpoints_dir`].
+    pub torch: Option<PathBuf>,
+}
+
+impl Weights {
+    /// Where they are kept when nothing says otherwise.
+    pub fn usual() -> Option<Self> {
+        Some(Self { models: Config::default_models_dir()?, torch: fetch::torch_checkpoints_dir() })
+    }
+
+    /// The files a separation still needs, with `demucs` for the rest, or
+    /// `None` for a demucs this does not know.
+    ///
+    /// demucs's weights already where torch keeps them are not missing,
+    /// because [`Self::share`] puts them where the program looks. And a file
+    /// of the wrong length is missing: `mlx-audio-separator` writes a download
+    /// straight to its final name, so one that was cut off looks finished to
+    /// everything but its size.
+    pub fn missing(&self, demucs: &str) -> Option<Vec<&'static Download>> {
+        let rest = fetch::demucs_weights(demucs)?;
+        let voice = [&fetch::ROFORMER_VOICE].into_iter().filter(|file| !whole(file, &self.models));
+        let rest = rest.iter().filter(|file| {
+            !whole(file, &self.models) && !self.torch.as_ref().is_some_and(|dir| whole(file, dir))
+        });
+        Some(voice.chain(rest).collect())
+    }
+
+    /// Put demucs's weights in both of the places they are looked for, from
+    /// whichever has them.
+    ///
+    /// `audio-separator` reads them out of its models folder.
+    /// `mlx-audio-separator` wants them there and then loads them through
+    /// torch as well, to convert them the first time, so without this it
+    /// downloads the same 340 MB twice. A link where the two folders share a
+    /// disk, so that it is not kept twice either.
+    ///
+    /// A failure stops nothing: the program fetches what it does not find.
+    fn share(&self, demucs: &str) {
+        let (Some(torch), Some(files)) = (&self.torch, fetch::demucs_weights(demucs)) else {
+            return;
+        };
+        for file in files {
+            for (from, to) in [(&self.models, torch), (torch, &self.models)] {
+                if whole(file, from) && !whole(file, to) {
+                    let _ = place(&from.join(file.file), &to.join(file.file));
+                }
+            }
+        }
+    }
+}
+
+/// Whether a file is there, and as long as it should be.
+fn whole(file: &Download, dir: &Path) -> bool {
+    dir.join(file.file).metadata().is_ok_and(|meta| meta.is_file() && meta.len() == file.bytes)
+}
+
+/// Link `from` at `to`, or copy it where the two are on different disks. Made
+/// under another name and moved, so that a copy cut short is never taken for
+/// the file.
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut part = to.as_os_str().to_owned();
+    part.push(format!(".{}.placing", std::process::id()));
+    let part = PathBuf::from(part);
+    let _ = std::fs::remove_file(&part);
+    std::fs::hard_link(from, &part).or_else(|_| std::fs::copy(from, &part).map(|_| ()))?;
+    std::fs::rename(&part, to)
 }
 
 /// The separator Booth.app carries, where this is running out of the app on a
@@ -305,6 +391,8 @@ pub fn separate(input: &Path, config: &Config, on_progress: &dyn Fn(u8)) -> Resu
     if let Some(models) = config.models_dir() {
         std::fs::create_dir_all(&models)
             .with_context(|| format!("creating {}", models.display()))?;
+        Weights { models, torch: fetch::torch_checkpoints_dir() }
+            .share(config.rest_model.trim_end_matches(".yaml"));
     }
 
     run(config, Pass::Voice, &input, on_progress)?;
@@ -566,6 +654,52 @@ mod tests {
 
     fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter().position(|arg| arg == flag).and_then(|at| args.get(at + 1)).map(String::as_str)
+    }
+
+    /// Two empty folders, for the models and for torch's.
+    fn weights(name: &str) -> Weights {
+        let root = std::env::temp_dir().join(format!("booth-rofo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (models, torch) = (root.join("models"), root.join("torch"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&torch).unwrap();
+        Weights { models, torch: Some(torch) }
+    }
+
+    /// A file of a given length and no bytes to speak of.
+    fn sized(dir: &Path, file: &Download, bytes: u64) {
+        std::fs::File::create(dir.join(file.file)).unwrap().set_len(bytes).unwrap();
+    }
+
+    #[test]
+    fn a_model_cut_off_part_way_is_missing_though_its_name_is_there() {
+        let weights = weights("cut");
+        let voice = &fetch::ROFORMER_VOICE;
+        let demucs = &fetch::demucs_weights("htdemucs").unwrap()[0];
+        assert_eq!(weights.missing("htdemucs").unwrap(), [voice, demucs]);
+        sized(&weights.models, voice, voice.bytes - 1);
+        assert_eq!(weights.missing("htdemucs").unwrap(), [voice, demucs]);
+        sized(&weights.models, voice, voice.bytes);
+        assert_eq!(weights.missing("htdemucs").unwrap(), [demucs]);
+        assert!(weights.missing("mdx_extra").is_none(), "one this knows nothing of");
+    }
+
+    #[test]
+    fn demucs_s_weights_in_either_folder_are_put_in_both_and_a_cut_off_one_in_neither() {
+        let weights = weights("share");
+        let torch = weights.torch.clone().unwrap();
+        let files = fetch::demucs_weights("htdemucs_ft").unwrap();
+        sized(&torch, &files[0], files[0].bytes);
+        sized(&weights.models, &files[1], files[1].bytes);
+        sized(&weights.models, &files[2], 10);
+        weights.share("htdemucs_ft");
+        for file in &files[..2] {
+            assert!(whole(file, &weights.models) && whole(file, &torch), "{}", file.file);
+        }
+        assert!(!torch.join(files[2].file).exists(), "half a file was handed on");
+        assert!(!torch.join(files[3].file).exists());
+        let left = std::fs::read_dir(&torch).unwrap().count();
+        assert_eq!(left, 2, "something was left half placed");
     }
 
     #[test]

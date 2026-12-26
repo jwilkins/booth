@@ -144,6 +144,23 @@ pub const DEMUCS_WEIGHTS: [(&str, &[Download]); 2] = [
     ),
 ];
 
+/// The RoFormer the voice is taken with, for the backend in
+/// [`crate::stems::roformer`]: the name that program is asked for it by, and
+/// the file.
+///
+/// From the release the model was first published in, which is where
+/// `mlx-audio-separator` 0.1.20 fetches it and where `audio-separator` falls
+/// back to. Size as GitHub served it on 25 December 2026, and SHA-256 as the
+/// file served that day hashed, which is also the digest `audio-separator`
+/// 0.49.2 carries for it.
+pub const ROFORMER_VOICE: Download = Download {
+    name: "the RoFormer's voice model",
+    url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+    file: crate::stems::roformer::VOCAL_MODEL,
+    bytes: 639_331_213,
+    sha256: "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
+};
+
 /// The files demucs needs to separate with `model`, or `None` for a model
 /// this does not know, which demucs is left to fetch for itself as before.
 pub fn demucs_weights(model: &str) -> Option<&'static [Download]> {
@@ -164,7 +181,7 @@ pub fn missing<'a>(files: &'a [Download], dir: &Path) -> Vec<&'a Download> {
 /// its own: `$TORCH_HOME/hub/checkpoints`, with `TORCH_HOME` defaulting to
 /// `$XDG_CACHE_HOME/torch`, and that to `~/.cache/torch`.
 ///
-/// The rule `torch.hub.get_dir` follows in torch 2.5.1, which is what the
+/// The rule `torch.hub.get_dir` follows in torch 2.6.0, which is what the
 /// bundled demucs runs on, read from its `hub.py`. demucs is started with
 /// Booth's own environment, so what this reads is what demucs will. An empty
 /// variable is taken as unset here, where torch would read it as a relative

@@ -80,3 +80,13 @@ assert found["vocals"] > 0.8, "the voice is not in the vocal stem"
 assert max(found["melody"], found["drums"]) < 0.4, "the voice is in the other stems"
 PY
 done
+
+# demucs's weights are needed by both separators, in a folder each. Booth links
+# the one to the other, so two separate files here mean it was downloaded twice.
+weights=955717e8-8726e21a.th
+if [ "$HOME/.cache/torch/hub/checkpoints/$weights" -ef "$HOME/.cache/booth/models/audio-separator/$weights" ]; then
+	echo "demucs's weights were fetched once for both"
+else
+	echo "the RoFormer fetched demucs's weights again" >&2
+	exit 1
+fi
