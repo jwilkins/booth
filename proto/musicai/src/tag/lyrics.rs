@@ -49,6 +49,7 @@
 //! file tries to be clever about time.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -355,12 +356,13 @@ struct Server {
     /// Where it is, as [`server`] writes an address.
     base: String,
     /// Lookups it has failed since it last answered one.
-    failed: u32,
+    /// Atomic because one client is asked from several threads at once.
+    failed: AtomicU32,
 }
 
 impl Server {
     fn given_up(&self) -> bool {
-        self.failed >= GIVE_UP_AFTER
+        self.failed.load(Ordering::Relaxed) >= GIVE_UP_AFTER
     }
 }
 
@@ -378,7 +380,10 @@ impl Client {
     /// second-guessed by another, which would double the requests for most of
     /// a crate of white labels — the tracks no database has.
     pub fn asking(servers: &[String], min_interval: Duration) -> Self {
-        let servers = servers.iter().map(|base| Server { base: base.clone(), failed: 0 }).collect();
+        let servers = servers
+            .iter()
+            .map(|base| Server { base: base.clone(), failed: AtomicU32::new(0) })
+            .collect();
         Self { http: Http::new(min_interval), servers }
     }
 
@@ -420,7 +425,7 @@ impl Client {
     /// answers. An error is the last server's failure, or, once every server
     /// has been given up on, says so without asking anybody.
     pub fn lookup(
-        &mut self,
+        &self,
         artist: &str,
         title: &str,
         duration_secs: Option<f64>,
@@ -430,14 +435,14 @@ impl Client {
         }
         let Client { http, servers } = self;
         let mut failure = None;
-        for server in servers.iter_mut().filter(|server| !server.given_up()) {
+        for server in servers.iter().filter(|server| !server.given_up()) {
             match look_up_on(http, &server.base, artist, title, duration_secs) {
                 Ok(found) => {
-                    server.failed = 0;
+                    server.failed.store(0, Ordering::Relaxed);
                     return Ok(found);
                 }
                 Err(e) => {
-                    server.failed += 1;
+                    server.failed.fetch_add(1, Ordering::Relaxed);
                     failure = Some(e);
                 }
             }
@@ -455,7 +460,7 @@ impl Client {
 /// [`Client::lookup`]. A failure on the first request is the server's answer,
 /// and the second is not made.
 fn look_up_on(
-    http: &mut Http,
+    http: &Http,
     base: &str,
     artist: &str,
     title: &str,
@@ -471,7 +476,7 @@ fn look_up_on(
 
 /// One request, for exactly the length asked for or for any length.
 fn ask(
-    http: &mut Http,
+    http: &Http,
     base: &str,
     artist: &str,
     title: &str,
@@ -1092,8 +1097,7 @@ mod tests {
     #[test]
     fn a_server_that_fails_three_lookups_in_a_row_is_not_asked_again_and_the_next_one_is() {
         let (mirror, lrclib) = (stand_in(&[BROKEN]), stand_in(&[FOUND]));
-        let mut client =
-            Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
+        let client = Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
         for _ in 0..5 {
             let found = client.lookup("Radiohead", "Creep", Some(239.0)).unwrap();
             assert_eq!(found.map(|found| found.artist).as_deref(), Some("Radiohead"));
@@ -1107,7 +1111,7 @@ mod tests {
     #[test]
     fn once_every_server_has_been_given_up_on_nothing_more_is_asked() {
         let lrclib = stand_in(&[BROKEN]);
-        let mut client = Client::asking(std::slice::from_ref(&lrclib.base), Duration::ZERO);
+        let client = Client::asking(std::slice::from_ref(&lrclib.base), Duration::ZERO);
         for _ in 0..GIVE_UP_AFTER {
             let said = format!("{:#}", client.lookup("Radiohead", "Creep", None).unwrap_err());
             assert!(said.starts_with(&format!("asking {} for the words", lrclib.base)), "{said}");
@@ -1128,8 +1132,7 @@ mod tests {
     #[test]
     fn a_miss_is_an_answer_so_the_next_server_is_not_asked_and_nothing_is_given_up() {
         let (mirror, lrclib) = (stand_in(&[MISSING]), stand_in(&[FOUND]));
-        let mut client =
-            Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
+        let client = Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
         for _ in 0..5 {
             assert_eq!(client.lookup("Objekt", "Ganzfeld", Some(400.0)).unwrap(), None);
         }
@@ -1144,8 +1147,7 @@ mod tests {
         // "404", every failure for this track was taken for the server not
         // having it, and the next server was never asked.
         let (mirror, lrclib) = (stand_in(&[BROKEN]), stand_in(&[FOUND]));
-        let mut client =
-            Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
+        let client = Client::asking(&[mirror.base.clone(), lrclib.base.clone()], Duration::ZERO);
         let found = client.lookup("Error 404", "Not Found", None).unwrap();
         assert!(found.is_some(), "lrclib was never asked");
         assert_eq!(lrclib.asked(), 1);
@@ -1154,7 +1156,7 @@ mod tests {
     #[test]
     fn an_answer_between_failures_starts_the_count_again() {
         let lrclib = stand_in(&[BROKEN, BROKEN, FOUND]);
-        let mut client = Client::asking(std::slice::from_ref(&lrclib.base), Duration::ZERO);
+        let client = Client::asking(std::slice::from_ref(&lrclib.base), Duration::ZERO);
         let answered: Vec<bool> =
             (0..9).map(|_| client.lookup("Radiohead", "Creep", None).is_ok()).collect();
         assert_eq!(answered, [false, false, true].repeat(3));
@@ -1170,7 +1172,7 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap())
         };
         let lrclib = stand_in(&[FOUND]);
-        let mut client = Client::asking(&[off.clone(), lrclib.base.clone()], Duration::ZERO);
+        let client = Client::asking(&[off.clone(), lrclib.base.clone()], Duration::ZERO);
         for _ in 0..4 {
             assert!(client.lookup("Radiohead", "Creep", None).unwrap().is_some());
         }

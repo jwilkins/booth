@@ -41,7 +41,7 @@ impl Client {
     ///
     /// `Ok(None)` means the release genuinely has no front cover, which is
     /// common and not an error.
-    pub fn front(&mut self, release_mbid: &str) -> Result<Option<CoverArt>> {
+    pub fn front(&self, release_mbid: &str) -> Result<Option<CoverArt>> {
         let url = format!("{BASE_URL}/release/{release_mbid}/front");
         let Some(data) = self.http.get_bytes_optional(&url, self.max_bytes)? else {
             return Ok(None);

@@ -23,7 +23,7 @@ const KNOWN_RECORDING: &str = "4bc78586-56ba-4473-bf35-87c1d79eff35";
 #[test]
 #[ignore = "hits the live MusicBrainz service"]
 fn musicbrainz_lookup_returns_usable_metadata() {
-    let mut client = musicbrainz::Client::new(musicbrainz::DEFAULT_MIN_INTERVAL);
+    let client = musicbrainz::Client::new(musicbrainz::DEFAULT_MIN_INTERVAL);
     let recording = client.lookup_recording(KNOWN_RECORDING).unwrap();
 
     assert_eq!(recording.mbid, KNOWN_RECORDING);
@@ -41,7 +41,7 @@ fn musicbrainz_lookup_returns_usable_metadata() {
 #[test]
 #[ignore = "hits the live MusicBrainz service"]
 fn musicbrainz_reports_a_missing_recording_clearly() {
-    let mut client = musicbrainz::Client::new(musicbrainz::DEFAULT_MIN_INTERVAL);
+    let client = musicbrainz::Client::new(musicbrainz::DEFAULT_MIN_INTERVAL);
 
     // A well-formed UUID that is not in the database. MusicBrainz
     // distinguishes this from a malformed one: a random UUID gets 404, while
@@ -56,11 +56,10 @@ fn musicbrainz_reports_a_missing_recording_clearly() {
 #[test]
 #[ignore = "hits the live Cover Art Archive"]
 fn cover_art_archive_returns_a_real_image_or_a_clean_miss() {
-    let mut client =
-        coverart::Client::new(coverart::DEFAULT_MIN_INTERVAL, coverart::DEFAULT_MAX_BYTES);
+    let client = coverart::Client::new(coverart::DEFAULT_MIN_INTERVAL, coverart::DEFAULT_MAX_BYTES);
 
     // Look up a release that definitely exists, via its recording.
-    let mut mb = musicbrainz::Client::new(musicbrainz::DEFAULT_MIN_INTERVAL);
+    let mb = musicbrainz::Client::new(musicbrainz::DEFAULT_MIN_INTERVAL);
     let recording = mb.lookup_recording(KNOWN_RECORDING).unwrap();
     let release = recording.release.expect("no release on the recording");
 
@@ -77,7 +76,7 @@ fn cover_art_archive_returns_a_real_image_or_a_clean_miss() {
 #[test]
 #[ignore = "hits the live Cover Art Archive"]
 fn cover_art_for_an_unknown_release_is_absence_not_failure() {
-    let mut client = coverart::Client::new(Duration::from_millis(10), 1_000_000);
+    let client = coverart::Client::new(Duration::from_millis(10), 1_000_000);
     let art = client.front("00000000-0000-0000-0000-000000000000").unwrap();
     assert!(art.is_none(), "expected no art for a nonexistent release");
 }
@@ -102,7 +101,7 @@ fn acoustid_accepts_a_fingerprint_we_generated() {
     let audio = synthetic_audio(30);
     let fingerprint = booth_cli::tag::fingerprint::fingerprint(&audio).unwrap();
 
-    let mut client = acoustid::Client::new(key, acoustid::DEFAULT_MIN_INTERVAL);
+    let client = acoustid::Client::new(key, acoustid::DEFAULT_MIN_INTERVAL);
     let candidates =
         client.lookup(&fingerprint).expect("AcoustID rejected a fingerprint we generated");
 
@@ -139,7 +138,7 @@ fn a_mirror_that_is_not_running_is_passed_over_for_lrclib_and_then_left_alone() 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", listener.local_addr().unwrap())
     };
-    let mut client = lyrics::Client::asking(
+    let client = lyrics::Client::asking(
         &[off.clone(), lyrics::LRCLIB.to_string()],
         lyrics::DEFAULT_MIN_INTERVAL,
     );
@@ -157,7 +156,7 @@ fn a_mirror_that_is_not_running_is_passed_over_for_lrclib_and_then_left_alone() 
 #[test]
 #[ignore = "hits the live lrclib service"]
 fn lrclib_returns_words_with_times_on_them() {
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     let found = client
         .lookup("Radiohead", "Creep", Some(239.0))
         .expect("the request failed")
@@ -177,7 +176,7 @@ fn a_lyric_file_with_no_line_that_comes_round_has_its_hook_between_its_punctuati
     // nineteen lyric files, this was the one where no whole line comes round,
     // and the pieces between its commas and brackets have "any way the wind
     // blows" twice, at 2:21 and at 5:42.
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     let found = client
         .lookup("Queen", "Bohemian Rhapsody", None)
         .expect("the request failed")
@@ -193,7 +192,7 @@ fn a_lyric_file_with_no_line_that_comes_round_has_its_hook_between_its_punctuati
 fn lrclib_says_outright_when_a_record_is_an_instrumental() {
     // The answer worth the most here: it saves a stem separation and a pass
     // through the recogniser, and costs one request.
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     let found = client
         .lookup("Floating Points", "Last Bloom", None)
         .expect("the request failed")
@@ -209,7 +208,7 @@ fn a_remix_finds_the_record_it_was_built_on() {
     // at. `duration` on this endpoint is a filter rather than a hint, so
     // asking by the mix's own length is a 404 — and this used to stop there,
     // which made every remix in a library a miss.
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     let found = client
         .lookup("Falco", "Der Kommissar", Some(350.0))
         .expect("the request failed")
@@ -233,7 +232,7 @@ fn a_track_at_its_own_length_is_taken_without_anybody_being_asked() {
     // The ordinary case, and the one that was broken: no stem, no words heard,
     // no fingerprint — just a name and a length, both of which agree with what
     // came back. Every track in a fresh library looks like this.
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     let found = client
         .lookup("Burial", "Archangel", Some(239.0))
         .expect("the request failed")
@@ -250,7 +249,7 @@ fn a_track_at_its_own_length_is_taken_without_anybody_being_asked() {
 fn a_track_the_database_has_never_heard_of_is_a_miss_and_not_a_failure() {
     // Most of a crate of white labels will land here, so it has to be an
     // ordinary answer rather than an error.
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     let found = client
         .lookup("A Label Nobody Pressed", "A Track Nobody Cut", None)
         .expect("a miss should not be an error");
@@ -265,7 +264,7 @@ fn when_lrclib_turns_a_lookup_away_its_own_reason_is_what_is_reported() {
     // retry in a moment"}`, and this reported it as lrclib rate limiting us.
     // While lrclib is well this is the miss above; while it is not, the error
     // has to carry lrclib's reason rather than a guess at one.
-    let mut client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
+    let client = lyrics::Client::new(lyrics::DEFAULT_MIN_INTERVAL);
     match client.lookup("A Label Nobody Pressed", "A Track Nobody Cut", Some(200.0)) {
         Ok(found) => assert!(found.is_none(), "{found:?}"),
         Err(e) => {
