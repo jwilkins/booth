@@ -35,6 +35,9 @@ RoFormer stem separator inside the app.
 - A file another program put on the stick is compared by its audio before a sync
   writes over it. A different song with the same title used to be overwritten.
 - A grid slid by hand in Booth is now written to the stick as you left it.
+- The summary beside **Sync** no longer covers **Playlists on this drive** and
+  **Switch drive**. Where there isn't room for it all, the drive gets a line of
+  its own.
 
 **Better files and low quality**
 
