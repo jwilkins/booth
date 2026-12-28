@@ -6717,6 +6717,9 @@ impl App {
         });
         self.start(Job::Sync { args: Box::new(args), files: carry.files, history });
         self.stick = None;
+        // What could not be read is being written again. Left here it would be
+        // offered once more after the sync that mended it.
+        self.drive_broken.clear();
         self.replan();
     }
 
