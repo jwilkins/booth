@@ -118,10 +118,33 @@ const MARKS_APART_MS: u32 = 60;
 /// is the row this takes. It was right, and saying so was not enough.
 const PREP_HEIGHT_AT_FIRST: f32 = wave::HEIGHT
     + wave::STRIP_HEIGHT
-    // the actions strip, the cue strip, and the measurements line
+    // the cue strip, the measurements line, and the track's own actions
     + 3.0 * 24.0
-    // the separator and the spacing between all of them
+    // the spacing between all of them
     + 40.0;
+
+/// The same, for the strip of actions between the list and the editor: two
+/// rows, which is what it takes at the window's opening width.
+const STRIP_HEIGHT_AT_FIRST: f32 = 2.0 * 24.0 + 24.0;
+
+/// How short the list gets before the prep editor's controls start to scroll.
+const LIST_LEAST: f32 = 120.0;
+
+/// How short the prep editor's controls get before the list gives up more: one
+/// row of buttons, whole.
+const CONTROLS_LEAST: f32 = 32.0;
+
+/// Keep what a section came to, for the next frame to make room for.
+///
+/// Asks for that frame when the figure moved. Nothing else is certain to: a
+/// window made narrower wraps a row and then sits still, with the last row
+/// missing until the pointer next moves.
+fn keep_height(ui: &Ui, kept: &mut f32, came_to: f32) {
+    if (*kept - came_to).abs() > 0.5 {
+        ui.ctx().request_repaint();
+    }
+    *kept = came_to;
+}
 
 /// How tall the dock is before anyone drags it: its row of buttons, and one
 /// line of log under them.
@@ -704,6 +727,16 @@ pub struct App {
     /// to the editor since it was written has been a chance to forget to add
     /// it to a sum somewhere else, and the grid tools took that chance.
     prep_height: f32,
+    /// How tall what sits between the list and the prep editor came to last
+    /// time it was drawn: the strip of actions and the line under it.
+    ///
+    /// Measured for the same reason, and kept apart because the inbox shows
+    /// the editor without the strip. The strip wraps, so it is one row in a
+    /// wide window and three in the narrowest.
+    strip_height: f32,
+    /// The least the prep editor can be given and still be used: the waveform
+    /// and one row of the controls under it, which scroll.
+    prep_least: f32,
     /// The track whose tempo is being typed, and the text as typed.
     ///
     /// Kept rather than read back from the collection each frame so that a
@@ -1725,6 +1758,8 @@ impl App {
             armed_loop: None,
             loop_cue: None,
             prep_height: PREP_HEIGHT_AT_FIRST,
+            strip_height: STRIP_HEIGHT_AT_FIRST,
+            prep_least: wave::HEIGHT + wave::STRIP_HEIGHT + CONTROLS_LEAST,
             cue_entry: (None, String::new()),
             cue_menu: (None, String::new()),
             bpm_entry: (None, String::new()),
@@ -2123,7 +2158,9 @@ impl App {
             Pane::Collection => self.sidebar(ui),
             // Not sharing: whatever the prep editor was holding room for, it is
             // not underneath this one.
-            Pane::Browser => self.track_list(ui, false),
+            Pane::Browser => {
+                self.track_list(ui, false);
+            }
             Pane::Prep => self.prep(ui),
             Pane::Inspector => self.inspector(ui),
             Pane::Drives => self.dock(ui),
@@ -2215,7 +2252,9 @@ impl App {
         match (self.is_out(Pane::Browser), self.is_out(Pane::Prep)) {
             (false, false) => self.browser(ui),
             (false, true) if self.reviewing => self.review_pane(ui),
-            (false, true) => self.track_list(ui, false),
+            (false, true) => {
+                self.track_list(ui, false);
+            }
             (true, false) => self.prep(ui),
             (true, true) => self.everything_elsewhere(ui),
         }
@@ -9187,8 +9226,8 @@ impl App {
         .inner
     }
 
-    /// The list, and the prep editor underneath it.
-    fn track_list(&mut self, ui: &mut Ui, sharing: bool) {
+    /// The list and the strip of actions under it, and where the list ended.
+    fn track_list(&mut self, ui: &mut Ui, sharing: bool) -> f32 {
         // The column widths are worked out once, from the settings, and handed
         // to both the header and the rows, so the two cannot drift apart — and
         // the header is drawn outside the scroll area, so that scrolling a long
@@ -9204,32 +9243,47 @@ impl App {
 
         // Room kept for the prep editor only when it is underneath: popped out
         // into its own window, the space it was holding belongs to the list.
-        let reserve = if sharing { self.prep_height } else { 0.0 };
-        let list_height = (ui.available_height() - reserve).max(120.0);
+        let reserve = if sharing { self.strip_height + self.prep_height } else { 0.0 };
+        let mut list_height = (ui.available_height() - reserve).max(LIST_LEAST);
+        // In a window too short for that and the waveform, the list gives up
+        // rows before the editor's controls give up the last of theirs: a
+        // shorter list still scrolls, and controls with no height do not.
+        if sharing {
+            let room = ui.available_height() - self.strip_height - self.prep_least;
+            list_height = list_height.min(room.max(2.0 * rows::ROW_HEIGHT));
+        }
         // Only the rows in view are laid out. Every row is the same height, so
         // the scroll area can work out which those are and stand empty space
         // in for the rest — at 8,700 tracks, drawing every row was most of
         // every frame, whether or not anything had changed.
-        egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, false]).show_rows(
-            ui,
-            rows::ROW_HEIGHT,
-            self.rows.len(),
-            |ui, showing| self.rows_table(ui, &widths, showing),
-        );
+        let list = egui::ScrollArea::vertical()
+            .max_height(list_height)
+            .auto_shrink([false, false])
+            .show_rows(ui, rows::ROW_HEIGHT, self.rows.len(), |ui, showing| {
+                self.rows_table(ui, &widths, showing)
+            });
 
         ui.add_space(6.0);
         self.actions(ui);
         ui.add_space(4.0);
+        list.inner_rect.bottom()
     }
 
     /// The list with the prep editor under it, which is what the middle of the
     /// window is when neither has been sent anywhere.
     fn browser(&mut self, ui: &mut Ui) {
-        match self.reviewing {
-            true => self.review_list(ui),
-            false => self.track_list(ui, true),
-        }
+        let list_ended = match self.reviewing {
+            true => {
+                self.review_list(ui);
+                None
+            }
+            false => Some(self.track_list(ui, true)),
+        };
         ui.separator();
+        if let Some(bottom) = list_ended {
+            let strip = ui.cursor().top() - bottom;
+            keep_height(ui, &mut self.strip_height, strip);
+        }
         self.prep(ui);
     }
 
@@ -9892,14 +9946,106 @@ impl App {
         }
         self.zoom = zoom;
 
-        self.cue_strip(ui, &track);
-        self.grid_tools(ui, &track);
+        // Under the waveform rather than around it, so the wheel still zooms
+        // the picture. In a window too short for the list's least height and
+        // the whole editor, the rows that do not fit are scrolled to; without
+        // this they were drawn past the bottom, where nothing could reach
+        // them.
+        let controls = egui::ScrollArea::vertical()
+            .id_salt("prep-controls")
+            .min_scrolled_height(CONTROLS_LEAST)
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.prep_controls(ui, &track));
+        // The contents, not the room the scroll area had for them, so that the
+        // height asked for corrects itself on a frame that was too short.
+        let above = controls.inner_rect.top() - from;
+        let wanted = above + controls.content_size.y;
+        keep_height(ui, &mut self.prep_least, above + CONTROLS_LEAST);
+
+        // The waveform is only read when it is looked at: a collection of
+        // thousands cannot keep every picture in memory, and re-measuring one
+        // track takes less time than the click that asked for it.
+        // Colouring by stems needs them measured. Once per run per track, the
+        // same way the waveform is: a kit that will not decode must not start a
+        // job on every frame.
+        if paint == wave::Paint::Stems
+            && !has_envelopes
+            && track.stems.is_complete()
+            && !self.re_enveloped.contains(&track.id)
+        {
+            match crate::library::cached_envelopes(track.id) {
+                Some(cached) => self.envelopes = Some((track.id, cached)),
+                // On the foreground worker, so a render in the background
+                // does not hold it up — but not of a kit being rendered now,
+                // which would measure the half of it that has been written.
+                None if !self.foreground_busy() && !self.rendering(&track) => {
+                    self.re_enveloped.insert(track.id);
+                    self.start(Job::StemEnvelopes { id: track.id, kit: track.stems.clone() });
+                }
+                None => {}
+            }
+        }
+
+        if !has_bands && worth_drawing(&track) {
+            // Worked out before the cache is consulted, because the cache can
+            // only say whether its picture is still of these files if it knows
+            // which files they are.
+            let sources = picture_sources(&track);
+            let cached =
+                sources.as_deref().and_then(|of| crate::library::cached_waveform(track.id, of));
+            match cached {
+                Some(cached) => self.waveform = Some((track.id, cached)),
+                // Nothing cached — analysed by an older version, the cache was
+                // cleared, or this is a stem companion, which has never had a
+                // picture of its own. Measure one, once, in the background.
+                //
+                // The picture only. This used to run a whole analysis, which
+                // re-derived the grid, the key, the cues and the phrases and
+                // wrote them over whatever the collection had — so selecting a
+                // track whose cache had been cleared quietly discarded every
+                // cue somebody had moved by hand. Re-analysing is a thing to
+                // ask for, not a thing that happens because a row was clicked.
+                //
+                // Once, and remembered: this runs every frame the row is
+                // selected, so one that cannot be measured — its file has
+                // moved, it will not decode — would otherwise start a job,
+                // fail, and start another for as long as it stayed selected.
+                // A stem row whose kit is being rendered has no file worth
+                // measuring yet; it is drawn once the kit lands.
+                None if !self.foreground_busy()
+                    && !self.remeasured.contains(&track.id)
+                    && !(track.parent.is_some() && self.rendering(&track)) =>
+                {
+                    if let Some(sources) = sources {
+                        self.remeasured.insert(track.id);
+                        self.start(Job::Draw(vec![job::Drawable { id: track.id, sources }]));
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // What it came to, for the list above it to keep room for next frame.
+        //
+        // With a few points of slack on top, because the sum is exact and an
+        // exact fit leaves the last line sitting on the dock's edge — and one
+        // point of rounding the other way clips it, which is the failure this
+        // is here to end.
+        keep_height(ui, &mut self.prep_height, wanted.max(0.0) + 6.0);
+    }
+
+    /// Everything in the prep editor under the waveform: the cues, the grid
+    /// tools while they are open, the measurements and what can be done to
+    /// this one track.
+    fn prep_controls(&mut self, ui: &mut Ui, track: &Track) {
+        self.cue_strip(ui, track);
+        self.grid_tools(ui, track);
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
 
-            measurement(ui, "grid", &grid_text(&track, self.config.length), track.has_grid);
+            measurement(ui, "grid", &grid_text(track, self.config.length), track.has_grid);
             // Beside the reading it corrects. Off by default: these are for
             // the few records a tracker gets wrong, and a row of buttons under
             // every waveform is eight controls in the way of the nine tracks
@@ -10069,7 +10215,7 @@ impl App {
             }
             // Beside the other ways to cue it, and only where cueing it any of
             // those ways would leave the ruleset's cues off.
-            if self.ruleset_gives_way(&track)
+            if self.ruleset_gives_way(track)
                 && ui
                     .button(rulesets::REPLACE_CUES)
                     .on_hover_text(
@@ -10103,89 +10249,10 @@ impl App {
             // because somebody who knows which record this is should be able
             // to ask for the cheap part: seconds, against minutes of
             // separation and a recogniser pass.
-            if offer(ui, lyrics_verb(&track), FIND_LYRICS) {
+            if offer(ui, lyrics_verb(track), FIND_LYRICS) {
                 self.pending.push(Pending::FindWords(track.id));
             }
         });
-
-        // The waveform is only read when it is looked at: a collection of
-        // thousands cannot keep every picture in memory, and re-measuring one
-        // track takes less time than the click that asked for it.
-        // Colouring by stems needs them measured. Once per run per track, the
-        // same way the waveform is: a kit that will not decode must not start a
-        // job on every frame.
-        if paint == wave::Paint::Stems
-            && !has_envelopes
-            && track.stems.is_complete()
-            && !self.re_enveloped.contains(&track.id)
-        {
-            match crate::library::cached_envelopes(track.id) {
-                Some(cached) => self.envelopes = Some((track.id, cached)),
-                // On the foreground worker, so a render in the background
-                // does not hold it up — but not of a kit being rendered now,
-                // which would measure the half of it that has been written.
-                None if !self.foreground_busy() && !self.rendering(&track) => {
-                    self.re_enveloped.insert(track.id);
-                    self.start(Job::StemEnvelopes { id: track.id, kit: track.stems.clone() });
-                }
-                None => {}
-            }
-        }
-
-        if !has_bands && worth_drawing(&track) {
-            // Worked out before the cache is consulted, because the cache can
-            // only say whether its picture is still of these files if it knows
-            // which files they are.
-            let sources = picture_sources(&track);
-            let cached =
-                sources.as_deref().and_then(|of| crate::library::cached_waveform(track.id, of));
-            match cached {
-                Some(cached) => self.waveform = Some((track.id, cached)),
-                // Nothing cached — analysed by an older version, the cache was
-                // cleared, or this is a stem companion, which has never had a
-                // picture of its own. Measure one, once, in the background.
-                //
-                // The picture only. This used to run a whole analysis, which
-                // re-derived the grid, the key, the cues and the phrases and
-                // wrote them over whatever the collection had — so selecting a
-                // track whose cache had been cleared quietly discarded every
-                // cue somebody had moved by hand. Re-analysing is a thing to
-                // ask for, not a thing that happens because a row was clicked.
-                //
-                // Once, and remembered: this runs every frame the row is
-                // selected, so one that cannot be measured — its file has
-                // moved, it will not decode — would otherwise start a job,
-                // fail, and start another for as long as it stayed selected.
-                // A stem row whose kit is being rendered has no file worth
-                // measuring yet; it is drawn once the kit lands.
-                None if !self.foreground_busy()
-                    && !self.remeasured.contains(&track.id)
-                    && !(track.parent.is_some() && self.rendering(&track)) =>
-                {
-                    if let Some(sources) = sources {
-                        self.remeasured.insert(track.id);
-                        self.start(Job::Draw(vec![job::Drawable { id: track.id, sources }]));
-                    }
-                }
-                None => {}
-            }
-        }
-
-        // What it came to, for the list above it to keep room for next frame.
-        // One frame behind, which nobody sees: the editor's height changes
-        // when a row is shown or hidden, and that is a press rather than
-        // something that happens while the eye is on it.
-        //
-        // The widgets are laid out whether or not there is room to paint them,
-        // so this is the height the editor *wanted* even on the frame it was
-        // clipped — which is what makes it correct itself rather than settle
-        // into the clipped height and stay there.
-        //
-        // With a few points of slack on top, because the sum is exact and an
-        // exact fit leaves the last line sitting on the dock's edge — and one
-        // point of rounding the other way clips it, which is the failure this
-        // is here to end.
-        self.prep_height = (ui.min_rect().bottom() - from).max(0.0) + 6.0;
     }
 
     // -- the deck ----------------------------------------------------------
@@ -18268,21 +18335,22 @@ fn expandable_pane_label(ui: &mut Ui, text: &str, expanded: &mut bool, row: &egu
     }
 }
 
+/// One reading on the measurements line: its name, a tick or a dot, and what
+/// it came to.
+///
+/// One label rather than three in a row of their own. A nested row is placed
+/// before its width is known, so a wrapped line never wraps one, and the
+/// readings that did not fit ran off the right of the window.
 fn measurement(ui: &mut Ui, name: &str, value: &str, good: bool) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(name).font(theme::mono(11.0)).color(theme::dim()));
-        ui.label(
-            RichText::new(if good { theme::TICK } else { "·" })
-                .font(theme::mono(11.0))
-                .color(if good { theme::go() } else { theme::amber() }),
-        );
-        ui.label(RichText::new(value).font(theme::mono(11.0)).color(if good {
-            theme::go()
-        } else {
-            theme::amber()
-        }));
-    });
+    let color = if good { theme::go() } else { theme::amber() };
+    let mut text = egui::text::LayoutJob::default();
+    for (part, color) in
+        [(name, theme::dim()), (if good { theme::TICK } else { "·" }, color), (value, color)]
+    {
+        let space = if text.is_empty() { 0.0 } else { 4.0 };
+        text.append(part, space, egui::TextFormat::simple(theme::mono(11.0), color));
+    }
+    ui.add(egui::Label::new(text).extend());
 }
 
 fn grid_text(track: &Track, length: crate::config::Length) -> String {
@@ -25493,6 +25561,45 @@ mod tests {
                 }
 
                 #[test]
+                fn fix_grid_can_be_reached_under_the_list_at_every_window_size() {
+                    // The editor asked for the right room and the list gave
+                    // away the wrong amount: the strip of actions between the
+                    // two was in nobody's sum, so the bottom of the editor was
+                    // always that far past the end of the window. A test of
+                    // the editor alone cannot see it, so this one draws the
+                    // whole middle in the room the window leaves for it.
+                    for (what, wide, high) in [
+                        ("as it opens", 828.0, 660.0),
+                        ("as narrow as it goes", 488.0, 660.0),
+                        ("as small as it goes", 488.0, 440.0),
+                    ] {
+                        let (app, _) = on_the_grid("grid-in-the-window");
+                        let mut harness = Harness::builder()
+                            .with_size(egui::vec2(wide, high))
+                            .build_ui_state(|ui, app: &mut App| app.centre(ui), app);
+                        harness.run();
+                        // By a wheel turn, where the window has no room for
+                        // all of it.
+                        if harness.get_by_label("Fix grid").rect().bottom() > high {
+                            assert!(high < 660.0, "{what}: Fix grid is off the bottom");
+                            harness.get_by_label("Fix grid").scroll_to_me();
+                            harness.run();
+                        }
+                        let at = harness.get_by_label("Fix grid").rect();
+                        assert!(at.bottom() <= high, "{what}: Fix grid is at {at:?} of {high}");
+                        harness.get_by_label("Fix grid").click();
+                        harness.run();
+                        assert!(harness.state().editing_grid, "{what}: the click did not land");
+                        if high >= 660.0 {
+                            let words = harness.get_by_label_contains("words").rect();
+                            assert!(words.right() <= wide, "{what}: a reading runs off the side");
+                            let last = harness.get_by_label("Find lyrics again").rect();
+                            assert!(last.bottom() <= high, "{what}: the last row is cut off");
+                        }
+                    }
+                }
+
+                #[test]
                 fn the_grid_controls_can_always_be_put_away_again() {
                     // The trap: the way out used to live in the measurements
                     // line, and the controls are a row of their own that
@@ -25513,7 +25620,7 @@ mod tests {
                     // out — it just cannot be clicked. So where the way out is
                     // drawn is the thing worth asserting, not that it exists.
                     let out = harness.get_by_label("Done").rect();
-                    let measurements = harness.get_by_label("energy").rect();
+                    let measurements = harness.get_by_label_contains("energy").rect();
                     assert!(
                         out.bottom() <= measurements.top(),
                         "the way out is in the line these controls displace: {out:?} against \
