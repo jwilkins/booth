@@ -1465,7 +1465,9 @@ impl App {
     /// track list keeps it, so moving between the two does not move the
     /// waveform.
     pub(super) fn review_list(&mut self, ui: &mut Ui) {
-        let height = (ui.available_height() - self.prep_height).max(160.0);
+        // The space added below, and the line the caller draws after it.
+        let gap = 10.0 + 2.0 * ui.spacing().item_spacing.y;
+        let height = (ui.available_height() - gap - self.prep_height).max(160.0);
         ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
             ui.set_min_height(height);
             self.review_pane(ui);
