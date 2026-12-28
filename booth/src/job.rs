@@ -77,6 +77,9 @@ pub enum Job {
     /// sleep takes to answer, which is why it is not asked on the window's
     /// thread when the sheet opens.
     LookForFiles { paths: Vec<PathBuf>, wanted_by: Looking },
+    /// Weigh missing tracks against the tracks the collection has the files
+    /// of. Opens none of them: see [`crate::missing::in_collection`].
+    MatchMissing { queue: Vec<crate::missing::Missing>, owned: Vec<crate::missing::Owned> },
     /// Look on this computer for the files of missing tracks.
     SearchMissing { queue: Vec<crate::missing::Missing>, roots: Vec<PathBuf> },
     /// Look in one folder and everything under it for the files of missing
@@ -402,6 +405,7 @@ impl Job {
             | Job::Audit { .. }
             | Job::DriveChanges(_)
             | Job::LookForFiles { .. }
+            | Job::MatchMissing { .. }
             | Job::FindSwaps(_)
             | Job::Verify { deep: false, .. } => Queue::Quick,
             Job::Analyze { .. }
@@ -495,6 +499,7 @@ impl Job {
             Job::DriveChanges(ask) => claims.reads_under.push(ask.drive.path.clone()),
             Job::Decode { .. }
             | Job::StemEnvelopes { .. }
+            | Job::MatchMissing { .. }
             | Job::SearchMissing { .. }
             | Job::FindMissingIn { .. }
             | Job::StoreLookup { .. }
@@ -561,7 +566,8 @@ impl Job {
             Job::Decode { .. } => "loading",
             Job::StemEnvelopes { .. } => "measuring stems",
             Job::Identify { .. } => "identifying",
-            Job::Hash(_) => "checking for copies",
+            Job::Hash(_) => HASHING,
+            Job::MatchMissing { .. } => MATCHING,
             Job::Listen(_) => LISTENING,
             Job::FindSwaps(_) => FINDING_SWAPS,
             Job::Audit { .. } => "checking what each player sees",
@@ -804,6 +810,9 @@ pub enum Update {
     },
     /// A rekordbox library, read and ready to be merged in.
     Rekordbox(Box<Imported>),
+    /// Tracks the collection has that could be missing ones, each as (where
+    /// the missing one was, the file).
+    Matched(Vec<(String, crate::missing::Candidate)>),
     /// Files on this computer that could be missing tracks, and how many
     /// audio files were looked at.
     MissingFound {
@@ -901,6 +910,7 @@ pub enum Update {
     /// The two hashes for one track that had none.
     Hashed {
         id: u32,
+        path: PathBuf,
         file: String,
         audio: String,
     },
@@ -1910,6 +1920,24 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             (reporter.wake)();
             Ok(())
         }
+        Job::MatchMissing { queue, owned } => {
+            let looked_at = owned.len();
+            let stop = || reporter.cancelled();
+            let there = |path: &Path| path.exists();
+            let Some(found) = crate::missing::in_collection(&queue, owned, there, &stop) else {
+                return Ok(());
+            };
+            let found = log_finds(&queue, found);
+            crate::info!(
+                "{} of {} missing are like one of the {} tracks in the collection",
+                found.len(),
+                queue.len(),
+                looked_at
+            );
+            let _ = reporter.tx.send(Update::Matched(by_place(&queue, found)));
+            (reporter.wake)();
+            Ok(())
+        }
         Job::SearchMissing { queue, roots } => {
             let files = crate::missing::walk(&roots, &|| reporter.cancelled());
             crate::info!(
@@ -1944,10 +1972,7 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             );
             // By where each track was rather than by its place in the queue,
             // which a wanted record settled meanwhile would have moved.
-            let finds = candidates
-                .into_iter()
-                .filter_map(|c| Some((queue.iter().find(|m| m.gap == c.gap)?.was.clone(), c)))
-                .collect();
+            let finds = by_place(&queue, candidates);
             let _ =
                 reporter.tx.send(Update::FoundIn { folder, finds, others, looked_at: files.len() });
             (reporter.wake)();
@@ -2199,7 +2224,22 @@ fn find_missing(
         stop: &|| reporter.cancelled(),
         progress: &|done, total| reporter.event(Event::Progress { done, total }),
     };
-    let mut found = crate::missing::search(queue, files, &reader)?;
+    Some(log_finds(queue, crate::missing::search(queue, files, &reader)?))
+}
+
+/// Each find with where its track was.
+fn by_place(
+    queue: &[crate::missing::Missing],
+    found: Vec<crate::missing::Candidate>,
+) -> Vec<(String, crate::missing::Candidate)> {
+    let was: HashMap<_, _> = queue.iter().map(|m| (m.gap, &m.was)).collect();
+    found.into_iter().filter_map(|c| Some((was.get(&c.gap)?.to_string(), c))).collect()
+}
+
+fn log_finds(
+    queue: &[crate::missing::Missing],
+    mut found: Vec<(crate::missing::Candidate, crate::missing::Seen)>,
+) -> Vec<crate::missing::Candidate> {
     // Every find goes in the log, surest first like the results, with all it
     // was weighed on: here, where the tags just read are still to hand, and
     // on this thread rather than the window's.
@@ -2208,7 +2248,7 @@ fn find_missing(
     for (candidate, seen) in &found {
         crate::info!("{}", crate::missing::report(entries[&candidate.gap], candidate, seen));
     }
-    Some(found.into_iter().map(|(candidate, _)| candidate).collect())
+    found.into_iter().map(|(candidate, _)| candidate).collect()
 }
 
 fn import(paths: &[PathBuf], recursive: bool, reporter: &Channel) -> anyhow::Result<()> {
@@ -2332,14 +2372,11 @@ fn read_tags(run: u64, tracks: &[(u32, PathBuf)], reporter: &Channel) {
 /// disk's. Unlike analysis it does not decode, so a whole library is minutes
 /// rather than hours.
 fn hash_all(tracks: &[(u32, PathBuf)], reporter: &Channel) -> anyhow::Result<()> {
-    use rayon::prelude::*;
-    use std::sync::atomic::AtomicUsize;
-
-    let total = tracks.len();
-    let done = AtomicUsize::new(0);
-
-    tracks.par_iter().for_each(|(id, path)| {
-        if reporter.cancelled() {
+    let reading = Reading::new(tracks.iter().map(|(_, path)| path.as_path()));
+    side_by_side(tracks, reporter, |(id, path)| {
+        // Reading it would download it, which nobody asked for.
+        if crate::missing::only_online(path) {
+            reading.finished([path.as_path()].into_iter(), reporter);
             return;
         }
         // A file that will not open is not a failure worth stopping for — it
@@ -2354,14 +2391,15 @@ fn hash_all(tracks: &[(u32, PathBuf)], reporter: &Channel) -> anyhow::Result<()>
             crate::debug!("no audio hash for {}: {e:#}", path.display());
             String::new()
         });
-        let _ = reporter.tx.send(Update::Hashed { id: *id, file, audio });
-        let now = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let _ = reporter.tx.send(Update::Progress { done: now, total });
-        (reporter.wake)();
+        let _ = reporter.tx.send(Update::Hashed { id: *id, path: path.clone(), file, audio });
+        reading.finished([path.as_path()].into_iter(), reporter);
     });
     Ok(())
 }
 
+/// What a [`Job::Hash`] and a [`Job::MatchMissing`] are called while they run.
+pub const HASHING: &str = "checking for copies";
+pub const MATCHING: &str = "comparing missing tracks";
 /// What a [`Job::Listen`] is called while it runs, and how the window knows
 /// that one has ended.
 pub const LISTENING: &str = "listening for quality";

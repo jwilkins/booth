@@ -270,7 +270,12 @@ pub fn drive_of(path: &Path) -> Option<String> {
 /// drive's copy of a file that has gone is the only one left, and hiding it
 /// would hide the way back.
 ///
-/// `there` is asked only about files that would stand in for one on a drive.
+/// A collection kept on an external disk that is not the library folder is on
+/// a drive too, so a track whose own drive is away is stood in for by a copy
+/// on any drive that is here. Two copies that are both here are both listed:
+/// neither drive is known to be the collection.
+///
+/// `there` is asked only about files with a copy in the collection.
 pub fn drive_copies(
     library: &Library,
     library_path: &Path,
@@ -296,7 +301,24 @@ pub fn drive_copies(
             kept.insert(hash, track.id);
         }
     }
-    away.iter().filter_map(|t| Some((t.id, *kept.get(t.audio_hash.as_str())?))).collect()
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    away.iter().for_each(|t| *count.entry(t.audio_hash.as_str()).or_default() += 1);
+    let alone: Vec<(&&Track, bool)> = away
+        .iter()
+        .filter(|t| !kept.contains_key(t.audio_hash.as_str()) && count[t.audio_hash.as_str()] > 1)
+        .map(|t| (t, there(&t.path)))
+        .collect();
+    let mut elsewhere: HashMap<&str, u32> = HashMap::new();
+    for (track, _) in alone.iter().filter(|(_, here)| *here) {
+        elsewhere.entry(track.audio_hash.as_str()).or_insert(track.id);
+    }
+    let gone = alone.iter().filter(|(_, here)| !here);
+    let stood_in: Vec<(u32, u32)> =
+        gone.filter_map(|(t, _)| Some((t.id, *elsewhere.get(t.audio_hash.as_str())?))).collect();
+    away.iter()
+        .filter_map(|t| Some((t.id, *kept.get(t.audio_hash.as_str())?)))
+        .chain(stood_in)
+        .collect()
 }
 
 /// Where `was` is, as this computer sees it.
@@ -564,6 +586,69 @@ pub struct Candidate {
     pub why: String,
     /// What makes it a question however sure it is: see [`Doubt`].
     pub doubt: Option<Doubt>,
+    /// Whether the encoded audio was compared and is the same.
+    pub same_audio: bool,
+    /// The track that plays from this file already, where the collection has
+    /// one. Using the find then joins the two rather than making a second
+    /// track of one file. Filled in by the window, which has the collection.
+    pub owner: Option<u32>,
+}
+
+/// A track the collection has the file of, as [`in_collection`] weighs it.
+#[derive(Clone, Debug)]
+pub struct Owned {
+    pub file: OnDisk,
+    pub opened: Opened,
+    pub audio_hash: String,
+}
+
+/// Every track that could be a missing one's file, by what the collection
+/// knows of it. Whether each is there is for the search to ask.
+pub fn owned(library: &Library) -> Vec<Owned> {
+    let text = |text: &str| (!text.trim().is_empty()).then(|| text.to_string());
+    library
+        .tracks
+        .iter()
+        .filter(|t| t.parent.is_none() && !t.path.as_os_str().is_empty())
+        .filter(|t| !t.path.to_str().is_some_and(is_stream))
+        .map(|t| Owned {
+            file: OnDisk { path: t.path.clone(), bytes: t.bytes },
+            opened: Opened {
+                tags: Some(booth_cli::tag::Metadata {
+                    artist: text(&t.artist),
+                    title: text(&t.title),
+                    album: text(&t.album),
+                    ..Default::default()
+                }),
+                secs: (t.duration_secs > 0.0).then_some(t.duration_secs),
+                audio_bytes: None,
+            },
+            audio_hash: t.audio_hash.clone(),
+        })
+        .collect()
+}
+
+/// The missing tracks the collection has another copy of, without opening a
+/// file: everything there is to weigh was read when each was added.
+///
+/// A search of the disk walks a few folders and says nothing of a track kept
+/// anywhere else, though the collection knows exactly where that is.
+pub fn in_collection(
+    queue: &[Missing],
+    mut owned: Vec<Owned>,
+    there: impl Fn(&Path) -> bool + Sync,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<(Candidate, Seen)>> {
+    owned = owned.into_par_iter().filter(|o| !stop() && there(&o.file.path)).collect();
+    let files: Vec<OnDisk> = owned.iter().map(|o| o.file.clone()).collect();
+    let known: HashMap<&Path, &Owned> = owned.iter().map(|o| (o.file.path.as_path(), o)).collect();
+    let reader = Reader {
+        open: &|path| known.get(path).map(|o| o.opened.clone()),
+        hash: &|path| known.get(path).map(|o| o.audio_hash.clone()).filter(|h| !h.is_empty()),
+        stop,
+        progress: &|_, _| {},
+    };
+    search(queue, &files, &reader)
 }
 
 /// Why a find is never used without asking, whatever its confidence.
@@ -745,7 +830,20 @@ pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
         .audio_hash
         .filter(|hash| !hash.is_empty() && !entry.audio_hash.is_empty())
         .map(|hash| hash == entry.audio_hash);
+    // `Batu - Marrow` for a title and nobody for an artist is how a file with
+    // no tags is named, and is the same name as the two apart.
+    let whole = read.tags.is_some_and(|(tag_artist, tag_title)| {
+        let blank = |artist: &str| artist.trim().is_empty() || placeholder(artist);
+        blank(&entry.artist) != blank(tag_artist) && {
+            let all = |artist: &str, title: &str| match blank(artist) {
+                true => Name::new(title),
+                false => Name::new(&format!("{title} {artist}")),
+            };
+            all(&entry.artist, &entry.title).same(&all(tag_artist, tag_title))
+        }
+    });
     let tags = match read.tags {
+        Some(_) if whole => Tags::Alike,
         Some((tag_artist, tag_title)) if !tag_title.trim().is_empty() && !title.is_empty() => {
             match (simplify(tag_title) == title, simplify(tag_artist) == artist) {
                 (true, true) if !artist.is_empty() => Tags::Agree,
@@ -763,6 +861,7 @@ pub fn evidence(entry: &Missing, file: &OnDisk, read: &Read) -> Evidence {
     let agrees =
         |ours: &str, theirs: &str| !placeholder(ours) && Name::new(ours).same(&Name::new(theirs));
     let any_name = words_in_name
+        || whole
         || read.tags.is_some_and(|(artist, title)| {
             agrees(&entry.artist, artist) || agrees(&entry.title, title)
         })
@@ -1139,6 +1238,7 @@ pub fn search(
                 .extend(stem(&named_by(entry)).and_then(|s| by_stem.get(&s)).into_iter().flatten());
             leads.extend(&spelt[at]);
             leads.extend(index.by_names(entry));
+            leads.extend(index.by_title(entry));
         }
         let by_name = leads.clone();
         if !settled {
@@ -1272,6 +1372,8 @@ fn best(
         confidence: chance(&first.evidence, first.odds),
         why: first.why.clone(),
         doubt: rival.map(|lead| Doubt::File(files[lead.at].path.clone())),
+        same_audio: first.evidence.same_audio == Some(true),
+        owner: None,
     };
     let read = &opened[first.at];
     let seen = Seen {
@@ -1334,12 +1436,18 @@ pub fn keep_find(found: &mut HashMap<String, Candidate>, was: String, new: Candi
         found.insert(was, new);
         return;
     };
-    let (mut kept, other) = match new.confidence > old.confidence {
+    // The same name and size twice, or the same audio, is a file and its copy.
+    let copies = (old.sure && new.sure) || (old.same_audio && new.same_audio);
+    // Of a file and its copy, the one the collection has: the other would be
+    // a second track of the same thing.
+    let better = match copies && old.owner.is_some() != new.owner.is_some() {
+        true => new.owner.is_some(),
+        false => new.confidence > old.confidence,
+    };
+    let (mut kept, other) = match better {
         true => (new, old.clone()),
         false => (old.clone(), new),
     };
-    // The same name and size twice is a file and its copy.
-    let copies = kept.sure && other.sure;
     if !copies && odds(kept.confidence) - odds(other.confidence) < CLEAR_BY {
         kept.doubt = kept.doubt.or(Some(Doubt::File(other.path)));
     }
@@ -1604,6 +1712,36 @@ impl<'a> Index<'a> {
             })
         };
         having.into_iter().filter(|at| !short || tagged(at)).collect()
+    }
+
+    /// The files of the same title and the same length whose artist is not
+    /// another one: one of the two has none, or they have a name in common,
+    /// as `Disclosure` and `Disclosure, Sam Smith` do. Asking for the whole
+    /// artist, as [`Index::by_names`] does, never showed these to anybody.
+    fn by_title(&self, entry: &Missing) -> Vec<usize> {
+        let title = Name::new(&entry.title);
+        if title.is_empty() || entry.duration_secs <= 0.0 {
+            return Vec::new();
+        }
+        let artist = fuzzy::words(&entry.artist);
+        let fits = |at: &usize| {
+            let evidence = evidence_of(entry, &self.files[*at], &self.opened[*at], None);
+            evidence.length == Length::Same
+                && match evidence.tags {
+                    Tags::Agree | Tags::Alike => true,
+                    Tags::TitleOnly => {
+                        let tags = self.opened[*at].tags.as_ref();
+                        let theirs =
+                            fuzzy::words(tags.and_then(|t| t.artist.as_deref()).unwrap_or(""));
+                        // "DJ" and "The" are in too many names to be one.
+                        artist.is_empty()
+                            || theirs.is_empty()
+                            || artist.iter().any(|w| w.chars().count() > 3 && theirs.contains(w))
+                    }
+                    Tags::Disagree | Tags::Unknown => false,
+                }
+        };
+        self.files_with(&[title]).into_iter().filter(fits).collect()
     }
 
     /// The files that could be the track's audio in other tags, by how long
@@ -2117,6 +2255,8 @@ mod tests {
             confidence: 0.0,
             why: String::new(),
             doubt: None,
+            same_audio: false,
+            owner: None,
         };
         let candidates = [
             candidate(Gap::Track(gone), "/Volumes/X/Sirens.flac", true),
@@ -2127,6 +2267,111 @@ mod tests {
             [PathBuf::from("/Volumes/X/New One.flac")],
             "not a find, not a lead, not a track already here, and not a copy of one"
         );
+    }
+
+    /// What the collection itself has of the missing tracks, every file of it
+    /// there but for what was under `/gone`.
+    fn have(library: &Library) -> Vec<(u32, Candidate)> {
+        let there = |path: &Path| !path.starts_with("/gone");
+        let queue = queue(library, Path::new(""), &here(), there);
+        let found = in_collection(&queue, owned(library), there, &|| false).unwrap();
+        let id = |gap| match gap {
+            Gap::Track(id) => id,
+            Gap::Wanted(_) => 0,
+        };
+        found.into_iter().map(|(c, _)| (id(c.gap), c)).collect()
+    }
+
+    fn put(library: &mut Library, path: &str, artist: &str, title: &str, secs: f64) -> u32 {
+        let id = library.add(Path::new(path));
+        let track = library.get_mut(id).unwrap();
+        (track.artist, track.title) = (artist.into(), title.into());
+        track.duration_secs = secs;
+        id
+    }
+
+    #[test]
+    fn a_missing_track_is_found_in_the_collection_wherever_its_copy_is_kept() {
+        // Not Music, not Downloads, not a drive: nowhere a search walks.
+        let mut library = Library::new();
+        let gone = put(&mut library, "/gone/a.mp3", "Batu", "Marius", 300.0);
+        put(&mut library, "/Users/dj/Desktop/x.mp3", "Batu", "Marius", 300.4);
+        put(&mut library, "/Users/dj/Desktop/y.mp3", "Bruce", "Steals", 300.2);
+        let found = have(&library);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, gone);
+        assert_eq!(found[0].1.path, Path::new("/Users/dj/Desktop/x.mp3"));
+        assert!(found[0].1.confidence > 0.9, "{}", found[0].1.describe());
+    }
+
+    #[test]
+    fn the_same_signature_finds_a_track_whatever_either_is_called() {
+        let mut library = Library::new();
+        let gone = put(&mut library, "/gone/01.mp3", "", "01", 300.0);
+        let copy = put(&mut library, "/Users/dj/x.mp3", "Batu", "Marius", 300.0);
+        for id in [gone, copy] {
+            let track = library.get_mut(id).unwrap();
+            (track.audio_hash, track.bytes) = ("same".into(), 9_000_000);
+        }
+        let found = have(&library);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].1.same_audio && found[0].1.confidence > 0.99);
+    }
+
+    #[test]
+    fn a_track_whose_artist_is_blank_or_shorter_is_found_by_its_title_and_length() {
+        for (artist, title) in [
+            ("", "Latch Forever"),
+            ("Disclosure, Sam Smith", "Latch Forever"),
+            ("", "Disclosure - Latch Forever"),
+        ] {
+            let mut library = Library::new();
+            put(&mut library, "/gone/a.mp3", artist, title, 255.0);
+            put(&mut library, "/Users/dj/x.mp3", "Disclosure", "Latch Forever", 255.6);
+            let found = have(&library);
+            assert_eq!(found.len(), 1, "{artist} / {title}");
+            assert!(found[0].1.confidence > 0.7, "{}", found[0].1.describe());
+        }
+    }
+
+    #[test]
+    fn a_title_two_artists_share_and_another_length_or_mix_are_not_found() {
+        for (artist, title, secs) in [
+            ("Someone Else", "Latch Forever", 255.0),
+            ("", "Latch Forever", 301.0),
+            ("Disclosure", "Latch Forever (Dub)", 255.0),
+        ] {
+            let mut library = Library::new();
+            put(&mut library, "/gone/a.mp3", artist, title, secs);
+            put(&mut library, "/Users/dj/x.mp3", "Disclosure", "Latch Forever", 255.0);
+            assert_eq!(have(&library), [], "{artist} / {title}");
+        }
+    }
+
+    #[test]
+    fn a_track_on_a_drive_that_is_away_is_not_missing_while_another_drive_has_it() {
+        let library = holding(&[
+            ("/Volumes/STICK/a.mp3", "a"),
+            ("/Volumes/MUSIC/a.mp3", "a"),
+            ("/Volumes/STICK/b.mp3", "b"),
+        ]);
+        let away = |path: &Path| !path.starts_with("/Volumes/STICK");
+        assert_eq!(drive_copies(&library, Path::new(""), away), HashMap::from([(1, 2)]));
+        let both = drive_copies(&library, Path::new(""), |_| true);
+        assert_eq!(both, HashMap::new(), "both here, and neither is known to be the collection");
+    }
+
+    #[test]
+    fn of_a_file_and_its_copy_the_one_the_collection_has_is_kept() {
+        let same = |path, confidence, owner| Candidate {
+            same_audio: true,
+            owner,
+            ..found(1, path, confidence)
+        };
+        let mut kept = HashMap::new();
+        keep_find(&mut kept, "/a".into(), same("/mine", 0.98, Some(7)));
+        keep_find(&mut kept, "/a".into(), same("/stray", 0.99, None));
+        assert_eq!(kept["/a"], same("/mine", 0.98, Some(7)), "and without doubt");
     }
 
     fn gone(was: &str, artist: &str, title: &str, bytes: u64, audio_hash: &str) -> Missing {
@@ -2523,6 +2768,8 @@ mod tests {
             confidence,
             why: String::new(),
             doubt: None,
+            same_audio: false,
+            owner: None,
         }
     }
 
@@ -2565,6 +2812,8 @@ mod tests {
             confidence,
             why,
             doubt: None,
+            same_audio: false,
+            owner: None,
         };
         let seen = Seen {
             bytes: 1000,

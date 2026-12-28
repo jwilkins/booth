@@ -4,7 +4,8 @@
 //! Missing tracks already searches the usual places — Music, Downloads, the
 //! library folder, every drive. This is for when the person knows where the
 //! files went: the drive the old library was copied to, the folder a rename
-//! moved everything into. It looks there and nowhere else, so it is quick, and
+//! moved everything into. It looks there and among the tracks the collection
+//! has, and nowhere else on the disk, so it is quick, and
 //! a folder of unrelated music elsewhere on the computer cannot be mistaken
 //! for the answer.
 //!
@@ -201,7 +202,11 @@ impl App {
                         choose = true;
                     }
                 });
-                hint(ui, "That folder and every folder inside it, and nowhere else.");
+                hint(
+                    ui,
+                    "That folder, every folder inside it, and the tracks already in the \
+                     collection.",
+                );
                 ui.add_space(8.0);
                 answer = choice::lines(ui, &lines);
                 ui.add_space(8.0);
@@ -250,6 +255,7 @@ impl App {
             if others { ", and adding other music" } else { "" }
         );
         self.note(format!("looking in {} for missing files", folder.display()), theme::dim());
+        self.match_missing(queue.clone());
         self.start(Job::FindMissingIn { queue, folder, known, others });
     }
 
@@ -321,7 +327,7 @@ impl App {
         let take: Vec<(String, crate::missing::Candidate)> = sheet
             .found
             .iter()
-            .filter(|(_, c)| c.confidence >= cut && c.doubt.is_none())
+            .filter(|(_, c)| c.confidence >= cut && c.doubt.is_none() && self.may_join(c))
             .map(|(was, c)| (was.clone(), c.clone()))
             .collect();
         if take.is_empty() {
@@ -342,6 +348,69 @@ impl App {
         relinked
     }
 
+    /// Whether a find can be used without a person having looked at it, where
+    /// using it joins two tracks: only where the sound is known to be the
+    /// same, since names, tags and sizes never say that two tracks are one,
+    /// and only where that would not choose between two sets of cues.
+    fn may_join(&self, find: &crate::missing::Candidate) -> bool {
+        find.owner.is_none() || (find.same_audio && !self.cues_clash(find))
+    }
+
+    /// Whether using a find joins two tracks that both have cues of somebody's.
+    pub(super) fn cues_clash(&self, find: &crate::missing::Candidate) -> bool {
+        let crate::missing::Gap::Track(gone) = find.gap else { return false };
+        let ours = find.owner.and_then(|id| self.library.get(id));
+        let gone = self.library.get(gone);
+        ours.zip(gone).is_some_and(|(a, b)| crate::swap::cues_differ(a, b))
+    }
+
+    /// Weigh missing tracks against the collection's own, in the background.
+    pub(super) fn match_missing(&mut self, queue: Vec<crate::missing::Missing>) {
+        if queue.is_empty() || self.working_on(job::MATCHING) {
+            return;
+        }
+        let owned = crate::missing::owned(&self.library);
+        self.start(Job::MatchMissing { queue, owned });
+    }
+
+    /// What the collection has of the missing tracks.
+    pub(super) fn matched(&mut self, finds: Vec<(String, crate::missing::Candidate)>) {
+        // Shut since it was asked, or asked for by Find missing files, which
+        // has no window of its own for finds.
+        if finds.is_empty() {
+            return;
+        }
+        if self.missing.is_none() {
+            self.open_missing();
+        }
+        let found = finds.len();
+        self.keep_finds(finds);
+        let relinked = self.relink_confident();
+        let mut said = format!("{} already in the collection", plural(found, "missing track"));
+        if relinked > 0 {
+            said.push_str(&format!(", {relinked} relinked without asking"));
+        }
+        self.note(said, theme::go());
+    }
+
+    /// Put finds beside those from earlier searches, each with the track that
+    /// plays from its file, if one does.
+    pub(super) fn keep_finds(&mut self, finds: Vec<(String, crate::missing::Candidate)>) {
+        let owners: std::collections::HashMap<&Path, u32> = self
+            .library
+            .tracks
+            .iter()
+            .filter(|t| t.parent.is_none())
+            .map(|t| (t.path.as_path(), t.id))
+            .collect();
+        let Some(sheet) = &mut self.missing else { return };
+        for (was, mut candidate) in finds {
+            candidate.owner = owners.get(candidate.path.as_path()).copied();
+            self.find_tally.found.insert(was.clone());
+            crate::missing::keep_find(&mut sheet.found, was, candidate);
+        }
+    }
+
     /// What a search of one folder came back with: every find put in Missing
     /// tracks, those over the threshold (if one is set) relinked from there,
     /// and the other music, where that was asked for, read in as an import.
@@ -357,12 +426,7 @@ impl App {
         if found > 0 && !was_open {
             self.open_missing();
         }
-        self.find_tally.found.extend(finds.iter().map(|(was, _)| was.clone()));
-        if let Some(sheet) = &mut self.missing {
-            for (was, candidate) in finds {
-                crate::missing::keep_find(&mut sheet.found, was, candidate);
-            }
-        }
+        self.keep_finds(finds);
         let relinked = self.relink_confident();
         // Opened for these finds, so on the list that has them.
         let (missing, streamed) =

@@ -35,6 +35,7 @@ use booth_cli::recording::{Same, Summary, LENGTH_ROOM};
 use serde::{Deserialize, Serialize};
 
 use crate::library::{now, plural, Field, Library, Role, Side, StemKit, Track, Written};
+use crate::missing::{settle, Gap, Wanted};
 
 /// What listening to a track's file found, and which file that was.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,6 +189,9 @@ pub enum Why {
     /// The same samples in less room.
     Smaller,
     Better,
+    /// The other file is not there, and this one is: a missing track joined to
+    /// the copy of it the collection has. See [`join`].
+    Missing,
 }
 
 /// How one file sits against another in time, and how loud the other is.
@@ -286,7 +290,7 @@ pub fn find(mut copies: Vec<Copy>, stopped: &dyn Fn() -> bool) -> Option<Vec<Off
         }
         let (from, to) = (&copies[from], &copies[to]);
         let laid = match why {
-            Why::Smaller => None,
+            Why::Smaller | Why::Missing => None,
             Why::Better => match lay(from, to) {
                 Ok(laid) => Some(laid),
                 Err(e) => {
@@ -432,9 +436,26 @@ pub struct Done {
     /// Whether the old file has been sent to the trash since.
     #[serde(default)]
     pub trashed: bool,
+    /// For a missing track joined to another: the track that was left, as the
+    /// joining left it, which is how what has been changed since is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<Box<Track>>,
+    /// The streamed record that was joined, where it was one of those and
+    /// never a track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wanted: Option<Box<Wanted>>,
 }
 
 impl Done {
+    /// Whether the track that was left still plays from the file it was given.
+    pub fn stands(&self, library: &Library) -> bool {
+        library.get(self.kept).is_some_and(|track| match self.why {
+            // Joined, perhaps, before anybody had taken its signature.
+            Why::Missing if track.path == self.to.path => true,
+            _ => !self.to.audio_hash.is_empty() && track.audio_hash == self.to.audio_hash,
+        })
+    }
+
     fn gone(&self) -> &Track {
         if self.kept == self.from.id {
             &self.to
@@ -634,7 +655,102 @@ pub fn swap(library: &mut Library, library_path: &Path, offer: &Offer) -> Result
         written,
         stems,
         trashed: false,
+        after: None,
+        wanted: None,
     })
+}
+
+/// Join a missing track to the track that plays from a copy of its file: one
+/// track, with what both knew, where there would be two of one file.
+pub fn join(library: &mut Library, library_path: &Path, missing: u32, here: u32) -> Result<Done> {
+    let path = |id: u32| library.get(id).map(|t| t.path.clone()).context("it has been removed");
+    let offer = Offer {
+        from: (missing, path(missing)?),
+        to: (here, path(here)?),
+        why: Why::Missing,
+        laid: None,
+    };
+    let mut done = swap(library, library_path, &offer)?;
+    done.after = library.get(done.kept).cloned().map(Box::new);
+    Ok(done)
+}
+
+/// The same for a record that was only ever streamed, or is in a cloud: its
+/// place in [`Library::wanted`], and the track that plays from a file of it.
+pub fn join_wanted(library: &mut Library, at: usize, here: u32) -> Result<Done> {
+    let to = library.get(here).context("it has been removed")?.clone();
+    let wanted = library.wanted.get(at).context("it has been found already")?.clone();
+    if !to.path.exists() {
+        bail!("{} is not there", to.path.display());
+    }
+    let lists: HashMap<String, bool> =
+        library.playlists.iter().map(|l| (l.name.clone(), l.tracks.contains(&here))).collect();
+    settle(library, Gap::Wanted(at), &to.path);
+    let joined = library.playlists.iter().filter(|l| l.tracks.contains(&here));
+    // Each list it is new in, and whether the list was there.
+    let places = joined
+        .filter(|l| lists.get(&l.name) != Some(&true))
+        .map(|l| (l.name.clone(), 0, lists.contains_key(&l.name)))
+        .collect();
+    let mut from = Track::placeholder(0);
+    from.path = PathBuf::from(&wanted.was);
+    (from.artist, from.title) = (wanted.artist.clone(), wanted.title.clone());
+    Ok(Done {
+        at: now(),
+        why: Why::Missing,
+        kept: here,
+        from,
+        to,
+        later_ms: 0.0,
+        places,
+        written: Vec::new(),
+        stems: StemKit::default(),
+        trashed: false,
+        after: library.get(here).cloned().map(Box::new),
+        wanted: Some(Box::new(wanted)),
+    })
+}
+
+/// Whether both of two tracks have cues somebody set, and not the same ones:
+/// joining them keeps one set, and which is for a person to say.
+pub fn cues_differ(a: &Track, b: &Track) -> bool {
+    let places = |t: &Track| -> Vec<_> {
+        t.cues.iter().map(|c| (c.letter, c.time_ms, c.loop_end_ms, c.label.clone())).collect()
+    };
+    let yours = |t: &Track| t.cues.iter().any(|cue| cue.yours);
+    yours(a) && yours(b) && places(a) != places(b)
+}
+
+/// The track as it was before a joining, but for whatever has been changed
+/// since, field by field.
+fn before_joining(now: &Track, after: &Track, before: &Track) -> Result<Track> {
+    use serde_json::Value;
+    // A number read back from the file it was kept in can be out in its last
+    // digit.
+    let same = |a: Option<&Value>, b: Option<&Value>| match (a, b) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) => {
+            let (a, b) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
+            (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+        }
+        (a, b) => a == b,
+    };
+    let fields = |track: &Track| match serde_json::to_value(track) {
+        Ok(Value::Object(fields)) => Ok(fields),
+        Ok(_) => bail!("a track is not a set of fields"),
+        Err(e) => Err(e.into()),
+    };
+    let (mut is, after, was) = (fields(now)?, fields(after)?, fields(before)?);
+    let names: std::collections::BTreeSet<&String> = after.keys().chain(was.keys()).collect();
+    for name in names {
+        if !same(is.get(name), after.get(name)) {
+            continue;
+        }
+        match was.get(name) {
+            Some(value) => is.insert(name.clone(), value.clone()),
+            None => is.remove(name),
+        };
+    }
+    Ok(serde_json::from_value(Value::Object(is))?)
 }
 
 /// Have the next sync write this track to every drive that carries it.
@@ -653,20 +769,43 @@ fn written_again(library: &mut Library, id: u32) {
 /// moves back with the sound rather than going.
 pub fn undo(library: &mut Library, done: &Done) -> Result<()> {
     let now_at = library.get(done.kept).context("the track has been removed since")?;
-    if now_at.audio_hash != done.to.audio_hash {
+    if !done.stands(library) {
         bail!("the track has been given another file since");
     }
-    if !done.from.path.exists() {
+    // One that was missing goes back to being missing.
+    if done.why != Why::Missing && !done.from.path.exists() {
         bail!("{} is not there", done.from.path.display());
     }
     let gone = done.gone().clone();
     if library.get(gone.id).is_some() {
         bail!("the other track is in the collection already");
     }
+    let restored = match &done.after {
+        Some(after) => {
+            let before = if done.kept == done.from.id { &done.from } else { &done.to };
+            Some(before_joining(now_at, after, before)?)
+        }
+        None => None,
+    };
+    if let (Some(wanted), Some(restored)) = (&done.wanted, &restored) {
+        if let Some(track) = library.get_mut(done.kept) {
+            *track = restored.clone();
+        }
+        for (name, _, was_there) in &done.places {
+            if let Some(list) = library.playlists.iter_mut().find(|list| list.name == *name) {
+                list.tracks.retain(|id| *id != done.kept);
+            }
+            library.playlists.retain(|l| *was_there || l.name != *name || !l.tracks.is_empty());
+        }
+        library.wanted.push(*wanted.clone());
+        return Ok(());
+    }
     let Some(track) = library.get_mut(done.kept) else { return Ok(()) };
     // Where the one left was the better file's own track, it keeps that file,
     // and what it was given is already on that file's clock.
-    if done.kept == done.from.id {
+    if let Some(restored) = restored {
+        *track = restored;
+    } else if done.kept == done.from.id {
         // What has not been touched since goes back to exactly what it was,
         // which a second shift would not do for what the first one stopped at
         // the start of the track.
@@ -745,11 +884,11 @@ pub fn write(at: &Path, done: &mut Vec<Done>) -> Result<()> {
 /// the trash. Only where the file that replaced it is there.
 pub fn left_behind<'a>(library: &Library, done: &'a [Done]) -> Vec<&'a Done> {
     done.iter()
-        .filter(|done| !done.trashed)
+        // A missing track's file was never left behind by anybody. It may be
+        // on a drive that is plugged in again, and is that drive's.
+        .filter(|done| !done.trashed && done.why != Why::Missing)
         .filter(|done| {
-            library
-                .get(done.kept)
-                .is_some_and(|track| track.audio_hash == done.to.audio_hash && track.path.exists())
+            done.stands(library) && library.get(done.kept).is_some_and(|t| t.path.exists())
         })
         .filter(|done| {
             done.from.path.exists() && !library.tracks.iter().any(|t| t.path == done.from.path)
@@ -770,6 +909,7 @@ pub fn describe(offer: &Offer, from: &Track, to: &Track) -> String {
             }
             _ => format!("better: {} instead of {}", to.quality_text(), from.quality_text()),
         },
+        Why::Missing => "the file it had is missing".to_string(),
     }
 }
 
@@ -1007,6 +1147,92 @@ mod tests {
         assert_eq!(library.get(flac), before.get(flac));
         assert_eq!(library.playlists, before.playlists);
         assert_eq!(library.drives, before.drives);
+    }
+
+    /// A missing track with prep and a playlist, and a track with the file.
+    fn missing_and_here(folder: &Folder) -> (Library, u32, u32) {
+        let mut library = Library::new();
+        let gone = library.add(Path::new("/Volumes/AWAY/a.mp3"));
+        let at = folder.0.join("a.mp3");
+        std::fs::write(&at, b"the file").unwrap();
+        let here = library.add(&at);
+        let track = library.get_mut(gone).unwrap();
+        (track.artist, track.tags) = ("Batu".into(), vec!["peak".into()]);
+        (track.play_count, track.audio_hash) = (3, "same".into());
+        track.cues = vec![CueMark {
+            letter: 1,
+            time_ms: 4_000,
+            label: "in".into(),
+            color: [1, 2, 3],
+            loop_end_ms: None,
+            yours: true,
+        }];
+        let track = library.get_mut(here).unwrap();
+        (track.play_count, track.audio_hash) = (2, "same".into());
+        library.add_playlist("one", "").unwrap();
+        library.playlists[0].tracks = vec![gone];
+        (library, gone, here)
+    }
+
+    #[test]
+    fn a_missing_track_joined_to_the_one_with_its_file_is_one_track_and_can_be_two_again() {
+        // Whichever of the two knows more, and so is the one left.
+        for more_known in [false, true] {
+            let folder = Folder::new(&format!("join-{more_known}"));
+            let (mut library, gone, here) = missing_and_here(&folder);
+            if more_known {
+                let track = library.get_mut(here).unwrap();
+                (track.artist, track.album) = ("Batu".into(), "X".into());
+                (track.year, track.analyzed, track.bpm) = (Some(2016), true, 131.7);
+                track.tags = vec!["a".into(), "b".into(), "c".into()];
+            }
+            let before = library.clone();
+            let done = join(&mut library, &folder.0, gone, here).unwrap();
+            assert_eq!(done.kept, if more_known { here } else { gone });
+            assert_eq!(library.tracks.len(), 1);
+            let track = &library.tracks[0];
+            assert_eq!(track.path, folder.0.join("a.mp3"));
+            assert_eq!((track.play_count, track.cues.len()), (5, 1));
+            assert!(track.tags.contains(&"peak".to_string()));
+            assert_eq!(library.playlists[0].tracks, [done.kept]);
+
+            // Its drive is not something to throw files off.
+            assert!(left_behind(&library, std::slice::from_ref(&done)).is_empty());
+
+            let at = folder.0.join("swaps.json");
+            write(&at, &mut vec![done]).unwrap();
+            let done = read(&at).unwrap().remove(0);
+            library.get_mut(done.kept).unwrap().words_decided = vec!["since".into()];
+            undo(&mut library, &done).unwrap();
+            let track = library.get_mut(done.kept).unwrap();
+            assert_eq!(track.words_decided, ["since"], "what was done since stays");
+            track.words_decided.clear();
+            assert_eq!(library.tracks, before.tracks);
+            assert_eq!(library.playlists, before.playlists);
+        }
+    }
+
+    #[test]
+    fn a_streamed_record_joined_to_a_track_can_be_a_streamed_record_again() {
+        let folder = Folder::new("join-wanted");
+        let (mut library, _, here) = missing_and_here(&folder);
+        library.wanted.push(Wanted {
+            artist: "Batu".into(),
+            title: "Marius".into(),
+            was: "tidal:tracks:1".into(),
+            tags: vec!["warmup".into()],
+            playlists: vec![("".into(), "one".into()), ("".into(), "new".into())],
+            ..Default::default()
+        });
+        let before = library.clone();
+        let done = join_wanted(&mut library, 0, here).unwrap();
+        assert!(library.wanted.is_empty());
+        assert_eq!(library.get(here).unwrap().tags, ["warmup"]);
+        assert_eq!(library.playlists.len(), 2);
+        undo(&mut library, &done).unwrap();
+        assert_eq!(library.wanted, before.wanted);
+        assert_eq!(library.tracks, before.tracks);
+        assert_eq!(library.playlists, before.playlists);
     }
 
     #[test]

@@ -570,6 +570,12 @@ pub struct App {
     drive_watch: Option<crate::watch::Watch>,
     /// Looks for tracks whose file has gone, once the window is up.
     gone_watch: Option<crate::gone::Watch>,
+    /// The tracks whose signature has been taken, or tried, this session. One
+    /// that would not be read, or that somebody stopped, is not begun again
+    /// every half minute.
+    signed: std::collections::HashSet<u32>,
+    /// When signatures being taken were last saved.
+    signatures_saved: std::time::Instant,
     /// The files that were not there at the last look, or nothing before the
     /// first one has finished.
     gone: Option<std::collections::HashSet<PathBuf>>,
@@ -1485,6 +1491,8 @@ struct MissingSheet {
     offers: std::collections::HashMap<String, booth_cli::tag::stores::Offer>,
     /// Asked of the iTunes Store, whatever it answered.
     asked: std::collections::HashSet<String>,
+    /// The missing tracks the last press joined to others, for its undo.
+    joined: Vec<crate::swap::Done>,
     /// How many audio files the last search looked through, once there has
     /// been one.
     searched: Option<usize>,
@@ -1498,6 +1506,10 @@ impl MissingSheet {
         (missing.len(), streamed.len())
     }
 }
+
+/// How often signatures are saved while a collection's worth is being taken,
+/// and the list brought up to date with them.
+const SIGNATURES_SAVED: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How many of the queue the iTunes Store is asked about at a time. Twenty a
 /// minute is what Apple asks for, so this is a minute and a quarter.
@@ -1707,6 +1719,8 @@ impl App {
             from_the_top: None,
             checked: None,
             gone_watch: None,
+            signed: std::collections::HashSet::new(),
+            signatures_saved: std::time::Instant::now(),
             gone: None,
             gone_tracks: std::collections::HashSet::new(),
             streamed: 0,
@@ -1898,6 +1912,8 @@ impl App {
                     app.open_missing();
                     if let Some(sheet) = &mut app.missing {
                         sheet.streamed = which == *"streamed";
+                        let queue = sheet.queue.clone();
+                        app.match_missing(queue);
                     }
                 }
                 "find" => {
@@ -3146,7 +3162,13 @@ impl App {
     /// on a stick that is not plugged in is a track that is not there on the
     /// night.
     fn ensure_local(&mut self, ids: &[u32]) {
-        let external = self.external(ids);
+        let mut external = self.external(ids);
+        // A drive's copy of what the collection has is not worth another.
+        if !external.is_empty() {
+            let home = &self.config.library_path;
+            let copies = crate::missing::drive_copies(&self.library, home, |path| path.exists());
+            external.retain(|id| !copies.contains_key(id));
+        }
         if external.is_empty() {
             return;
         }
@@ -3856,7 +3878,35 @@ impl App {
         let tracks = &self.library.tracks;
         if let Some(gone) = watch.look(|| files_of(tracks).cloned().collect()) {
             self.take_gone(gone);
+            self.take_signatures();
         }
+    }
+
+    /// Take the signature of every track here that has none, in the
+    /// background, where there is something to compare them with: tracks on a
+    /// drive, or missing.
+    ///
+    /// A track that came from rekordbox arrives without one, and nothing used
+    /// to take it unless Duplicates was told to. Every track on a stick then
+    /// looked like one the collection did not have, and was listed as missing
+    /// once the stick was pulled out.
+    fn take_signatures(&mut self) {
+        let Some(gone) = &self.gone else { return };
+        let tracks = &self.library.tracks;
+        let compared = !self.gone_tracks.is_empty()
+            || tracks.iter().any(|t| crate::missing::drive_of(&t.path).is_some());
+        if !compared || self.working_on(job::HASHING) {
+            return;
+        }
+        let mut waiting = self.library.unhashed();
+        waiting.retain(|(id, path)| !self.signed.contains(id) && !gone.contains(path));
+        waiting.retain(|(_, path)| !path.to_str().is_some_and(crate::missing::is_stream));
+        if waiting.is_empty() {
+            return;
+        }
+        crate::info!("taking the signature of {}", plural(waiting.len(), "track"));
+        self.signed.extend(waiting.iter().map(|(id, _)| *id));
+        self.start(Job::Hash(waiting));
     }
 
     /// The files that are not there, as of now.
@@ -3933,6 +3983,8 @@ impl App {
                 self.open_missing_on(|path| !absent.contains(path));
                 if let Some(sheet) = &mut self.missing {
                     sheet.streamed = wanted_by == job::Looking::Streamed;
+                    let queue = sheet.queue.clone();
+                    self.match_missing(queue);
                 }
             }
             job::Looking::Find => {
@@ -3991,9 +4043,46 @@ impl App {
             crate::missing::Gap::Wanted(at) => (1, u64::MAX - *at as u64),
         });
         let mut settled = Vec::new();
+        let mut joined = Vec::new();
+        let before = self.library.clone();
+        let mut back = Vec::new();
         for (gap, path, was) in gaps {
-            if let Some(id) = crate::missing::settle(&mut self.library, gap, &path) {
+            // Another track may play from the file already. Asked now, because
+            // one settled a moment ago in this same loop counts.
+            let owner = self.library.tracks.iter().find(|t| t.parent.is_none() && t.path == path);
+            let id = match (gap, owner.map(|t| t.id)) {
+                (crate::missing::Gap::Track(id), Some(owner)) if owner != id => {
+                    let home = &self.config.library_path;
+                    match crate::swap::join(&mut self.library, home, id, owner) {
+                        Ok(done) => {
+                            let kept = done.kept;
+                            settled.retain(|id| *id != done.from.id && *id != done.to.id);
+                            joined.push(done);
+                            Some(kept)
+                        }
+                        Err(e) => {
+                            self.note(format!("Not joined: {e:#}"), theme::amber());
+                            None
+                        }
+                    }
+                }
+                (crate::missing::Gap::Wanted(at), Some(owner)) => {
+                    match crate::swap::join_wanted(&mut self.library, at, owner) {
+                        Ok(done) => {
+                            joined.push(done);
+                            Some(owner)
+                        }
+                        Err(e) => {
+                            self.note(format!("Not joined: {e:#}"), theme::amber());
+                            None
+                        }
+                    }
+                }
+                _ => crate::missing::settle(&mut self.library, gap, &path),
+            };
+            if let Some(id) = id {
                 settled.push(id);
+                back.push(was.clone());
                 // Only what a search found: a file chosen by hand is not a
                 // find, and the tally is of finds.
                 if self.find_tally.found.contains(was) {
@@ -4004,15 +4093,32 @@ impl App {
         if settled.is_empty() {
             return;
         }
+        // Undone from what is written here, so not done where it cannot be.
+        if !joined.is_empty() && !self.keep_joined(&joined) {
+            self.library = before;
+            for was in &back {
+                self.find_tally.back.remove(was);
+            }
+            return;
+        }
         crate::info!("{} back in the collection", plural(settled.len(), "missing track"));
         self.note(
-            format!("{} back in the collection", plural(settled.len(), "track")),
+            match joined.len() {
+                0 => format!("{} back in the collection", plural(back.len(), "track")),
+                n => format!(
+                    "{} back in the collection, {n} joined to the copy you have. Undo is here \
+                     and in Duplicates.",
+                    plural(back.len(), "track")
+                ),
+            },
             theme::go(),
         );
         if let Some(sheet) = &mut self.missing {
-            for (was, _) in finds {
+            // Only what was used: one that could not be is still a find.
+            for was in &back {
                 sheet.found.remove(was);
             }
+            sheet.joined = joined;
         }
         // Brought up to date where it is open, and not opened: Find missing
         // files settles from the dock, and a sheet that pops up to say what it
@@ -4065,7 +4171,11 @@ impl App {
         let mut show_hidden = false;
         let mut minimum_moved = false;
         let mut open = true;
-        let idle = !self.running();
+        // Taking signatures goes on for minutes and is in nothing's way.
+        let idle = self.working.iter().all(|work| work.runner.name == job::HASHING);
+        let signing = self.working_on(job::HASHING);
+        let matching = self.working_on(job::MATCHING);
+        let mut undo = false;
         let mut search = false;
         let mut look_up: Vec<(String, String, String, f64)> = Vec::new();
         let mut settle: Vec<(String, PathBuf)> = Vec::new();
@@ -4076,8 +4186,15 @@ impl App {
         let sure: Vec<(String, PathBuf)> = sheet
             .found
             .iter()
-            .filter(|(_, c)| c.sure && c.doubt.is_none())
+            .filter(|(_, c)| (c.sure || c.same_audio) && c.doubt.is_none())
+            .filter(|(_, c)| !self.cues_clash(c))
             .map(|(was, c)| (was.clone(), c.path.clone()))
+            .collect();
+        let clash: std::collections::HashSet<String> = sheet
+            .found
+            .iter()
+            .filter(|(_, c)| self.cues_clash(c))
+            .map(|(w, _)| w.clone())
             .collect();
         let unasked: Vec<&crate::missing::Missing> = sheet
             .queue
@@ -4111,6 +4228,22 @@ impl App {
                             .on_hover_text("Tracks that were only ever streamed, so never had a file.");
                     });
                     ui.add_space(6.0);
+                }
+                if !sheet.joined.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        let n = sheet.joined.len();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} joined to the copy you have.",
+                                plural(n, "missing track")
+                            ))
+                            .color(theme::go()),
+                        );
+                        undo = ui
+                            .small_button("Undo")
+                            .on_hover_text("Makes them two tracks again, one of them missing.")
+                            .clicked();
+                    });
                 }
                 if sheet.queue.is_empty() {
                     let none = match sheet.streamed {
@@ -4177,7 +4310,9 @@ impl App {
                     if ui
                         .add_enabled(!sure.is_empty(), egui::Button::new(format!("Use the sure finds ({})", sure.len())))
                         .on_hover_text(
-                            "Point each of these tracks at the file found with its name and size.",
+                            "Use the finds with the same audio, or the same name and size. One \
+                             you have as another track already is joined to it. Can be undone \
+                             for those.",
                         )
                         .clicked()
                     {
@@ -4191,6 +4326,16 @@ impl App {
                         refresh = true;
                     }
                 });
+                if matching {
+                    hint(ui, "Comparing these with the tracks in the collection\u{2026}");
+                }
+                if signing {
+                    hint(
+                        ui,
+                        "Taking the signature of tracks that have none. Copies of what you have \
+                         leave this list when it is done.",
+                    );
+                }
                 if let Some(tally) = &tally {
                     ui.label(RichText::new(tally).color(theme::go()));
                 }
@@ -4211,7 +4356,8 @@ impl App {
                 ui.separator();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     for entry in sheet.queue.iter().take(MISSING_ROWS) {
-                        missing_row(ui, entry, &sheet, idle, &mut settle, &mut choose);
+                        let clash = clash.contains(&entry.was);
+                        missing_row(ui, entry, &sheet, idle, clash, &mut settle, &mut choose);
                         ui.separator();
                     }
                     if sheet.queue.len() > MISSING_ROWS {
@@ -4261,6 +4407,14 @@ impl App {
         if let Some(was) = choose {
             self.choosing_for = Some(was);
             self.want_pick = Some(Picking::MissingFile);
+        }
+        if undo {
+            let joined = self.missing.as_mut().map(|kept| std::mem::take(&mut kept.joined));
+            self.unjoin(&joined.unwrap_or_default());
+            self.look_for_files(match show_streamed {
+                true => job::Looking::Streamed,
+                false => job::Looking::Missing,
+            });
         }
         if !settle.is_empty() {
             self.settle_missing(&settle);
@@ -5526,6 +5680,10 @@ impl App {
 
         // Whether a job gave up a file, which something may be waiting for.
         let mut let_go = false;
+        // Whether signatures arrived. A pass over a collection sends thousands,
+        // and the list is worked out again at the end rather than for each.
+        let mut hashed = false;
+        let mut hashing_ended = false;
 
         for (from, update) in updates {
             // The foreground's own bookkeeping, which is not the queue
@@ -5734,11 +5892,12 @@ impl App {
                     changed = true;
                 }
                 Update::Swaps(offers) => self.take_offers(offers),
-                Update::Hashed { id, file, audio } => {
-                    if let Some(track) = self.library.get_mut(id) {
+                Update::Hashed { id, path, file, audio } => {
+                    // Given another file since: this is the old one's.
+                    if let Some(track) = self.library.get_mut(id).filter(|t| t.path == path) {
                         track.file_hash = file;
                         track.audio_hash = audio;
-                        changed = true;
+                        hashed = true;
                     }
                 }
                 Update::Identified { id, best } => {
@@ -5776,21 +5935,18 @@ impl App {
                     self.refresh_queued_levels(id);
                     changed = true;
                 }
+                Update::Matched(finds) => self.matched(finds),
                 Update::MissingFound { candidates, looked_at } => {
                     if let Some(sheet) = &mut self.missing {
                         sheet.searched = Some(looked_at);
-                        for candidate in candidates {
-                            let was = sheet
-                                .queue
-                                .iter()
-                                .find(|m| m.gap == candidate.gap)
-                                .map(|m| m.was.clone());
-                            if let Some(was) = was {
-                                self.find_tally.found.insert(was.clone());
-                                crate::missing::keep_find(&mut sheet.found, was, candidate);
-                            }
-                        }
-                        let found = sheet.found.len();
+                        let was: std::collections::HashMap<_, _> =
+                            sheet.queue.iter().map(|m| (m.gap, m.was.clone())).collect();
+                        let finds = candidates
+                            .into_iter()
+                            .filter_map(|c| Some((was.get(&c.gap)?.clone(), c)))
+                            .collect();
+                        self.keep_finds(finds);
+                        let found = self.missing.as_ref().map_or(0, |sheet| sheet.found.len());
                         let relinked = self.relink_confident();
                         let mut said = format!(
                             "looked through {}: {} found, {} relinked without asking",
@@ -6048,6 +6204,7 @@ impl App {
                             crate::info!("finished {name}{took}");
                             // Looking at a stick is not something anybody
                             // asked for. What it found has been said already.
+                            hashing_ended |= name == job::HASHING;
                             if name != job::DRIVE_CHANGES {
                                 self.status = "done".into();
                                 self.job_ended(name, began_with);
@@ -6131,6 +6288,22 @@ impl App {
         if paced {
             if let Err(e) = self.config.save(&self.config_path) {
                 crate::warn!("could not save what a separation took: {e:#}");
+            }
+        }
+        // Kept as they come, so that a pass cut short by quitting goes on from
+        // where it was.
+        if hashed && self.signatures_saved.elapsed() > SIGNATURES_SAVED {
+            self.signatures_saved = std::time::Instant::now();
+            self.save();
+            changed = true;
+        }
+        if hashing_ended {
+            changed = true;
+            if let Some(sheet) = &self.missing {
+                self.look_for_files(match sheet.streamed {
+                    true => job::Looking::Streamed,
+                    false => job::Looking::Missing,
+                });
             }
         }
         if changed {
@@ -8060,13 +8233,27 @@ fn take_analysis(track: &mut Track, analyzed: &job::Analyzed) -> bool {
 /// for a name alone, as before the sheet was a choice, because the two are
 /// told apart at a glance down a long list where the percentage is read only
 /// once one stands out.
-fn found_line(was: &Path, found: &crate::missing::Candidate) -> choice::Line {
-    choice::Line::change("Use this file", "Point the track at this file.")
+fn found_line(was: &Path, found: &crate::missing::Candidate, clash: bool) -> choice::Line {
+    let line = match found.owner {
+        Some(_) => choice::Line::change(
+            "Join to this one",
+            "You have this file as another track. Makes the two one track, with the playlists, \
+             tags and cues of both. Can be undone.",
+        ),
+        None => choice::Line::change("Use this file", "Point the track at this file."),
+    };
+    let sure = (found.sure || found.same_audio) && found.doubt.is_none();
+    let line = line
         .path_diff("file", was, &found.path)
-        .context_in(
-            found.describe(),
-            if found.sure && found.doubt.is_none() { theme::go() } else { theme::amber() },
-        )
+        .context_in(found.describe(), if sure { theme::go() } else { theme::amber() });
+    match clash {
+        true => line.context_in(
+            "Both have cues you set. Joining keeps those of the track with more filled in, and \
+             undoing it brings back the others.",
+            theme::amber(),
+        ),
+        false => line,
+    }
 }
 
 /// One missing track: what it is, where it was, what was found, and where it
@@ -8076,6 +8263,7 @@ fn missing_row(
     entry: &crate::missing::Missing,
     sheet: &MissingSheet,
     idle: bool,
+    clash: bool,
     settle: &mut Vec<(String, PathBuf)>,
     choose: &mut Option<String>,
 ) {
@@ -8110,7 +8298,7 @@ fn missing_row(
             false => choice::Line::now("", "").path("file", was).context("not there now"),
         }];
         if let Some(found) = sheet.found.get(&entry.was) {
-            shown.push(found_line(was, found).enabled(idle));
+            shown.push(found_line(was, found, clash).enabled(idle));
         }
         if choice::lines(ui, &shown) == Some(1) {
             if let Some(found) = sheet.found.get(&entry.was) {
@@ -19748,18 +19936,20 @@ mod tests {
                 confidence: if sure { 0.99 } else { 0.6 },
                 why: "the name".into(),
                 doubt: None,
+                same_audio: false,
+                owner: None,
             }
         }
 
         #[test]
         fn a_find_with_the_same_name_and_size_says_how_sure_in_green() {
-            let line = found_line(Path::new("/Music/Sirens.flac"), &find(true));
+            let line = found_line(Path::new("/Music/Sirens.flac"), &find(true), false);
             assert_eq!(line.context_colours(), [theme::go()]);
         }
 
         #[test]
         fn a_find_on_the_name_alone_says_how_sure_in_amber() {
-            let line = found_line(Path::new("/Music/Sirens.flac"), &find(false));
+            let line = found_line(Path::new("/Music/Sirens.flac"), &find(false), false);
             assert_eq!(line.context_colours(), [theme::amber()]);
         }
     }
@@ -20711,6 +20901,8 @@ mod tests {
                     confidence: 0.99,
                     why: "the same name, the same size".into(),
                     doubt: None,
+                    same_audio: false,
+                    owner: None,
                 },
             );
 
@@ -20789,6 +20981,109 @@ mod tests {
             });
             drop(release);
             assert_eq!(asked, Some((dir, false, 1)), "that folder, relinking only");
+        }
+
+        /// Wait for the work in hand, and whatever it starts, to end.
+        fn settle_down(app: &mut App) {
+            let asked = std::time::Instant::now();
+            while (app.running() || !app.queued.is_empty()) && asked.elapsed().as_secs() < 20 {
+                app.collect();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.collect();
+            assert!(!app.running(), "still going after 20 seconds");
+        }
+
+        #[test]
+        fn a_sticks_tracks_stop_being_missing_once_the_collections_own_have_signatures() {
+            // As rekordbox leaves it: the collection's track never read, the
+            // stick's read when it was plugged in, and the stick gone since.
+            let mut app = app("signatures");
+            let dir = app.library_path().parent().unwrap().to_path_buf();
+            let file = dir.join("Sirens.flac");
+            std::fs::write(&file, b"the same bytes").unwrap();
+            let own = app.library.add(&file);
+            let stick = app.library.add(Path::new("/Volumes/AWAY/other name.flac"));
+            let hash = booth_cli::hash::audio_sha256(&file).unwrap();
+            app.library.get_mut(stick).unwrap().audio_hash = hash.clone();
+            app.take_gone(std::collections::HashSet::from(
+                ["/Volumes/AWAY/other name.flac".into()],
+            ));
+            assert_eq!(app.gone_tracks.len(), 1, "nothing to compare it with yet");
+
+            app.take_signatures();
+            settle_down(&mut app);
+            assert_eq!(app.library.get(own).unwrap().audio_hash, hash);
+            assert!(app.gone_tracks.is_empty(), "the collection has it");
+
+            app.library.get_mut(own).unwrap().audio_hash.clear();
+            app.take_signatures();
+            assert!(!app.running(), "tried once already, and begun again");
+        }
+
+        #[test]
+        fn signatures_are_not_taken_where_there_is_nothing_to_compare() {
+            let mut app = app("no-signatures");
+            let file = app.library_path().parent().unwrap().join("Sirens.flac");
+            std::fs::write(&file, b"the file").unwrap();
+            app.library.add(&file);
+            app.take_gone(Default::default());
+            app.take_signatures();
+            assert!(!app.running() && app.queued.is_empty());
+        }
+
+        /// A missing track, and the track that has its file by another name.
+        fn missing_and_had(name: &str) -> (App, u32, u32) {
+            let mut app = app(name);
+            let file = app.library_path().parent().unwrap().join("Sirens.flac");
+            std::fs::write(&file, b"the file").unwrap();
+            let gone = app.library.add(Path::new("/old/a.flac"));
+            let had = app.library.add(&file);
+            for id in [gone, had] {
+                let track = app.library.get_mut(id).unwrap();
+                (track.artist, track.title) = ("Peverelist".into(), "Sirens".into());
+                track.duration_secs = 372.0;
+            }
+            (app, gone, had)
+        }
+
+        #[test]
+        fn opening_missing_tracks_finds_what_the_collection_has_and_joining_it_can_be_undone() {
+            let (mut app, gone, had) = missing_and_had("missing-had");
+            app.look_for_files(job::Looking::Missing);
+            settle_down(&mut app);
+            let sheet = app.missing.as_ref().expect("the window opened");
+            assert_eq!(sheet.found["/old/a.flac"].owner, Some(had), "with nothing pressed");
+
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_state(|ctx, app: &mut App| app.missing_sheet(ctx), app);
+            harness.run();
+            harness.get_by_label("Join to this one").click();
+            harness.run();
+            assert_eq!(harness.state().library.tracks.len(), 1, "one file, one track");
+            harness.get_by_label("Undo").click();
+            harness.run();
+            let library = &harness.state().library;
+            assert_eq!(library.get(gone).unwrap().path, Path::new("/old/a.flac"));
+            assert!(library.get(had).unwrap().path.ends_with("Sirens.flac"));
+            settle_down(harness.state_mut());
+        }
+
+        #[test]
+        fn a_threshold_joins_tracks_only_where_the_sound_is_known_to_be_the_same() {
+            for same in [false, true] {
+                let (mut app, gone, had) = missing_and_had(&format!("join-threshold-{same}"));
+                app.config.relink_auto = Some(0.5);
+                if same {
+                    for id in [gone, had] {
+                        app.library.get_mut(id).unwrap().audio_hash = "same".into();
+                    }
+                }
+                app.look_for_files(job::Looking::Missing);
+                settle_down(&mut app);
+                assert_eq!(app.library.tracks.len(), if same { 1 } else { 2 });
+            }
         }
 
         #[test]
@@ -20889,6 +21184,8 @@ mod tests {
                 confidence,
                 why: String::new(),
                 doubt: None,
+                same_audio: false,
+                owner: None,
             };
             let finds = vec![
                 ("/old/Sirens.flac".into(), found(sure, &sure_file, 0.99)),
