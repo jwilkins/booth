@@ -847,6 +847,15 @@ pub fn settle(
         if level && !stems_behind {
             written.prep = sync::fingerprint(after);
         }
+        // Except a grid with a beat before the start of the audio, which a
+        // CDJ-3000X saves when a track is re-gridded on it. The sync sheet
+        // finds those when it is opened, but a grid just brought home from one
+        // is known about now, and the stick is likely to go back in a deck: on
+        // the one it was seen on, that track was the only one a second deck
+        // played most of a beat out from the first.
+        if found.analysis.as_ref().is_some_and(|there| there.early_beats > 0) {
+            owe_a_write(written);
+        }
     } else if let Some(held) = &mut written.held {
         let closed = without(Parts::ALL, open.parts);
         held.marks = moved_on(&held.marks, &found.held.marks, closed);

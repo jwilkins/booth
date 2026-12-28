@@ -936,6 +936,33 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_a_player_started_before_the_track_does_is_kept_and_written_back_without_that_beat() {
+        let mut booth = Booth::synced("early");
+        let dat = booth.files()[0].clone();
+        booth.on_the_deck(|there| {
+            // Beat four of the bar before, at 300 ms before the start.
+            there.grid = BeatGrid::constant(120.0, 200, 20_000);
+            let mut early = there.grid.beats[3];
+            early.time_ms = (-300i32) as u32;
+            there.grid.beats.insert(0, early);
+        });
+        let early = |at: &Path| booth_cli::rekordbox::anlz::read(&std::fs::read(at).unwrap());
+        assert_eq!(early(&dat).unwrap().early_beats, 1);
+        booth.plug_in();
+
+        let track = booth.here();
+        assert_eq!((track.bpm, track.downbeat_ms), (120.0, Some(200)));
+        assert!(track.beat_ms.is_empty(), "an even grid, whatever came before it");
+        assert_eq!(booth.app.plan.writes(), [booth.id], "the stick still has the early beat");
+        booth.sync();
+        let there = early(&dat).unwrap();
+        assert_eq!((there.early_beats, there.time_of(1)), (0, Some(200)));
+        booth.plug_in();
+        assert!(booth.app.plan.is_empty(), "and it is written once: {:?}", booth.app.plan);
+        assert_eq!(booth.here().downbeat_ms, Some(200));
+    }
+
+    #[test]
     fn a_grid_changed_there_and_a_cue_changed_here_are_not_a_question() {
         let mut booth = Booth::synced("parts");
         booth.app.library.get_mut(booth.id).unwrap().cues[2].time_ms = 9_250;

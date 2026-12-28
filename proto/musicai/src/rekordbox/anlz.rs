@@ -31,7 +31,11 @@ use crate::export::{BeatGrid, Cue, CueKind, Mood, Phrase, Rgb, SongStructure};
 pub struct Analysis {
     /// The audio file the analysis belongs to, as the player sees it.
     pub path: String,
+    /// The beats from the start of the audio on.
     pub grid: BeatGrid,
+    /// How many beats the file had before the start of the audio, which are
+    /// not in [`Analysis::grid`]. See [`beat_grid`].
+    pub early_beats: usize,
     /// Memory cues and hot cues together, in the order they were found.
     pub cues: Vec<Cue>,
     pub structure: Option<SongStructure>,
@@ -49,6 +53,7 @@ impl Analysis {
         }
         if !other.grid.beats.is_empty() {
             self.grid = other.grid;
+            self.early_beats = other.early_beats;
         }
         if !other.cues.is_empty() {
             self.cues = other.cues;
@@ -71,10 +76,14 @@ impl Analysis {
         Some(tempos[tempos.len() / 2] as f64 / 100.0)
     }
 
-    /// Where a beat number falls, in milliseconds. Beat 1 is the first.
+    /// Where a beat number falls, in milliseconds. Beat 1 is the first the
+    /// file has, and one before the start of the audio falls at the start.
     pub fn time_of(&self, beat: u16) -> Option<u32> {
         let index = (beat.max(1) - 1) as usize;
-        self.grid.beats.get(index).map(|beat| beat.time_ms)
+        match index.checked_sub(self.early_beats) {
+            Some(index) => self.grid.beats.get(index).map(|beat| beat.time_ms),
+            None => Some(0),
+        }
     }
 }
 
@@ -92,7 +101,7 @@ pub fn read(bytes: &[u8]) -> Result<Analysis> {
     for section in sections(bytes, header_len) {
         match &section.tag {
             b"PPTH" => found.path = path(section.whole).unwrap_or_default(),
-            b"PQTZ" => found.grid = beat_grid(section.whole),
+            b"PQTZ" => (found.grid, found.early_beats) = beat_grid(section.whole),
             // The plain list first and the extended one after, in the order
             // the file writes them, so the richer section wins by arriving
             // second.
@@ -179,10 +188,19 @@ fn path(section: &[u8]) -> Option<String> {
     Some(utf16_text(text))
 }
 
-/// `PQTZ` — the beat grid.
-fn beat_grid(section: &[u8]) -> BeatGrid {
+/// `PQTZ` — the beat grid, and how many beats were left out of it for falling
+/// before the start of the audio.
+///
+/// The time of a beat is signed. Nothing that writes a grid from scratch shows
+/// it, but a CDJ-3000X that re-gridded a track on the deck counted the grid
+/// back past the start of the file and saved its first beat as `0xfffffeb0`,
+/// which is 336 ms before it. Read as unsigned that is a beat seven weeks in,
+/// and where it is the one of a bar it is the downbeat the whole grid is hung
+/// from. There is no audio there to put a beat on, so it is dropped.
+fn beat_grid(section: &[u8]) -> (BeatGrid, usize) {
     let count = be_u32(section, 20).unwrap_or(0) as usize;
     let mut beats = Vec::with_capacity(count.min(1 << 20));
+    let mut early = 0;
     let mut at = 24;
     for _ in 0..count {
         let (Some(number), Some(tempo), Some(time_ms)) =
@@ -190,10 +208,13 @@ fn beat_grid(section: &[u8]) -> BeatGrid {
         else {
             break;
         };
-        beats.push(crate::export::Beat { number, tempo_x100: tempo, time_ms });
+        match i32::try_from(time_ms) {
+            Ok(_) => beats.push(crate::export::Beat { number, tempo_x100: tempo, time_ms }),
+            Err(_) => early += 1,
+        }
         at += 8;
     }
-    BeatGrid { beats }
+    (BeatGrid { beats }, early)
 }
 
 /// `PCOB` — cue positions, with no names and no colours.
@@ -344,6 +365,27 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_beat_a_player_put_before_the_start_of_the_track_is_not_read_as_weeks_into_it() {
+        // The head of the grid a CDJ-3000X saved, as it was on the stick.
+        let beat =
+            |number, time_ms: i32| Beat { number, tempo_x100: 14_251, time_ms: time_ms as u32 };
+        let grid = BeatGrid { beats: vec![beat(4, -336), beat(1, 85), beat(2, 506)] };
+        let found = read(&anlz::file(&[anlz::beat_grid(&grid)])).unwrap();
+        assert_eq!(found.grid.beats, [beat(1, 85), beat(2, 506)]);
+        assert_eq!(found.early_beats, 1);
+        // Phrases name beats by where they are in the file's own list.
+        let times = [1, 2, 3, 4].map(|n| found.time_of(n));
+        assert_eq!(times, [Some(0), Some(85), Some(506), None]);
+
+        // Where the early beat is the one, the grid still starts on a beat the
+        // track has.
+        let grid =
+            BeatGrid { beats: (0..8).map(|i| beat(i % 4 + 1, i as i32 * 421 - 336)).collect() };
+        let found = read(&anlz::file(&[anlz::beat_grid(&grid)])).unwrap();
+        assert_eq!(found.grid.times_from_downbeat().first(), Some(&(4 * 421 - 336)));
     }
 
     fn cues() -> Vec<Cue> {
