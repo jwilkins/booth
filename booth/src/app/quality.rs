@@ -64,7 +64,7 @@ impl App {
         })
     }
 
-    fn working_on(&self, name: &str) -> bool {
+    pub(super) fn working_on(&self, name: &str) -> bool {
         self.working.iter().any(|work| work.runner.name == name)
             || self.queued.iter().any(|job| job.name() == name)
     }
@@ -152,10 +152,7 @@ impl App {
         self.swaps.undoable = (0..done.len())
             .filter(|n| {
                 let done = &done[*n];
-                self.library
-                    .get(done.kept)
-                    .is_some_and(|track| track.audio_hash == done.to.audio_hash)
-                    && done.from.path.exists()
+                done.stands(&self.library) && (done.why == Why::Missing || done.from.path.exists())
             })
             .collect();
         let left = swap::left_behind(&self.library, done);
@@ -242,12 +239,61 @@ impl App {
         self.ensure_local(&kept);
     }
 
+    /// Write down the missing tracks just joined to others, so that they can be
+    /// taken apart again. `false` where that could not be saved, and then they
+    /// are not to be joined.
+    pub(super) fn keep_joined(&mut self, made: &[Done]) -> bool {
+        let had = self.read_swaps().len();
+        self.read_swaps().extend(made.iter().cloned());
+        if !self.write_swaps() {
+            self.read_swaps().truncate(had);
+            return false;
+        }
+        for done in made {
+            crate::info!(
+                "#{} was missing from {} and is joined to the track at {}, as #{}",
+                done.from.id,
+                done.from.path.display(),
+                done.to.path.display(),
+                done.kept
+            );
+            self.redraw_after_swap(done, &done.from.path, &done.to.path);
+        }
+        self.refresh_swaps();
+        true
+    }
+
+    /// Take apart again the missing tracks joined by the last press.
+    pub(super) fn unjoin(&mut self, joined: &[Done]) {
+        self.refresh_swaps();
+        let all = self.swaps.done.as_deref().unwrap_or_default();
+        // The last first, as with every swap.
+        let which: Vec<usize> =
+            (0..all.len()).rev().filter(|n| joined.contains(&all[*n])).collect();
+        self.undo_swaps(&which);
+        self.refresh_swaps();
+        self.replan();
+        self.rebuild();
+        self.save();
+    }
+
     /// Keep a track's picture where the sound is the same, and have it drawn
     /// again where it is not.
     fn redraw_after_swap(&mut self, done: &Done, was: &std::path::Path, is: &std::path::Path) {
         use crate::library::{cache_waveform, cached_waveform, forget_waveform};
         let id = done.kept;
-        let same = done.why == Why::Smaller;
+        // Joined to it, so the file it plays never changed.
+        if done.why == Why::Missing && id == done.to.id {
+            self.marked.remove(&done.from.id);
+            if self.selected == Some(done.from.id) {
+                self.selected = Some(id);
+                self.waveform = None;
+                self.envelopes = None;
+            }
+            return;
+        }
+        let same = done.why == Why::Smaller
+            || (!done.to.audio_hash.is_empty() && done.from.audio_hash == done.to.audio_hash);
         match cached_waveform(id, &[was.to_path_buf()]).filter(|_| same) {
             Some(bands) => {
                 let _ = cache_waveform(id, &[is.to_path_buf()], &bands);
@@ -574,7 +620,12 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .small_button("Undo")
-                                    .on_hover_text("Plays it from the old file again.")
+                                    .on_hover_text(match one.why {
+                                        Why::Missing => {
+                                            "Makes them two tracks again, one of them missing."
+                                        }
+                                        _ => "Plays it from the old file again.",
+                                    })
                                     .clicked()
                                 {
                                     act = Some(Act::Undo(*n));
@@ -582,11 +633,17 @@ impl App {
                                 let title = self.library.get(one.kept).map(Track::display_title);
                                 ui.label(title.unwrap_or_default());
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{} instead of {}",
-                                        one.to.quality_text(),
-                                        one.from.quality_text()
-                                    ))
+                                    RichText::new(match one.why {
+                                        Why::Missing => format!(
+                                            "joined with the one missing from {}",
+                                            one.from.path.display()
+                                        ),
+                                        _ => format!(
+                                            "{} instead of {}",
+                                            one.to.quality_text(),
+                                            one.from.quality_text()
+                                        ),
+                                    })
                                     .size(theme::SMALL)
                                     .color(theme::dim()),
                                 );
