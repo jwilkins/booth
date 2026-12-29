@@ -2461,43 +2461,70 @@ impl Library {
     /// away — every member of every group bar its keeper — without choosing
     /// the keepers, which is most of its cost. For the sidebar, which counts
     /// them every frame.
-    pub fn duplicate_count(&self) -> usize {
-        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for track in self.tracks.iter().filter(|t| t.role == Role::Track) {
-            if !track.audio_hash.is_empty() {
-                *seen.entry(track.audio_hash.as_str()).or_default() += 1;
-            }
+    pub fn duplicate_count(&self, library_path: &Path, there: impl Fn(&Path) -> bool) -> usize {
+        let mut seen: HashMap<(Option<String>, &str), usize> = HashMap::new();
+        for (disk, track) in self.on_own_disks(library_path, &there) {
+            *seen.entry((disk, track.audio_hash.as_str())).or_default() += 1;
         }
         seen.values().map(|n| n - 1).sum()
     }
 
-    pub fn duplicate_groups(&self, library_path: &Path) -> Vec<Copies> {
+    /// The tracks that could be extra copies, each with the disk it is on.
+    ///
+    /// Not a drive's. A drive is filled with copies on purpose, and the one on
+    /// it is doing its job. The library folder may itself be on a drive, and
+    /// what is in it counts wherever it is. Two copies on two disks are two
+    /// copies on purpose too, so they are told apart by disk as well.
+    ///
+    /// Not one whose file has gone either: that is a missing track, which has
+    /// a list of its own, and keeping it would be keeping nothing.
+    ///
+    /// By path alone, because this is asked for every frame. Whether two files
+    /// really are on one disk is asked of the disk before anything is done.
+    fn on_own_disks<'a>(
+        &'a self,
+        library_path: &'a Path,
+        there: &'a impl Fn(&Path) -> bool,
+    ) -> impl Iterator<Item = (Option<String>, &'a Track)> {
+        let own_library = !library_path.as_os_str().is_empty();
+        self.tracks
+            .iter()
+            // An unreadable file has bigger problems than being a copy, and
+            // one empty hash matching another would put every one of them in a
+            // group together.
+            .filter(|t| t.role == Role::Track && !t.audio_hash.is_empty())
+            .filter_map(move |t| {
+                let drive = crate::missing::drive_of(&t.path);
+                let own = drive.is_none() || (own_library && t.path.starts_with(library_path));
+                own.then_some((drive, t))
+            })
+            .filter(|(_, t)| there(&t.path))
+    }
+
+    /// `there` is whether a file is where its track says, as far as is known.
+    pub fn duplicate_groups(
+        &self,
+        library_path: &Path,
+        there: impl Fn(&Path) -> bool,
+    ) -> Vec<Copies> {
         // In the order each recording was first met, which is the order the
         // groups had when this was a list searched end to end — and an index
         // beside it, because that search made the whole thing quadratic: at
         // 8,700 tracks it was a third of every frame the sidebar drew.
-        let mut by_audio: Vec<(&str, Vec<u32>)> = Vec::new();
-        let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for track in self.tracks.iter().filter(|t| t.role == Role::Track) {
-            // An unreadable file has bigger problems than being a copy, and
-            // one empty hash matching another would put every one of them in a
-            // group together and offer to delete them.
-            if track.audio_hash.is_empty() {
-                continue;
-            }
-            match at.get(track.audio_hash.as_str()) {
-                Some(&n) => by_audio[n].1.push(track.id),
-                None => {
-                    at.insert(&track.audio_hash, by_audio.len());
-                    by_audio.push((&track.audio_hash, vec![track.id]));
-                }
+        let mut by_audio: Vec<Vec<u32>> = Vec::new();
+        let mut at: HashMap<(Option<String>, &str), usize> = HashMap::new();
+        for (disk, track) in self.on_own_disks(library_path, &there) {
+            let n = *at.entry((disk, track.audio_hash.as_str())).or_insert(by_audio.len());
+            match by_audio.get_mut(n) {
+                Some(ids) => ids.push(track.id),
+                None => by_audio.push(vec![track.id]),
             }
         }
 
         let mut groups: Vec<Copies> = by_audio
             .into_iter()
-            .filter(|(_, ids)| ids.len() > 1)
-            .map(|(_, ids)| {
+            .filter(|ids| ids.len() > 1)
+            .map(|ids| {
                 let keep = self.pick_keeper(&ids, library_path);
                 let kept_file = self.get(keep).map(|t| t.file_hash.clone()).unwrap_or_default();
                 let rest = ids
@@ -3720,7 +3747,7 @@ mod tests {
             track.title = "Sirens".into();
         }
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(
             groups[0].keep, original,
             "the file whose name says a copier made it was kept over the one it was made from"
@@ -3741,7 +3768,7 @@ mod tests {
         }
         library.get_mut(bare).unwrap().artist = "Peverelist".into();
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(
             groups[0].keep, numbered,
             "the name is a hint about where a file came from, not about what it knows"
@@ -3770,7 +3797,7 @@ mod tests {
             track.tags = vec!["peak".into()];
         }
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(
             groups[0].keep, full,
             "the copy in the library folder was kept though it knows less about the record"
@@ -3788,7 +3815,7 @@ mod tests {
             track.title = "Sirens".into();
         }
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(
             groups[0].keep, inside,
             "with nothing to choose between them, keep the one this program looks after"
@@ -3809,7 +3836,7 @@ mod tests {
             track.year = Some(2019);
         }
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(groups[0].keep, known, "eight tags outweighed knowing the record");
 
         // But between two copies that know the same kinds of thing, more of it
@@ -3819,7 +3846,7 @@ mod tests {
         let two = copy_of(&mut tie, "/downloads/b.flac", "F2", "A1");
         tie.get_mut(one).unwrap().tags = vec!["peak".into()];
         tie.get_mut(two).unwrap().tags = vec!["peak".into(), "warmup".into()];
-        assert_eq!(tie.duplicate_groups(Path::new("/music"))[0].keep, two);
+        assert_eq!(tie.duplicate_groups(Path::new("/music"), |_| true)[0].keep, two);
     }
 
     #[test]
@@ -3830,7 +3857,7 @@ mod tests {
         let c = copy_of(&mut library, "/music/a-retagged.flac", "FILE2", "AUDIO1");
         let alone = copy_of(&mut library, "/music/other.flac", "FILE3", "AUDIO2");
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(groups.len(), 1, "the three copies are one group, not two overlapping ones");
         let group = &groups[0];
         assert_eq!(group.keep, a, "the copy inside the library folder is the one kept");
@@ -3849,7 +3876,7 @@ mod tests {
         let a = copy_of(&mut library, "/music/a.flac", "FILE1", "AUDIO1");
         let b = copy_of(&mut library, "/music/a-copy.flac", "FILE2", "AUDIO1");
 
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].keep, a);
         assert_eq!(groups[0].rest.len(), 1);
@@ -3871,10 +3898,46 @@ mod tests {
 
         // Neither is in the library folder, so what decides is which one would
         // cost something to lose.
-        let groups = library.duplicate_groups(Path::new("/music"));
+        let groups = library.duplicate_groups(Path::new("/music"), |_| true);
         assert_eq!(groups[0].keep, named);
         assert_eq!(groups[0].rest.len(), 1);
         assert_eq!(groups[0].rest[0].id, bare);
+    }
+
+    #[test]
+    fn copies_on_drives_and_missing_ones_are_not_extra_copies() {
+        let mut library = Library::new();
+        let mut add = |path: &str| {
+            let id = library.add(Path::new(path));
+            library.get_mut(id).unwrap().audio_hash = "SAME".into();
+            id
+        };
+        let own = add("/music/a.flac");
+        for path in ["/Volumes/USB/Contents/a.flac", "/Volumes/USB/Contents/b.flac"] {
+            add(path);
+        }
+        add("/Volumes/OTHER/a.flac");
+        let home = Path::new("/music");
+        assert!(library.duplicate_groups(home, |_| true).is_empty());
+        assert_eq!(library.duplicate_count(home, |_| true), 0);
+
+        // A second one on this computer's disk is one, unless it has gone.
+        let extra = library.add(Path::new("/downloads/a.flac"));
+        library.get_mut(extra).unwrap().audio_hash = "SAME".into();
+        let groups = library.duplicate_groups(home, |_| true);
+        let mut ids = groups[0].all();
+        ids.sort_unstable();
+        assert_eq!((groups.len(), ids), (1, vec![own, extra]));
+        assert_eq!(library.duplicate_count(home, |_| true), 1);
+        let away = |path: &Path| path != Path::new("/downloads/a.flac");
+        assert!(library.duplicate_groups(home, away).is_empty());
+
+        // A library folder kept on a drive is the collection all the same, and
+        // its copies are not extra to those on another disk.
+        let home = Path::new("/Volumes/USB/Contents");
+        let groups = library.duplicate_groups(home, |_| true);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.rest.len() == 1));
     }
 
     #[test]
@@ -3885,7 +3948,7 @@ mod tests {
         let mut library = Library::new();
         copy_of(&mut library, "/music/a.flac", "", "");
         copy_of(&mut library, "/music/b.flac", "", "");
-        assert!(library.duplicate_groups(Path::new("/music")).is_empty());
+        assert!(library.duplicate_groups(Path::new("/music"), |_| true).is_empty());
     }
 
     #[test]
@@ -4841,9 +4904,12 @@ mod counting_copies {
             track.audio_hash = hash.into();
             library.tracks.push(track);
         }
-        let folded: usize =
-            library.duplicate_groups(Path::new("/music")).iter().map(|g| g.rest.len()).sum();
+        let folded: usize = library
+            .duplicate_groups(Path::new("/music"), |_| true)
+            .iter()
+            .map(|g| g.rest.len())
+            .sum();
         assert_eq!(folded, 3);
-        assert_eq!(library.duplicate_count(), folded);
+        assert_eq!(library.duplicate_count(Path::new("/music"), |_| true), folded);
     }
 }

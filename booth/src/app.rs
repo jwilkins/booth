@@ -30,6 +30,7 @@ mod duplicates;
 mod find;
 mod guide;
 mod inbox;
+mod links;
 mod performance;
 mod quality;
 mod returned;
@@ -553,6 +554,8 @@ pub struct App {
     hearing: duplicates::Hearing,
     /// Better files on offer in that sheet, and the swaps made.
     swaps: quality::Swaps,
+    /// Copies being made into links, or back into files.
+    linking: links::Linking,
     /// A track being decoded that is to start at its beginning when it lands,
     /// rather than at the playhead, which is a place in the selected track.
     from_the_top: Option<u32>,
@@ -1172,13 +1175,10 @@ enum Pending {
     ToEmulator(usize),
     /// Put these tracks in the playlist of that name, making it if it is new.
     AddToPlaylist(Vec<u32>, String),
-    /// Fold each of these copies into the track it is paired with, then send
-    /// its file to the trash and forget it. The picks say how each disagreement
-    /// between a copy and the track keeping it was settled.
-    TrashDuplicates {
-        /// The copy to be rid of, and the track it is folded into.
-        going: Vec<(u32, u32)>,
-        picked: Vec<(u32, crate::library::Field, crate::library::Side)>,
+    /// Make each of these copies a link to the one it is paired with, and one
+    /// track with it.
+    LinkDuplicates {
+        extras: Vec<crate::links::Extra>,
         /// What the kept track's tags should be once the folding is done, for
         /// each track something was folded into.
         tags: Vec<(u32, Vec<String>)>,
@@ -1739,6 +1739,7 @@ impl App {
             help: false,
             duplicates: None,
             swaps: quality::Swaps::default(),
+            linking: links::Linking::default(),
             hearing: Default::default(),
             from_the_top: None,
             checked: None,
@@ -3703,6 +3704,7 @@ impl App {
         // rekordbox id to this collection's id, so the playlists can be
         // rebuilt afterwards.
         let mut ours: HashMap<String, u32> = HashMap::new();
+        let mut by_file = None;
 
         for track in &collection.tracks {
             // A rekordbox pointed at a folder a Mac had touched lists the `._`
@@ -3750,8 +3752,16 @@ impl App {
                     continue;
                 }
             }
-            let id = match by_path.get(&path) {
-                Some(id) => *id,
+            // rekordbox may go by another of a file's names than this does.
+            let known = by_path.get(&path).copied().or_else(|| {
+                if crate::links::names(&path) < 2 {
+                    return None;
+                }
+                let file = crate::links::identity(&path)?;
+                by_file.get_or_insert_with(|| self.by_file()).get(&file).copied()
+            });
+            let id = match known {
+                Some(id) => id,
                 None => {
                     // A path rekordbox has and this does not. It is still worth
                     // adding: a track whose file has moved is a track to go
@@ -5801,6 +5811,10 @@ impl App {
                     self.tags_read(run, id, path, said.map(|said| *said))
                 }
                 Update::Imported(record) => {
+                    if let Some(id) = self.known_by_another_name(&record.path, &record.audio_hash) {
+                        crate::debug!("{} is another name for #{id}", record.path.display());
+                        continue;
+                    }
                     let id = self.library.add(&record.path);
                     if let Some(track) = self.library.get_mut(id) {
                         // The scan knows more about the file than the record
@@ -5965,6 +5979,8 @@ impl App {
                     changed = true;
                 }
                 Update::Swaps(offers) => self.take_offers(offers),
+                Update::Linked(came) => self.take_linked(came),
+                Update::Unlinked(came) => self.take_unlinked(came),
                 Update::Hashed { id, path, file, audio } => {
                     // Given another file since: this is the old one's.
                     if let Some(track) = self.library.get_mut(id).filter(|t| t.path == path) {
@@ -7923,6 +7939,35 @@ struct Dupes {
     /// it is not undone on the next frame — and so that a group that turns up
     /// later, as hashing goes on, still gets one.
     seen: std::collections::HashSet<u32>,
+    /// Which file each copy is, by disk and number, as of when it was first
+    /// shown. Asked once, because the sheet is drawn sixty times a second.
+    files: std::collections::HashMap<u32, Option<(u64, u64)>>,
+}
+
+impl Dupes {
+    /// How a copy's file sits with the one it would become a link to.
+    fn beside(&self, copy: u32, kept: u32) -> Beside {
+        let file = |id: u32| self.files.get(&id).copied().flatten();
+        match (file(copy), file(kept)) {
+            (Some(a), Some(b)) if a == b => Beside::Same,
+            (Some(a), Some(b)) if a.0 == b.0 => Beside::Extra,
+            (Some(_), Some(_)) => Beside::Elsewhere,
+            _ => Beside::Gone,
+        }
+    }
+}
+
+/// See [`Dupes::beside`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    /// A second file on one disk, which is what the sheet is for.
+    Extra,
+    /// Two names for one file already, so only the tracks are to be joined.
+    Same,
+    /// On another disk, where a link cannot reach and a copy may be meant.
+    Elsewhere,
+    /// One of the two is not there.
+    Gone,
 }
 
 /// What a check of the collection turned up.
@@ -8043,25 +8088,26 @@ struct DupeGroup {
     tags: Vec<String>,
 }
 
-/// Which copies the button would send to the trash, and what each is folded
-/// into first.
+/// Which copies the button would make links, and what each is folded into.
 ///
 /// Everything in a group that is not being kept — except a copy whose
 /// disagreement with the kept one has not been answered. That copy is left
-/// where it is: deleting it would settle the question by throwing away one of
-/// the two answers, which is the one thing the sheet promises not to do.
+/// as it is: joining the two would settle the question by throwing away one of
+/// the two answers, which is the one thing the sheet promises not to do. And
+/// except one that is not a second file on the same disk.
 ///
 /// Here rather than inline because the number on the button and the work the
 /// button does must be the same answer, and two ways of working it out is how
 /// they come to differ.
-fn going_to_the_trash(groups: &[DupeGroup], state: &Dupes) -> Vec<(u32, u32)> {
+fn to_be_linked(groups: &[DupeGroup], state: &Dupes) -> Vec<(u32, u32)> {
     groups
         .iter()
         .flat_map(|group| {
             group.members.iter().filter_map(move |(id, kept, _, plan)| {
                 let answered =
                     plan.conflicts.iter().all(|c| state.picked.contains_key(&(*id, c.field)));
-                (!kept && answered).then_some((*id, group.into))
+                let reached = matches!(state.beside(*id, group.into), Beside::Extra | Beside::Same);
+                (!kept && answered && reached).then_some((*id, group.into))
             })
         })
         .collect()
@@ -9065,8 +9111,8 @@ impl App {
         // that never appears because nothing has been hashed yet is a feature
         // with no way in, which is worse — that is the case the question mark
         // is for.
-        let copies = self.library.duplicate_count() + self.offered();
-        let unchecked = self.library.unhashed().len();
+        let copies = self.duplicate_count() + self.offered();
+        let unchecked = self.unscanned().len();
         if copies > 0 || unchecked > 0 || self.any_swaps() || self.unheard().next().is_some() {
             ui.horizontal(|ui| {
                 if ui
@@ -9770,103 +9816,6 @@ impl App {
                 .on_hover_text("Put these at the end of a playlist.");
             }
         });
-    }
-
-    /// Send duplicate files to the trash, and forget the tracks that named
-    /// them.
-    ///
-    /// To the trash rather than unlinked, so that a wrong answer here is one
-    /// the operating system can undo — this is the only thing in the program
-    /// that touches somebody's music, and the difference between recoverable
-    /// and not is the whole of how careful it has to be.
-    ///
-    /// A file that will not go stays in the collection. Forgetting a track
-    /// whose file is still there would leave the file behind with nothing
-    /// pointing at it, which is a worse state than the duplicate was.
-    fn trash_duplicates(
-        &mut self,
-        going: &[(u32, u32)],
-        picked: &[(u32, crate::library::Field, crate::library::Side)],
-        tags: &[(u32, Vec<String>)],
-    ) {
-        let mut gone = 0usize;
-        let mut freed = 0u64;
-
-        for (id, keep) in going {
-            let Some(track) = self.library.get(*id) else { continue };
-            let (path, bytes) = (track.path.clone(), track.bytes);
-            // Folded in first, and only then deleted: doing it the other way
-            // round would be reading a record that is already gone. A file that
-            // then will not go leaves the copy in the collection with its own
-            // answers still on it, which is untidy but loses nothing.
-            {
-                let answers: std::collections::HashMap<_, _> = picked
-                    .iter()
-                    .filter(|(copy, _, _)| copy == id)
-                    .map(|(_, field, side)| (*field, *side))
-                    .collect();
-                self.library.merge_copy(*keep, *id, &answers);
-            }
-            match trash::delete(&path) {
-                Ok(()) => {
-                    crate::info!("trashed {}", path.display());
-                    self.library.remove(*id);
-                    gone += 1;
-                    freed += bytes;
-                }
-                Err(e) => {
-                    crate::warn!("could not trash {}: {e}", path.display());
-                    self.note(
-                        format!("{} would not go to the trash", path.display()),
-                        theme::alert(),
-                    );
-                }
-            }
-        }
-        // After the folding, not before: folding a copy in unions its tags
-        // onto the kept track, so this is the last word on which of them stay —
-        // including a tag the kept track already had and somebody has just
-        // struck out, which is the one part of a merge that can take away.
-        for (id, wanted) in tags {
-            let Some(track) = self.library.get_mut(*id) else { continue };
-            if track.tags != *wanted {
-                crate::debug!("#{id} tags: {} -> {}", track.tags.join(" "), wanted.join(" "));
-                track.tags.clone_from(wanted);
-            }
-        }
-
-        if gone > 0 {
-            self.note(
-                format!("{} to the trash, {} freed", plural(gone, "file"), sync::bytes(freed)),
-                theme::text(),
-            );
-        }
-        // The copy kept is the one that knows the most about the record, which
-        // is not always the one in the library folder — so de-duplicating can
-        // leave the collection pointing at somebody's download folder. That is
-        // the same situation as importing from outside, and gets the same
-        // answer: whatever the setting says, which is to take a copy unless
-        // told otherwise.
-        let survivors: Vec<u32> = going.iter().map(|(_, keep)| *keep).collect();
-        self.ensure_local(&survivors);
-
-        // A kept file called `track_04 (1).flac` was named by a copier, and now
-        // that the `track_04.flac` it was copied from has gone, the plain name
-        // is free again. Worked out here rather than before the deleting,
-        // because until then the name is taken.
-        let mut offers: Vec<(u32, PathBuf)> = Vec::new();
-        for id in &survivors {
-            let Some(track) = self.library.get(*id) else { continue };
-            let Some(plain) = crate::library::name_without_copy_number(&track.path) else {
-                continue;
-            };
-            if plain.exists() || offers.iter().any(|(_, taken)| *taken == plain) {
-                continue;
-            }
-            offers.push((*id, plain));
-        }
-        offers.retain(|(id, _)| !self.renames.iter().any(|(seen, _)| seen == id));
-        self.renames.extend(offers);
     }
 
     /// Put the selection, or everything showing, into a playlist.
@@ -12013,10 +11962,7 @@ impl App {
                     self.replan();
                 }
                 Pending::AddToPlaylist(ids, name) => self.add_tracks_to_playlist(&ids, &name),
-                Pending::TrashDuplicates { going, picked, tags } => {
-                    self.trash_duplicates(&going, &picked, &tags);
-                    touched = true;
-                }
+                Pending::LinkDuplicates { extras, tags } => self.link_copies(extras, tags),
                 Pending::NamePlaylistFor(ids) => {
                     let mut naming = Naming::new_playlist();
                     naming.holding = ids;
@@ -13711,7 +13657,10 @@ impl App {
         );
     }
 
-    /// The same recordings, more than once, and the offer to be rid of them.
+    /// The same recordings, more than once on one disk, and the offer to have
+    /// them share a file.
+    ///
+    /// Copies on a drive are not here. A drive is meant to be full of them.
     ///
     /// A tick means keep this one. Every group opens with exactly one ticked —
     /// the copy that knows the most about the record — because the point of the
@@ -13721,26 +13670,31 @@ impl App {
     /// any other and can be moved.
     ///
     /// What only the untick copies know is folded into the one kept before they
-    /// go, so being rid of them costs nothing: the album name that was only on
+    /// become links to it, so joining them costs nothing: the album name that was only on
     /// the download, the cues placed on it, the playlist it was in. Where two
     /// of them answer the same field differently there is nothing to fold and
     /// somebody has to say which is right; until they do, that copy is left
-    /// where it is rather than deleted on a guess.
+    /// as it is rather than joined on a guess.
     ///
-    /// Nothing happens until the button at the bottom is pressed. This is the
-    /// only thing in the program that deletes somebody's music, and it says how
-    /// many files and how many megabytes before it does.
+    /// Nothing happens until the button at the bottom is pressed, no path
+    /// stops leading to a file, and all of it can be undone from here.
     fn duplicates_sheet(&mut self, ctx: &egui::Context) {
         use crate::library::{Field, Merge, Side};
 
-        let groups = self.library.duplicate_groups(&self.config.library_path);
-        let unchecked = self.library.unhashed().len();
+        let groups = self.duplicate_groups();
+        let unchecked = self.unscanned().len();
         let mut state = self.duplicates.take().unwrap_or_default();
 
         // A group nobody has looked at yet opens keeping one file: the copy
         // that knows the most. Keyed by the group rather than by the copy, so
         // that moving the tick within a group is not undone on the next frame.
         for group in &groups {
+            for id in group.all() {
+                if let Some(track) = self.library.get(id) {
+                    let file = || crate::links::identity(&track.path);
+                    state.files.entry(id).or_insert_with(file);
+                }
+            }
             if !state.seen.insert(group.key()) {
                 continue;
             }
@@ -13804,7 +13758,8 @@ impl App {
             .collect();
 
         let mut open = true;
-        let mut delete = false;
+        let mut link = false;
+        let linking = self.working_on(job::LINKING);
         let mut look = false;
         let mut tidy = false;
         // The copy under the pointer, the one whose button was pressed, and
@@ -13872,9 +13827,12 @@ impl App {
 
                 ui.label(
                     RichText::new(
-                        "Grouped by the sound in the file rather than by its name, so the \
-                         same rip tagged twice is one record here. Ticked is kept; what the \
-                         rest know is folded into it before they go.",
+                        "Files on the same disk with the same sound in them. Ticked is kept. \
+                         The others stay where they are, under their own names, but become \
+                         hard links to it: one file on the disk, so they take no room. They \
+                         then have the kept file's tags and picture, and a tag changed in one \
+                         changes in all. In Booth they become one track, with what each knew. \
+                         Copies on USB drives are left alone.",
                     )
                     .color(theme::dim())
                     .size(theme::SMALL),
@@ -13967,7 +13925,22 @@ impl App {
                                                         false => theme::dim(),
                                                     },
                                                 );
+                                                let beside = state.beside(*id, group.into);
+                                                let aside = match beside {
+                                                    Beside::Elsewhere => {
+                                                        Some("on another disk, left alone")
+                                                    }
+                                                    Beside::Gone => Some("not there, left alone"),
+                                                    Beside::Same if answered => {
+                                                        Some("already the same file")
+                                                    }
+                                                    _ => None,
+                                                };
                                                 let (note, color) = match (kept, same, answered) {
+                                                    (false, _, _) if aside.is_some() => (
+                                                        aside.unwrap_or_default().to_string(),
+                                                        theme::dim(),
+                                                    ),
                                                     (true, _, _) => {
                                                         ("keep".to_string(), theme::go())
                                                     }
@@ -14180,9 +14153,10 @@ impl App {
 
                 // The footer, in the space kept for it above.
                 ui.separator();
-                let going = going_to_the_trash(&shown, &state);
+                let going = to_be_linked(&shown, &state);
                 let bytes: u64 = going
                     .iter()
+                    .filter(|(id, into)| state.beside(*id, *into) == Beside::Extra)
                     .filter_map(|(id, _)| self.library.get(*id))
                     .map(|track| track.bytes)
                     .sum();
@@ -14195,9 +14169,10 @@ impl App {
                     .count();
                 let waiting = shown
                     .iter()
-                    .flat_map(|group| group.members.iter())
-                    .filter(|(id, kept, _, plan)| {
+                    .flat_map(|group| group.members.iter().map(move |member| (group.into, member)))
+                    .filter(|(into, (id, kept, _, plan))| {
                         !kept
+                            && matches!(state.beside(*id, *into), Beside::Extra | Beside::Same)
                             && !plan
                                 .conflicts
                                 .iter()
@@ -14207,25 +14182,31 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !going.is_empty(),
+                            !going.is_empty() && !linking,
                             egui::Button::new(
                                 RichText::new(format!(
-                                    "Move {} to the trash  ({})",
-                                    plural(going.len(), "file"),
+                                    "Replace {} with {}  (frees {})",
+                                    plural(going.len(), "copy"),
+                                    if going.len() == 1 { "a link" } else { "links" },
                                     crate::sync::bytes(bytes)
                                 ))
                                 .color(theme::booth())
                                 .strong(),
                             )
-                            .fill(theme::alert()),
+                            .fill(theme::go()),
                         )
                         .on_hover_text(
-                            "To the trash, not gone: this is the one thing here that touches \
-                             your music",
+                            "No file is removed, and every path still works. What was different \
+                             about each copy is written down first, so Undo here can make it a \
+                             file of its own again.",
                         )
+                        .on_disabled_hover_text(match linking {
+                            true => "Already replacing some.",
+                            false => "Nothing here can be replaced.",
+                        })
                         .clicked()
                     {
-                        delete = true;
+                        link = true;
                     }
                     if untidy > 0
                         && ui
@@ -14261,13 +14242,24 @@ impl App {
             self.toggle_offer(from);
         }
 
-        if delete {
+        if link {
             // The picks travel with the ids: by the time this runs the sheet is
             // shut, and the merge still has to know how each disagreement was
             // settled.
-            let going = going_to_the_trash(&shown, &state);
-            let picked: Vec<(u32, Field, Side)> =
-                state.picked.iter().map(|((id, field), side)| (*id, *field, *side)).collect();
+            let going = to_be_linked(&shown, &state);
+            let extras = going
+                .iter()
+                .filter_map(|(id, into)| {
+                    let path = |id: u32| self.library.get(id).map(|t| (id, t.path.clone()));
+                    let picks: Vec<(Field, Side)> = state
+                        .picked
+                        .iter()
+                        .filter(|((copy, _), _)| copy == id)
+                        .map(|((_, field), side)| (*field, *side))
+                        .collect();
+                    Some(crate::links::Extra { copy: path(*id)?, kept: path(*into)?, picks })
+                })
+                .collect();
             // Only for the groups something is actually leaving, and in the
             // order the chips were drawn in, so what is written reads the way
             // the sheet read.
@@ -14287,7 +14279,7 @@ impl App {
                     })
                 })
                 .collect();
-            self.pending.push(Pending::TrashDuplicates { going, picked, tags });
+            self.pending.push(Pending::LinkDuplicates { extras, tags });
             self.duplicates = None;
         } else {
             if tidy {
@@ -15105,7 +15097,7 @@ impl App {
     /// each frame, so they fill in as the answers arrive rather than all at the
     /// end.
     fn hash_unchecked(&mut self) {
-        let waiting = self.library.unhashed();
+        let waiting = self.unscanned();
         if waiting.is_empty() || self.running() {
             return;
         }
@@ -28731,7 +28723,7 @@ mod tests {
                 app.library.add(path);
             }
             assert!(
-                app.library.duplicate_groups(&app.config.library_path).is_empty(),
+                app.duplicate_groups().is_empty(),
                 "unhashed tracks should group into nothing, which is the whole problem"
             );
             assert_eq!(app.library.unhashed().len(), 2, "both are waiting to be looked at");
@@ -28748,11 +28740,41 @@ mod tests {
             app.collect();
 
             assert!(app.library.unhashed().is_empty(), "the tracks were not hashed");
-            let groups = app.library.duplicate_groups(&app.config.library_path);
+            let groups = app.duplicate_groups();
             assert_eq!(groups.len(), 1, "the two copies did not become a group");
             assert_eq!(groups[0].rest.len(), 1);
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Have copies replaced as the sheet's button does, and wait for it.
+        fn link_now(
+            app: &mut App,
+            going: &[(u32, u32)],
+            picks: &[(crate::library::Field, crate::library::Side)],
+            tags: &[(u32, Vec<String>)],
+        ) {
+            let path = |id: u32| (id, app.library.get(id).unwrap().path.clone());
+            let extra = |(copy, kept): &(u32, u32)| crate::links::Extra {
+                copy: path(*copy),
+                kept: path(*kept),
+                picks: picks.to_vec(),
+            };
+            let extras = going.iter().map(extra).collect();
+            app.link_copies(extras, tags.to_vec());
+            files_seen_to(app);
+        }
+
+        fn files_seen_to(app: &mut App) {
+            for _ in 0..1_000 {
+                app.collect();
+                app.pump();
+                if !app.working_on(job::LINKING) && !app.working_on(job::UNLINKING) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("still at the files");
         }
 
         /// Two real files holding the same "audio", so a group forms and the
@@ -28794,7 +28816,7 @@ mod tests {
                 track.analyzed = true;
             }
             assert_eq!(
-                app.library.duplicate_groups(&app.config.library_path)[0].keep,
+                app.duplicate_groups()[0].keep,
                 keep,
                 "the copy that knows the most is the one kept"
             );
@@ -28995,7 +29017,8 @@ mod tests {
             app.library.get_mut(keep).unwrap().tags = vec!["peak".into(), "vinyl rip".into()];
             app.library.get_mut(other).unwrap().tags = vec!["warmup".into()];
 
-            app.trash_duplicates(
+            link_now(
+                &mut app,
                 &[(other, keep)],
                 &[],
                 &[(keep, vec!["peak".to_string(), "warmup".to_string()])],
@@ -29075,57 +29098,9 @@ mod tests {
         }
 
         #[test]
-        fn a_kept_copy_is_offered_the_name_the_one_it_replaced_gave_up() {
-            // The tidy-up the whole rule is for: the file a copier numbered
-            // turned out to be the one worth keeping, and now that the file it
-            // was copied from has gone, the plain name is free.
-            let dir = std::env::temp_dir().join(format!("booth-rename-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let plain = dir.join("track_04.flac");
-            let numbered = dir.join("track_04 (1).flac");
-            std::fs::write(&plain, b"same bytes").unwrap();
-            std::fs::write(&numbered, b"same bytes").unwrap();
-
-            let mut app = app("rename");
-            let going = app.library.add(&plain);
-            let keep = app.library.add(&numbered);
-            for id in [going, keep] {
-                let track = app.library.get_mut(id).unwrap();
-                track.audio_hash = "SAME".into();
-                track.file_hash = format!("F{id}");
-                track.artist = "Peverelist".into();
-            }
-            app.library.get_mut(keep).unwrap().album = "Livity Sound".into();
-
-            app.trash_duplicates(&[(going, keep)], &[], &[]);
-            assert_eq!(
-                app.renames,
-                vec![(keep, dir.join("track_04.flac"))],
-                "no rename was offered though the plain name is now free"
-            );
-            // Offered, which is all: the file keeps its name until somebody
-            // answers yes.
-            assert!(numbered.exists(), "the kept copy was renamed without being asked");
-            assert!(!plain.exists(), "the kept copy was renamed without being asked");
-
-            app.rename_files(&app.renames.clone());
-            assert!(dir.join("track_04.flac").exists(), "the file was not renamed on disk");
-            assert!(!numbered.exists(), "the old name is still there");
-            assert_eq!(
-                app.library.get(keep).unwrap().path,
-                dir.join("track_04.flac"),
-                "the collection is still pointing at the old name"
-            );
-
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn a_name_that_is_still_taken_is_not_offered_or_written_over() {
-            // The offer's whole premise is that the name came free. If the file
-            // it was copied from is still there — because it was kept too, or
-            // because it would not go to the trash — there is nothing to offer.
+        fn a_name_that_is_still_taken_is_not_written_over() {
+            // The offer's whole premise is that the name came free, and the
+            // file it was copied from may be back by the time it is answered.
             let dir =
                 std::env::temp_dir().join(format!("booth-rename-taken-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -29139,11 +29114,7 @@ mod tests {
             let keep = app.library.add(&numbered);
             app.library.get_mut(keep).unwrap().audio_hash = "SAME".into();
 
-            // Nothing was deleted, so nothing is offered.
-            app.trash_duplicates(&[], &[], &[]);
-            assert!(app.renames.is_empty(), "a name still in use was offered");
-
-            // And asked to do it anyway, it refuses rather than overwriting.
+            // Asked to do it anyway, it refuses rather than overwriting.
             app.rename_files(&[(keep, plain.clone())]);
             assert_eq!(
                 std::fs::read(&plain).unwrap(),
@@ -29176,7 +29147,7 @@ mod tests {
             app.library.add_playlist("Saturday", "").unwrap();
             app.library.playlists[0].tracks.push(other);
 
-            app.trash_duplicates(&[(other, keep)], &[], &[]);
+            link_now(&mut app, &[(other, keep)], &[], &[]);
 
             let kept = app.library.get(keep).expect("the kept track went");
             assert_eq!(kept.tags, vec!["peak".to_string()], "the tag went with the file");
@@ -29196,9 +29167,10 @@ mod tests {
             let (mut app, dir, keep, other) = two_copies("merge-pick");
             app.library.get_mut(other).unwrap().title = "Sirens (Original Mix)".into();
 
-            app.trash_duplicates(
+            link_now(
+                &mut app,
                 &[(other, keep)],
-                &[(other, crate::library::Field::Title, crate::library::Side::Other)],
+                &[(crate::library::Field::Title, crate::library::Side::Other)],
                 &[],
             );
 
@@ -30406,59 +30378,6 @@ mod tests {
             assert!(state.keeping.contains(&other), "the opening tick was put back over the user");
             assert!(!state.keeping.contains(&keep));
             let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn trashing_a_duplicate_removes_the_file_and_the_track() {
-            // Against real files, because this is the one thing in the program
-            // that touches somebody's music and the only way to know it took
-            // the right one is to look on disk afterwards.
-            let dir = std::env::temp_dir().join(format!(
-                "booth-trash-{}-{}",
-                "dupes",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-
-            let keep = dir.join("keep.flac");
-            let copy = dir.join("copy.flac");
-            std::fs::write(&keep, b"the same bytes").unwrap();
-            std::fs::write(&copy, b"the same bytes").unwrap();
-
-            let mut app = app("trash");
-            let kept = app.library.add(&keep);
-            let doomed = app.library.add(&copy);
-            for id in [kept, doomed] {
-                let track = app.library.get_mut(id).unwrap();
-                track.file_hash = "SAME".into();
-                track.audio_hash = "SAME".into();
-            }
-
-            app.trash_duplicates(&[(doomed, kept)], &[], &[]);
-
-            assert!(keep.exists(), "the wrong file went");
-            assert!(!copy.exists(), "the duplicate is still on disk");
-            assert!(app.library.get(kept).is_some(), "the kept track left the collection");
-            assert!(app.library.get(doomed).is_none(), "the trashed track is still listed");
-
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn a_file_that_will_not_go_stays_in_the_collection() {
-            // Forgetting a track whose file is still there would leave the
-            // file behind with nothing pointing at it — a worse state than the
-            // duplicate it was.
-            let mut app = app("stubborn");
-            let keep = app.library.add(std::path::Path::new("/nowhere/at/all/kept.flac"));
-            let id = app.library.add(std::path::Path::new("/nowhere/at/all/missing.flac"));
-
-            app.trash_duplicates(&[(id, keep)], &[], &[]);
-            assert!(
-                app.library.get(id).is_some(),
-                "the track was forgotten though its file could not be trashed"
-            );
         }
 
         #[test]

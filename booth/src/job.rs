@@ -152,6 +152,12 @@ pub enum Job {
     Listen(Vec<(u32, PathBuf)>),
     /// Look for a better file of a recording among these. See [`crate::swap`].
     FindSwaps(Vec<crate::swap::Copy>),
+    /// Make each of these extra copies another name for the one kept, writing
+    /// what is lost by it into `folder`. See [`crate::links`].
+    Link { extras: Vec<crate::links::Extra>, folder: PathBuf },
+    /// Put back the files that were at the first of each pair, out of what is
+    /// in `folder` and the second, which is the copy that was kept.
+    Unlink { pairs: Vec<(PathBuf, PathBuf)>, folder: PathBuf },
     /// Read both databases off a drive and say what each player sees on it.
     /// See `booth_cli::audit`.
     Audit { drive: PathBuf, key: Option<String> },
@@ -413,6 +419,8 @@ impl Job {
             | Job::Adopt { .. }
             | Job::Convert(_)
             | Job::Normalize { .. }
+            | Job::Link { .. }
+            | Job::Unlink { .. }
             | Job::SearchMissing { .. }
             | Job::FindMissingIn { .. }
             | Job::Verify { deep: true, .. }
@@ -452,6 +460,14 @@ impl Job {
             Job::Adopt { tracks, .. } => read(&mut claims, tracks.iter().map(|t| &t.path)),
             Job::FindSwaps(copies) => read(&mut claims, copies.iter().map(|copy| &copy.path)),
             Job::Convert(tracks) => read(&mut claims, tracks.iter().map(|t| &t.path)),
+            Job::Link { extras, .. } => {
+                claims.writes.extend(extras.iter().map(|e| e.copy.1.clone()));
+                claims.reads.extend(extras.iter().map(|e| e.kept.1.clone()));
+            }
+            Job::Unlink { pairs, .. } => {
+                claims.writes.extend(pairs.iter().map(|(copy, _)| copy.clone()));
+                claims.reads.extend(pairs.iter().map(|(_, kept)| kept.clone()));
+            }
             // Written in place when it is ReplayGain tags or a copy an earlier
             // run made, and read whole to be measured either way.
             Job::Normalize { tracks, .. } => {
@@ -570,6 +586,8 @@ impl Job {
             Job::MatchMissing { .. } => MATCHING,
             Job::Listen(_) => LISTENING,
             Job::FindSwaps(_) => FINDING_SWAPS,
+            Job::Link { .. } => LINKING,
+            Job::Unlink { .. } => UNLINKING,
             Job::Audit { .. } => "checking what each player sees",
             Job::Verify { .. } => "checking the collection",
             Job::Analyze { .. } => "analysing",
@@ -850,6 +868,11 @@ pub enum Update {
     },
     /// Every swap worth offering. See [`crate::swap`].
     Swaps(Vec<crate::swap::Offer>),
+    /// What became of each extra copy: the room it gave back, or why it was
+    /// left as it was.
+    Linked(Vec<(crate::links::Extra, Result<u64, String>)>),
+    /// What became of each copy that was to be put back.
+    Unlinked(Vec<((PathBuf, PathBuf), Result<(), String>)>),
     /// A file the import walked to, and the record read out of it.
     Imported(Box<Track>),
     /// One track, listened to.
@@ -2041,6 +2064,22 @@ fn run(job: Job, reporter: &Channel) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Job::Link { extras, folder } => {
+            let came = each_file(&extras, reporter, |extra| {
+                crate::links::replace(&folder, &extra.copy.1, &extra.kept.1)
+            });
+            let _ = reporter.tx.send(Update::Linked(came));
+            (reporter.wake)();
+            Ok(())
+        }
+        Job::Unlink { pairs, folder } => {
+            let came = each_file(&pairs, reporter, |(copy, kept)| {
+                crate::links::restore(&folder, copy, kept)
+            });
+            let _ = reporter.tx.send(Update::Unlinked(came));
+            (reporter.wake)();
+            Ok(())
+        }
         Job::Audit { drive, key } => {
             let audit = booth_cli::audit::audit(&drive, key.as_deref());
             let _ = reporter.tx.send(Update::Audited {
@@ -2405,6 +2444,30 @@ pub const MATCHING: &str = "comparing missing tracks";
 pub const LISTENING: &str = "listening for quality";
 /// The same for a [`Job::FindSwaps`].
 pub const FINDING_SWAPS: &str = "looking for better files";
+/// The same for a [`Job::Link`] and a [`Job::Unlink`].
+pub const LINKING: &str = "replacing copies with links";
+pub const UNLINKING: &str = "putting copies back";
+
+/// Do something to each of these, and send what each came to in the order they
+/// were given. One the job was stopped before is not among them.
+///
+/// Together at the end, because what they came to is written into the
+/// collection and its undo list, and that is one write rather than one each.
+fn each_file<T: Sync + Clone, R: Send>(
+    items: &[T],
+    reporter: &Channel,
+    act: impl Fn(&T) -> anyhow::Result<R> + Sync,
+) -> Vec<(T, Result<R, String>)> {
+    let came = std::sync::Mutex::new(Vec::new());
+    let numbered: Vec<(usize, &T)> = items.iter().enumerate().collect();
+    side_by_side(&numbered, reporter, |(n, item)| {
+        let one = act(item).map_err(|e| format!("{e:#}"));
+        came.lock().unwrap_or_else(|e| e.into_inner()).push((*n, one));
+    });
+    let mut came = came.into_inner().unwrap_or_else(|e| e.into_inner());
+    came.sort_by_key(|(n, _)| *n);
+    came.into_iter().map(|(n, one)| (items[n].clone(), one)).collect()
+}
 
 /// Listen to how good each file is. A second or so a track, nearly all of it
 /// decoding.

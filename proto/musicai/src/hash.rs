@@ -81,6 +81,13 @@ pub fn audio_bytes(path: &Path) -> Option<u64> {
     Some(spans.iter().map(|(_, length)| length).sum())
 }
 
+/// Where in the file the bytes [`audio_sha256`] reads are, as `(offset,
+/// length)` pairs in order. What is between them is everything a tag can change.
+pub fn spans(path: &Path) -> Result<Vec<(u64, u64)>> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    audio_spans(&mut file, path)
+}
+
 /// Where the audio lives, as `(offset, length)` pairs.
 fn audio_spans(file: &mut File, path: &Path) -> Result<Vec<(u64, u64)>> {
     let size = file.metadata()?.len();
