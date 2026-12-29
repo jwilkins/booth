@@ -379,7 +379,12 @@ impl Transcript {
 
     /// Where the singing starts.
     pub fn vocal_in(&self) -> Option<u32> {
-        self.lines.iter().find(|line| !words(&line.text).is_empty()).map(|line| line.start_ms)
+        self.first_sung().map(|line| line.start_ms)
+    }
+
+    /// The first line with a word in it.
+    fn first_sung(&self) -> Option<&Line> {
+        self.lines.iter().find(|line| !words(&line.text).is_empty())
     }
 
     /// Everything in the words that is worth a cue, in time order: every line,
@@ -477,7 +482,8 @@ impl Transcript {
             }
         }
 
-        if let Some(at) = self.vocal_in() {
+        if let Some(opening) = self.first_sung() {
+            let at = opening.start_ms;
             let first = moments
                 .iter_mut()
                 .filter(|moment| moment.time_ms.abs_diff(at) < APART_MS)
@@ -486,11 +492,13 @@ impl Transcript {
                 Some(first) if first.kind == MomentKind::Line => first.kind = MomentKind::VocalIn,
                 Some(_) => {}
                 // Nothing placed where the singing starts: a word on its own,
-                // or a line heard only where the line before's time is.
+                // or a line heard only where the line before's time is. It
+                // still says what is sung there: "Vocal 1" is for a voice
+                // nobody has read.
                 None => moments.push(Moment {
                     time_ms: at,
                     kind: MomentKind::VocalIn,
-                    text: String::new(),
+                    text: comment(&opening.text),
                     rank: None,
                 }),
             }
@@ -1596,6 +1604,13 @@ mod tests {
         assert_eq!(moments[0].kind, MomentKind::VocalIn, "the first line is the voice coming in");
         assert_eq!(moments[0].text, verses[0], "and keeps its words");
         assert!(moments[1..].iter().all(|m| m.kind == MomentKind::Line && m.rank.is_none()));
+    }
+
+    #[test]
+    fn a_voice_that_comes_in_on_one_word_is_named_for_that_word() {
+        let moments = said(&[(8_000, "yeah"), (30_000, "hold me closer now")]).moments();
+        assert_eq!(moments[0].kind, MomentKind::VocalIn);
+        assert_eq!((moments[0].time_ms, moments[0].text.as_str()), (8_000, "yeah"));
     }
 
     #[test]

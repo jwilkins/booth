@@ -906,8 +906,20 @@ fn listened(track: &Track) -> bool {
 /// Whether a track has been cued from its words, by either command: what
 /// Quick's button counts as done. Every pass writes down why it put each
 /// button where it did, so a track with none of that has not had one.
+///
+/// Nor has one whose lines have times and whose markers still read "Vocal 2".
+/// Only the analyser writes that, so it has been over the track since, which
+/// it did to tracks with words before [`App::recue_analyzed`] read them.
 fn cued_from_words(track: &Track) -> bool {
-    !track.words_decided.is_empty() && !track.words_uncued
+    !track.words_decided.is_empty()
+        && !track.words_uncued
+        && !(timed(track) && track.cues.iter().any(names_an_unread_voice))
+}
+
+/// Whether a marker is the analyser's for a voice it found in the mix, which
+/// it numbers because it has no words for it.
+fn names_an_unread_voice(cue: &crate::library::CueMark) -> bool {
+    cue.letter == 0 && !cue.yours && numbered_vocal(&cue.label)
 }
 
 /// Whether finding lyrics has anything to add: words nobody wrote down, on a
@@ -6027,9 +6039,6 @@ impl App {
                         .library
                         .get_mut(analyzed.id)
                         .is_some_and(|track| take_analysis(track, &analyzed));
-                    if cued {
-                        self.recue_analyzed(analyzed.id, &analyzed.bands);
-                    }
                     if self.selected == Some(analyzed.id) {
                         self.say_the_ruleset_gave_way(analyzed.id);
                     }
@@ -6039,6 +6048,10 @@ impl App {
                         analyzed.genre_confidence,
                         &analyzed.tagged_genre,
                     );
+                    // After the genre, which says where the main drop is.
+                    if cued {
+                        self.recue_analyzed(analyzed.id, &analyzed.bands);
+                    }
                     if let Some(heard) = analyzed.heard.take() {
                         self.take_heard(analyzed.id, &analyzed.path, *heard);
                     }
@@ -19436,8 +19449,12 @@ const REASONS: [&str; 5] = ["vocal", "hook", "refrain", "line", "instrumental"];
 /// a line: see `booth_cli::analysis::cues::memory_cues`.
 fn not_a_line(label: &str) -> bool {
     let named = label.split(" \u{b7} ").next().unwrap_or(label);
-    matches!(named, "Start" | "End" | "Instrumental")
-        || named.strip_prefix("Vocal ").is_some_and(|n| n.parse::<u32>().is_ok())
+    matches!(named, "Start" | "End" | "Instrumental") || numbered_vocal(named)
+}
+
+/// "Vocal 2": see `booth_cli::analysis::cues::memory_cues`.
+fn numbered_vocal(label: &str) -> bool {
+    label.strip_prefix("Vocal ").is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
 /// A memory cue's name split into its verse number and its words, `V2 Get
@@ -23582,6 +23599,64 @@ mod tests {
                     "{marks:?}"
                 );
                 assert!(!marks.iter().any(|mark| mark.starts_with('V')), "{marks:?}");
+            }
+
+            /// What the analyser leaves on a track: a marker for each voice
+            /// it found, with no idea what it says.
+            fn analysed_without_words() -> job::Analyzed {
+                let mark = |time_ms, label: &str| CueMark {
+                    letter: 0,
+                    time_ms,
+                    label: label.into(),
+                    color: [0; 3],
+                    loop_end_ms: None,
+                    yours: false,
+                };
+                job::Analyzed {
+                    bpm: 120.0,
+                    has_grid: true,
+                    beats: 600,
+                    duration_secs: 300.0,
+                    cues: vec![mark(0, "Start"), mark(40_000, "Vocal 1"), mark(100_000, "Vocal 2")],
+                    ..job::Analyzed::default()
+                }
+            }
+
+            fn marker_names(app: &App, id: u32) -> Vec<String> {
+                let cues = &app.library.get(id).unwrap().cues;
+                cues.iter().filter(|cue| cue.letter == 0).map(|cue| cue.label.clone()).collect()
+            }
+
+            const TWO_LINES: [(u32, &str); 2] =
+                [(40_100, "everybody in the room"), (100_100, "walking through the city")];
+
+            #[test]
+            fn analysing_a_track_whose_words_are_known_names_its_markers_for_them() {
+                let (mut app, id) = sung("analysed-with-words", &TWO_LINES);
+                assert!(take_analysis(app.library.get_mut(id).unwrap(), &analysed_without_words()));
+                app.recue_analyzed(id, &[]);
+                let names = marker_names(&app, id);
+                for (_, line) in TWO_LINES {
+                    assert!(names.iter().any(|name| name == line), "{names:?}");
+                }
+                assert!(!names.iter().any(|name| name.starts_with("Vocal ")), "{names:?}");
+            }
+
+            #[test]
+            fn a_track_with_words_and_numbered_vocals_is_offered_cue_from_lyrics_again() {
+                let (mut app, id) = sung("numbered-vocals", &TWO_LINES);
+                app.auto_cue(id);
+                assert!(cued_from_words(app.library.get(id).unwrap()));
+
+                app.library.get_mut(id).unwrap().cues = analysed_without_words().cues;
+                assert!(!cued_from_words(app.library.get(id).unwrap()));
+                app.auto_cue(id);
+                assert!(cued_from_words(app.library.get(id).unwrap()), "and once is enough");
+
+                let track = app.library.get_mut(id).unwrap();
+                track.cues = analysed_without_words().cues;
+                track.cues.iter_mut().for_each(|cue| cue.yours = true);
+                assert!(cued_from_words(track), "somebody's own name is not the analyser's");
             }
 
             #[test]

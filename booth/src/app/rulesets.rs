@@ -121,13 +121,22 @@ impl App {
         Some((cues, said))
     }
 
-    /// Give a track just analysed the hot cues the ruleset in force does. The
-    /// analyser cues by Booth's own rules, not knowing the setting.
+    /// Finish the cues of a track just analysed, with what the analyser does
+    /// not know: the track's words, and the ruleset in force.
     ///
-    /// Only the buttons, and with no account written: an account is how a
-    /// track says it has been cued from its words, which this isn't, and
-    /// Cue from lyrics would pass over every track that had one.
+    /// Where the words have times, the track is cued from them. The analyser
+    /// hears that there is a voice and not what it says, so its markers read
+    /// "Vocal 2", and analysing a track again put those in place of the lines.
+    ///
+    /// Otherwise only the ruleset's buttons, and with no account written: an
+    /// account is how a track says it has been cued from its words, which this
+    /// isn't, and Cue from lyrics would pass over every track that had one.
     pub(super) fn recue_analyzed(&mut self, id: u32, bands: &[u8]) {
+        if self.library.get(id).is_some_and(timed) {
+            let drums = self.library.get(id).and_then(drum_picture);
+            self.auto_cue_from(id, Some(bands), drums.as_deref());
+            return;
+        }
         let Some(chosen) = self.config.cue_rules.in_force() else { return };
         let Some(track) = self.library.get(id) else { return };
         let rules = ruleset::read(&chosen.text).rules;

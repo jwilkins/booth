@@ -75,6 +75,11 @@ showing.
 the words and leave every cue as it is. The track then counts as not cued from
 its words (1.5), so Cue from lyrics offers it. *(asked: 11.23)*
 
+1.6.1 **Analysing is cueing, and uses the words.** Where a track's lines
+already have times, an analysis, the first or a later one, cues the track from
+them as Cue from lyrics would. A track whose lines have times but whose markers
+still read "Vocal 1", "Vocal 2" (2.3.4) counts as not cued from its words.
+
 1.7 **Somebody's own cues stay.** A cue placed, moved, named, coloured or
 looped by hand, saved on a player, or brought from rekordbox is theirs, and
 neither command moves, renames or replaces it, the first time or again.
@@ -130,7 +135,7 @@ sections, or a new moment where the phrase analysis missed it.
 3.3 **Every line of the words, every time it is sung** (section 4).
 
 3.4 **Where the voice comes in.** With words, that's the first line, and it
-keeps the line's words. Without words, it's measured from the mix: energy that
+keeps the line's words, even where that is a single word (4.1). Without words, it's measured from the mix: energy that
 is centred in the stereo image and in the range a voice occupies, lasting at
 least 1 s, with entries at least 8 s apart.
 
