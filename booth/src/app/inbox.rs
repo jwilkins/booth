@@ -1144,7 +1144,10 @@ impl App {
                             "Return. The track takes these lyrics and is cued from them. Cues \
                              you set stay."
                         }
-                        false => "Return. The track takes these lyrics. Its cues stay as they are.",
+                        false => {
+                            "Return. The track takes these lyrics. Its cues don't move; ones \
+                             named \"Vocal 2\" get their words."
+                        }
                     },
                 )
                 .diff("artist", &artist, &found.artist)

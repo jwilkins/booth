@@ -73,13 +73,19 @@ the ones the recogniser hasn't been over. **Redo all**, or shift, counts every t
 showing.
 
 1.6 **Finding words is not cueing.** The buttons that only look for lyrics take
-the words and leave every cue as it is. The track then counts as not cued from
+the words and leave every cue as it is, but for the names in 1.6.2. The track then counts as not cued from
 its words (1.5), so Cue from lyrics offers it. *(asked: 11.23)*
 
 1.6.1 **Analysing is cueing, and uses the words.** Where a track's lines
 already have times, an analysis, the first or a later one, cues the track from
 them as Cue from lyrics would. A track whose lines have times but whose markers
 still read "Vocal 1", "Vocal 2" (2.3.4) counts as not cued from its words.
+
+1.6.2 **Finding words names the voices Booth had only numbered.** Where a line
+starts within a bar of a marker reading "Vocal 2", the marker takes the line's
+words. It doesn't move, no other cue changes, and one somebody set or named
+stays (1.7). A marker with no line that near keeps its number, and lines with
+no times name nothing. *(asked: 11.25)*
 
 1.7 **Somebody's own cues stay.** A cue placed, moved, named, coloured or
 looped by hand, saved on a player, or brought from rekordbox is theirs, and
@@ -503,6 +509,11 @@ new one is for.
 called?** Cue from lyrics and Cue from vocals, after what each one uses. Quick
 and Precise said how fast and how careful, which is only a choice to somebody
 who already knows what the two do.
+
+11.25 *(asked: "Yes, rename them")* **Should finding lyrics touch a marker
+called "Vocal 2"?** Its name only. 11.23 said finding lyrics leaves every cue
+alone, which was about losing cues; a number Booth made up for want of words
+is nothing to lose once it has the words.
 
 ## 12. Open questions
 
