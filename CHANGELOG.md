@@ -14,7 +14,8 @@ commits as their new names.
 ## 0.3.0 — 28 December 2026
 
 Missing tracks matched with the ones already in the collection, **Fix grid** back
-inside the window, and grids from a CDJ that start before the music does.
+inside the window, grids from a CDJ that start before the music does, memory
+cues that keep their words, and a **Jump** button on each line of the lyrics.
 
 **Missing tracks**
 
@@ -45,6 +46,26 @@ inside the window, and grids from a CDJ that start before the music does.
   stick without it. This was found on a track that played off the beat with
   instant doubles; the mended grid hasn't been tried on two players yet.
 - A track mended by a sync is no longer offered for mending again straight after.
+
+**Lyrics and cues**
+
+- Analysing a track that already has lyrics with times names its memory cues after
+  the lines. It used to replace them with "Vocal 1" and "Vocal 2". Cues you set,
+  and those from rekordbox, stay as they are.
+- **Cue from lyrics** no longer passes over tracks this has already happened to,
+  so one press names their cues again.
+- A voice that comes in on a single word is named for that word.
+- Once **Cue from vocals** has listened to a track, each line in the **Lyrics**
+  panel has a **Jump** button. It goes to where a cue for that line belongs, and
+  pressing an empty cue button then sets it there.
+- Long lines in the panel wrap, where they used to run off its edge.
+- When **Cue from lyrics** finds lyrics with no times, it says that no cue could be
+  set from them and that **Cue from vocals** can listen for the lines instead.
+
+**The window**
+
+- Booth opens at the size it was left, and maximized or full screen if it was left
+  that way. Its position isn't kept. This hasn't been tried on a Mac yet.
 
 ## 0.2.9 — 26 December 2026
 
