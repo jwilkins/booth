@@ -614,6 +614,8 @@ pub struct App {
     /// Set when a panel has been dragged and the new size is not written out
     /// yet. See [`App::save_layout`].
     layout_moved: bool,
+    /// Whether the main window has been left at another size.
+    window: crate::window::Watch,
     /// Set by the sidebar, acted on after every panel has drawn. The tree is
     /// walked while the library is borrowed, so it cannot save or rebuild from
     /// inside the walk.
@@ -841,6 +843,9 @@ struct Answered {
     /// A lookup inside Quick Cues from Lyrics File that found nothing, so the
     /// track was cued from the words it had.
     unfound: bool,
+    /// A lookup inside Quick Cues from Lyrics File that left the track with
+    /// words and no times, so nothing was cued from them.
+    untimed: bool,
 }
 
 /// The tracks a cue or words command acts on, once each.
@@ -889,6 +894,11 @@ const FIND_LYRICS: &str = "Looks for an .lrc or .txt of the same name beside the
 /// `booth_cli::transcribe::shares_its_time`.
 fn timed(track: &Track) -> bool {
     track.lyrics.iter().any(|line| line.start_ms > 0 || line.end_ms > 0)
+}
+
+/// Whether a track has words and none of them can place a cue.
+fn places_nothing(track: &Track) -> bool {
+    !track.instrumental && !track.lyrics.is_empty() && !timed(track)
 }
 
 /// Whether the recogniser has been over a track: what Precise does, and so
@@ -1748,6 +1758,7 @@ impl App {
             finding: None,
             find_tally: crate::missing::Tally::default(),
             layout_moved: false,
+            window: crate::window::Watch::default(),
             pending_save: false,
             pending_rebuild: false,
             tag_entry: String::new(),
@@ -2149,6 +2160,32 @@ impl App {
         }
         *stored = size;
         self.layout_moved = true;
+    }
+
+    /// Keep the size of the main window, once it has stopped changing.
+    ///
+    /// As it happens rather than only on the way out, so that a run that ends
+    /// in a crash or a flat battery is still remembered.
+    fn keep_window(&mut self, ctx: &egui::Context) {
+        let Some(now) = crate::window::Window::seen(ctx) else { return };
+        for ask in self.window.reopen(now, self.config.window) {
+            ctx.send_viewport_cmd(ask);
+        }
+        if self.window.opening() {
+            ctx.request_repaint();
+        }
+        if self.window.look(now, ctx.input(|i| i.time), &mut self.config.window) {
+            self.save_window();
+        }
+        if let Some(wait) = self.window.look_again() {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    fn save_window(&self) {
+        if let Err(e) = self.config.save(&self.config_path) {
+            crate::warn!("could not save the size of the window: {e:#}");
+        }
     }
 
     /// Whether a section is currently in a window of its own.
@@ -4932,23 +4969,6 @@ impl App {
                 theme::text(),
             );
         }
-        // Words with no times place nothing, which looks like a fault from
-        // outside, so it is said, with what would time them.
-        let untimed = now
-            .iter()
-            .filter_map(|id| self.library.get(*id))
-            .filter(|track| !track.instrumental && !timed(track))
-            .count();
-        if untimed > 0 {
-            self.note(
-                format!(
-                    "the words on {} have no times, so they place nothing \u{2014} Cue from vocals \
-                     from Words times them",
-                    plural(untimed, "track")
-                ),
-                theme::amber(),
-            );
-        }
         let mut missed = unfound.len();
         for (id, file) in &beside {
             // An unreadable or empty file has said so; the track is still cued,
@@ -4961,12 +4981,41 @@ impl App {
         for id in &unfound {
             self.auto_cue(*id);
         }
+        // Counted once the files are in, because a `.txt` beside the track is
+        // words with no times as much as any already in the collection. The
+        // ones a server is being asked about are counted when it answers.
+        let untimed = now
+            .iter()
+            .chain(beside.iter().map(|(id, _)| id))
+            .filter(|id| self.library.get(**id).is_some_and(places_nothing))
+            .count();
+        self.say_untimed(untimed);
         self.say_unfound(missed);
         if !asking.is_empty() {
             crate::info!("asking a lyrics server about {}", plural(asking.len(), "track"));
             self.start(Job::LookUpWords { tracks: asking, servers: self.config.lyrics.servers() });
         }
         !now.is_empty() || !beside.is_empty() || !unfound.is_empty()
+    }
+
+    /// Say that Quick had words for some tracks and no times to cue from, and
+    /// what would time them.
+    ///
+    /// Words with no times place nothing, which looks like a fault from
+    /// outside: the lyrics are there in the panel and no cue is on any of
+    /// them. docs/cue-rules.md 1.1.1 and 1.1.4.
+    fn say_untimed(&mut self, untimed: usize) {
+        if untimed == 0 {
+            return;
+        }
+        self.note(
+            format!(
+                "the lyrics for {} have no times, so no cue could be set from them \u{2014} Cue \
+                 from vocals listens for when they are sung",
+                plural(untimed, "track")
+            ),
+            theme::amber(),
+        );
     }
 
     /// Say that Quick found no lyric file for some tracks, which were cued
@@ -4978,7 +5027,7 @@ impl App {
         self.note(
             format!(
                 "no lyric file for {}, so cued from the words already there \u{2014} Cue from vocals \
-                 from Words listens for them",
+                 listens for them",
                 plural(missed, "track")
             ),
             theme::amber(),
@@ -5177,6 +5226,9 @@ impl App {
                 if !taken && verdict == Verdict::No {
                     answered.unfound = true;
                 }
+                // Only of words just taken: a miss has been said already, and
+                // a question still open may yet bring the times.
+                answered.untimed = taken && self.library.get(id).is_some_and(places_nothing);
             }
             // Listened to whatever the server said, and whether or not the
             // question is still open: written words are timed by what is
@@ -5686,6 +5738,8 @@ impl App {
         let mut unanswered = 0usize;
         // Lookups inside Quick Cues from Lyrics File that found nothing.
         let mut unfound = 0usize;
+        // And those that found words with no times on them.
+        let mut untimed = 0usize;
         // Whether anything timed a separation, so the settings are written
         // once at the end of the batch rather than once per track.
         let mut paced = false;
@@ -6159,6 +6213,7 @@ impl App {
                     to_read.extend(answered.read);
                     unanswered += usize::from(answered.unanswered);
                     unfound += usize::from(answered.unfound);
+                    untimed += usize::from(answered.untimed);
                 }
                 Update::Transcribed { id, lyrics, confidence, language, sounds, words } => {
                     self.take_heard_words(id, lyrics, confidence, language, sounds, words);
@@ -6288,6 +6343,7 @@ impl App {
             self.auto_cue(*id);
             changed = true;
         }
+        self.say_untimed(untimed);
         self.say_unfound(unfound);
         if unanswered > 0 {
             self.note(
@@ -7622,6 +7678,7 @@ fn fetch_row(
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame(ctx);
+        self.keep_window(ctx);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -7630,6 +7687,9 @@ impl eframe::App for App {
         self.stop_recording();
         self.save_now();
         self.save_review();
+        if self.window.settle(&mut self.config.window) {
+            self.save_window();
+        }
         if let Err(e) = self.telemetry.save() {
             crate::warn!("could not keep this run's performance numbers: {e:#}");
         }
@@ -9596,7 +9656,8 @@ impl App {
                 choices: ["Only new", "Redo all"],
                 help: [
                     "Cues the hook, the drops and the lines from the times in the lyrics. \
-                     Seconds a track. Replaces the cues Booth placed; cues you set stay.",
+                     Seconds a track. Lyrics with no times need Cue from vocals. Replaces the \
+                     cues Booth placed; cues you set stay.",
                     "Cues every track again from the times in its lyrics, replacing the cues \
                      Booth placed. Cues you set stay.",
                 ],
@@ -11545,13 +11606,42 @@ impl App {
                     .min_scrolled_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for line in &track.lyrics {
+                        // Only once the vocal has been listened to. A time off
+                        // a lyrics server alone can be another pressing's, and
+                        // a button that offers a place for a cue should not be
+                        // offering that one.
+                        let listened = listened(&track);
+                        for (at, line) in track.lyrics.iter().enumerate() {
                             let said = line.text.trim();
                             if said.is_empty() {
                                 continue;
                             }
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                if listened {
+                                    let jump = ui
+                                        .add_enabled(
+                                            has_its_own_time(&track.lyrics, at),
+                                            egui::Button::new(
+                                                RichText::new("Jump").font(theme::mono(9.5)),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(
+                                            "Go to where a cue for this line belongs: the beat \
+                                             it comes in on. Then press an empty cue button to \
+                                             set it there.",
+                                        )
+                                        .on_disabled_hover_text("This line has no time of its own");
+                                    if jump.clicked() {
+                                        let time_ms = cue_for_line(&track, line.start_ms);
+                                        self.playhead_ms = Some(time_ms);
+                                        self.pending.push(Pending::SeekDeck {
+                                            id: track.id,
+                                            time_ms,
+                                        });
+                                    }
+                                }
                                 // The time is the control, not the line: a
                                 // lyric sheet whose every line is a button is
                                 // a lyric sheet nobody can select text in.
@@ -11573,8 +11663,14 @@ impl App {
                                         time_ms: line.start_ms,
                                     });
                                 }
-                                ui.label(
-                                    RichText::new(said).color(theme::text()).size(theme::SMALL),
+                                // Wrapped, because beside a button and a time
+                                // most lines are longer than what is left of
+                                // the panel, and ran off its edge.
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(said).color(theme::text()).size(theme::SMALL),
+                                    )
+                                    .wrap(),
                                 );
                             });
                         }
@@ -11937,6 +12033,8 @@ impl App {
                     if self.take_found_words(id, &found) {
                         if cueing {
                             self.auto_cue(id);
+                            let untimed = self.library.get(id).is_some_and(places_nothing);
+                            self.say_untimed(usize::from(untimed));
                         }
                         touched = true;
                         self.save_words_beside(id);
@@ -18682,6 +18780,27 @@ fn heard_start(
     booth_cli::analysis::place::line_start(at_ms, before, after, sounds).unwrap_or(at_ms)
 }
 
+/// Where a cue for the line given `at_ms` goes: the place cueing from the
+/// words would put its button, so that a cue set by hand from the lyric sheet
+/// and one Booth set for the same line are the same cue.
+///
+/// Not the line's own time, which is where the first word is. The nearest
+/// beat to that can be the one after it, and a cue there clips the word.
+fn cue_for_line(track: &Track, at_ms: u32) -> u32 {
+    let begins = heard_start(at_ms, &crate::library::words_of(track), &track.sounds);
+    booth_cli::analysis::place::place(begins, &beat_times(track), &track.sounds).time_ms
+}
+
+/// Whether the line at this place in a lyric was given a time, rather than
+/// none at all or the time of the line before it: see
+/// `booth_cli::transcribe::shares_its_time`, which says it for a whole lyric
+/// at once and wants a copy of one to do it, where this is asked every frame.
+fn has_its_own_time(lyrics: &[crate::library::Lyric], at: usize) -> bool {
+    let line = &lyrics[at];
+    (line.start_ms > 0 || line.end_ms > 0)
+        && at.checked_sub(1).is_none_or(|before| lyrics[before].start_ms != line.start_ms)
+}
+
 /// How a track's kind of record arranges its main drop: by the genre it is
 /// filed under, and failing that the one that put its tempo in its octave.
 /// See [`booth_cli::analysis::energy::Arranged`].
@@ -24929,6 +25048,38 @@ mod tests {
                 }
 
                 #[test]
+                fn a_lookup_inside_quick_cues_that_finds_words_with_no_times_says_so() {
+                    // docs/cue-rules.md 1.1.4. The words went into the panel
+                    // and no cue onto any of them, and nothing said why.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = sung("quick-plain", &[]);
+                    let plain =
+                        Found { plain: vec!["hold me closer now".into(); 3], ..Found::default() };
+                    let answered = app.answered(id, plain, Verdict::Keep, job::Then::Cue);
+                    assert!(answered.untimed && !answered.unfound, "{answered:?}");
+                    assert!(!labels(&app, id).iter().any(|label| label == "hold me closer now"));
+                }
+
+                #[test]
+                fn a_lookup_inside_quick_cues_cues_from_timed_words_with_no_stem_at_all() {
+                    // The claim on the button: nothing rendered, nothing
+                    // listened to.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = sung("quick-no-stem", &[]);
+                    let track = app.library.get(id).unwrap();
+                    assert!(track.stems.vocals.is_none() && track.sounds.is_empty());
+                    let offered = found(&[
+                        (40_000, "hold me closer now"),
+                        (100_000, "hold me closer now"),
+                        (160_000, "hold me closer now"),
+                    ]);
+                    let answered = app.answered(id, offered, Verdict::Keep, job::Then::Cue);
+                    assert!(!answered.untimed && !answered.unfound, "{answered:?}");
+                    assert!(!app.running(), "something was queued to listen");
+                    assert!(labels(&app, id).iter().any(|label| label == "hold me closer now"));
+                }
+
+                #[test]
                 fn a_hit_inside_precise_cues_still_goes_to_the_recogniser_to_be_timed() {
                     // docs/cue-rules.md 1.2.3: the server's words are kept and
                     // the recogniser says when each is sung.
@@ -26735,6 +26886,90 @@ mod tests {
             harness.run();
 
             assert_eq!(harness.state().playhead_ms, Some(44_000));
+        }
+
+        /// The lyric sheet of a track on a 120 BPM grid, its vocal measured:
+        /// the second line's singing starts at 44.3 s, not at the 44.4 s its
+        /// lyric says, after a breath.
+        fn heard_on_the_grid(name: &str) -> Harness<'static, App> {
+            let (mut app, id) = with_words(name);
+            let track = app.library.get_mut(id).unwrap();
+            track.bpm = 120.0;
+            track.has_grid = true;
+            track.downbeat_ms = Some(0);
+            track.duration_secs = 200.0;
+            track.lyrics[1].start_ms = 44_400;
+            track.sounds = vec![(40_000, 43_800), (44_300, 46_000)];
+            track.words_from = crate::library::WordsFrom::Server;
+            app.rebuild();
+            Harness::builder()
+                .with_size(egui::vec2(420.0, 1_400.0))
+                .build_ui_state(|ui, app: &mut App| app.inspector(ui), app)
+        }
+
+        #[test]
+        fn jumping_to_a_line_and_pressing_an_empty_button_cues_it_from_its_beat() {
+            let mut harness = heard_on_the_grid("words-jump");
+            harness.run();
+            assert_eq!(harness.query_all_by_label("Jump").count(), 2, "one to a line");
+            harness.query_all_by_label("Jump").nth(1).unwrap().click();
+            harness.run();
+
+            // The bar line before the singing, where the nearest beat to the
+            // lyric's own time is 44.5 s and clips the first word.
+            assert_eq!(harness.state().playhead_ms, Some(44_000));
+
+            let app = harness.state_mut();
+            let id = app.selected.unwrap();
+            app.place_cue(id, 1, 44_000);
+            let cue = &app.library.get(id).unwrap().cues[0];
+            assert_eq!((cue.letter, cue.time_ms), (1, 44_000));
+        }
+
+        #[test]
+        fn a_long_line_wraps_beside_its_jump_button_rather_than_running_off_the_panel() {
+            // The inspector is this narrow at the window's opening size.
+            let (mut app, id) = with_words("words-wrap");
+            app.library.get_mut(id).unwrap().lyrics[1].text =
+                "nothing here but us and the city that will not sleep tonight".into();
+            app.rebuild();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(190.0, 1_600.0))
+                .build_ui_state(|ui, app: &mut App| app.inspector(ui), app);
+            harness.run();
+            assert_eq!(harness.query_all_by_label("Jump").count(), 2);
+            let line = harness.get_by_label_contains("nothing here but us").rect();
+            assert!(line.right() <= 190.0, "{line:?} runs off the panel");
+        }
+
+        #[test]
+        fn lines_are_not_given_jump_buttons_until_the_vocal_has_been_listened_to() {
+            // Looked up and never listened to: times that may be another
+            // pressing's.
+            let mut harness = heard_on_the_grid("words-unheard");
+            let app = harness.state_mut();
+            let id = app.selected.unwrap();
+            app.library.get_mut(id).unwrap().sounds.clear();
+            app.rebuild();
+            harness.run();
+            assert_eq!(harness.query_all_by_label("Jump").count(), 0);
+            harness.get_by_label_contains("nothing here but us");
+        }
+
+        #[test]
+        fn a_line_with_no_time_of_its_own_cannot_be_jumped_to() {
+            use egui_kittest::kittest::NodeT;
+            let mut harness = heard_on_the_grid("words-stacked");
+            let app = harness.state_mut();
+            let id = app.selected.unwrap();
+            app.library.get_mut(id).unwrap().lyrics[1].start_ms = 40_000;
+            app.rebuild();
+            harness.run();
+            let disabled: Vec<bool> = harness
+                .query_all_by_label("Jump")
+                .map(|button| button.accesskit_node().is_disabled())
+                .collect();
+            assert_eq!(disabled, [false, true]);
         }
 
         #[test]
@@ -30200,6 +30435,28 @@ mod tests {
                 app.rows.iter().filter(|row| !row.indented()).map(|row| row.id).collect();
             assert_eq!(showing.len(), 3, "the list did not follow the drops: {showing:?}");
             assert_eq!(showing, ids);
+        }
+
+        #[test]
+        fn a_resized_window_is_written_down_for_the_next_start() {
+            let mut app = app("window-size");
+            app.config_path =
+                std::env::temp_dir().join(format!("booth-window-size-{}.json", std::process::id()));
+            let ctx = egui::Context::default();
+            for (at, size) in [(0.0, 1240.0), (1.0, 1240.0), (2.0, 1500.0), (3.0, 1500.0)] {
+                let input = egui::RawInput {
+                    time: Some(at),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(size, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.keep_window(ctx));
+            }
+            let next = Config::load(&app.config_path).window.viewport();
+            assert_eq!(next.inner_size, Some(egui::vec2(1500.0, 900.0)));
+            let _ = std::fs::remove_file(&app.config_path);
         }
 
         /// A collection with "Warm up" in the folder "Nights", and the sidebar

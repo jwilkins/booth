@@ -1769,6 +1769,14 @@ them out to fifty lines, and **collapse** to put them back. A lyric is read top
 to bottom, and reading one through a slot a few lines tall is reading it through
 a letterbox.
 
+Once the vocal has been listened to, by **Cue from vocals**, each line has a
+**Jump** button. It goes to where a cue for that line belongs, which is the
+place Cue from lyrics would choose: usually the bar line or the beat before the
+first word. Press an empty cue button and the cue is set there. The time beside
+it goes to the line itself. A line with no time of its own has its button greyed
+out, and a lyric that was only looked up has none, because its times may be
+another pressing's.
+
 Beside **Find lyrics again**, **Copy lyrics** puts the words on the clipboard a line
 to a line, and **Copy with times** puts them there as a lyric file holds them —
 `[01:04.20]` and the line, the same lines Booth writes into the `.lrc` beside
