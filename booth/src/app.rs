@@ -11532,13 +11532,42 @@ impl App {
                     .min_scrolled_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for line in &track.lyrics {
+                        // Only once the vocal has been listened to. A time off
+                        // a lyrics server alone can be another pressing's, and
+                        // a button that offers a place for a cue should not be
+                        // offering that one.
+                        let listened = listened(&track);
+                        for (at, line) in track.lyrics.iter().enumerate() {
                             let said = line.text.trim();
                             if said.is_empty() {
                                 continue;
                             }
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                if listened {
+                                    let jump = ui
+                                        .add_enabled(
+                                            has_its_own_time(&track.lyrics, at),
+                                            egui::Button::new(
+                                                RichText::new("Jump").font(theme::mono(9.5)),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(
+                                            "Go to where a cue for this line belongs: the beat \
+                                             it comes in on. Then press an empty cue button to \
+                                             set it there.",
+                                        )
+                                        .on_disabled_hover_text("This line has no time of its own");
+                                    if jump.clicked() {
+                                        let time_ms = cue_for_line(&track, line.start_ms);
+                                        self.playhead_ms = Some(time_ms);
+                                        self.pending.push(Pending::SeekDeck {
+                                            id: track.id,
+                                            time_ms,
+                                        });
+                                    }
+                                }
                                 // The time is the control, not the line: a
                                 // lyric sheet whose every line is a button is
                                 // a lyric sheet nobody can select text in.
@@ -11560,8 +11589,14 @@ impl App {
                                         time_ms: line.start_ms,
                                     });
                                 }
-                                ui.label(
-                                    RichText::new(said).color(theme::text()).size(theme::SMALL),
+                                // Wrapped, because beside a button and a time
+                                // most lines are longer than what is left of
+                                // the panel, and ran off its edge.
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(said).color(theme::text()).size(theme::SMALL),
+                                    )
+                                    .wrap(),
                                 );
                             });
                         }
@@ -18667,6 +18702,27 @@ fn heard_start(
     let before = starts.clone().filter(|&start| start < at_ms).max();
     let after = starts.filter(|&start| start > at_ms).min();
     booth_cli::analysis::place::line_start(at_ms, before, after, sounds).unwrap_or(at_ms)
+}
+
+/// Where a cue for the line given `at_ms` goes: the place cueing from the
+/// words would put its button, so that a cue set by hand from the lyric sheet
+/// and one Booth set for the same line are the same cue.
+///
+/// Not the line's own time, which is where the first word is. The nearest
+/// beat to that can be the one after it, and a cue there clips the word.
+fn cue_for_line(track: &Track, at_ms: u32) -> u32 {
+    let begins = heard_start(at_ms, &crate::library::words_of(track), &track.sounds);
+    booth_cli::analysis::place::place(begins, &beat_times(track), &track.sounds).time_ms
+}
+
+/// Whether the line at this place in a lyric was given a time, rather than
+/// none at all or the time of the line before it: see
+/// `booth_cli::transcribe::shares_its_time`, which says it for a whole lyric
+/// at once and wants a copy of one to do it, where this is asked every frame.
+fn has_its_own_time(lyrics: &[crate::library::Lyric], at: usize) -> bool {
+    let line = &lyrics[at];
+    (line.start_ms > 0 || line.end_ms > 0)
+        && at.checked_sub(1).is_none_or(|before| lyrics[before].start_ms != line.start_ms)
 }
 
 /// How a track's kind of record arranges its main drop: by the genre it is
@@ -26660,6 +26716,90 @@ mod tests {
             harness.run();
 
             assert_eq!(harness.state().playhead_ms, Some(44_000));
+        }
+
+        /// The lyric sheet of a track on a 120 BPM grid, its vocal measured:
+        /// the second line's singing starts at 44.3 s, not at the 44.4 s its
+        /// lyric says, after a breath.
+        fn heard_on_the_grid(name: &str) -> Harness<'static, App> {
+            let (mut app, id) = with_words(name);
+            let track = app.library.get_mut(id).unwrap();
+            track.bpm = 120.0;
+            track.has_grid = true;
+            track.downbeat_ms = Some(0);
+            track.duration_secs = 200.0;
+            track.lyrics[1].start_ms = 44_400;
+            track.sounds = vec![(40_000, 43_800), (44_300, 46_000)];
+            track.words_from = crate::library::WordsFrom::Server;
+            app.rebuild();
+            Harness::builder()
+                .with_size(egui::vec2(420.0, 1_400.0))
+                .build_ui_state(|ui, app: &mut App| app.inspector(ui), app)
+        }
+
+        #[test]
+        fn jumping_to_a_line_and_pressing_an_empty_button_cues_it_from_its_beat() {
+            let mut harness = heard_on_the_grid("words-jump");
+            harness.run();
+            assert_eq!(harness.query_all_by_label("Jump").count(), 2, "one to a line");
+            harness.query_all_by_label("Jump").nth(1).unwrap().click();
+            harness.run();
+
+            // The bar line before the singing, where the nearest beat to the
+            // lyric's own time is 44.5 s and clips the first word.
+            assert_eq!(harness.state().playhead_ms, Some(44_000));
+
+            let app = harness.state_mut();
+            let id = app.selected.unwrap();
+            app.place_cue(id, 1, 44_000);
+            let cue = &app.library.get(id).unwrap().cues[0];
+            assert_eq!((cue.letter, cue.time_ms), (1, 44_000));
+        }
+
+        #[test]
+        fn a_long_line_wraps_beside_its_jump_button_rather_than_running_off_the_panel() {
+            // The inspector is this narrow at the window's opening size.
+            let (mut app, id) = with_words("words-wrap");
+            app.library.get_mut(id).unwrap().lyrics[1].text =
+                "nothing here but us and the city that will not sleep tonight".into();
+            app.rebuild();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(190.0, 1_600.0))
+                .build_ui_state(|ui, app: &mut App| app.inspector(ui), app);
+            harness.run();
+            assert_eq!(harness.query_all_by_label("Jump").count(), 2);
+            let line = harness.get_by_label_contains("nothing here but us").rect();
+            assert!(line.right() <= 190.0, "{line:?} runs off the panel");
+        }
+
+        #[test]
+        fn lines_are_not_given_jump_buttons_until_the_vocal_has_been_listened_to() {
+            // Looked up and never listened to: times that may be another
+            // pressing's.
+            let mut harness = heard_on_the_grid("words-unheard");
+            let app = harness.state_mut();
+            let id = app.selected.unwrap();
+            app.library.get_mut(id).unwrap().sounds.clear();
+            app.rebuild();
+            harness.run();
+            assert_eq!(harness.query_all_by_label("Jump").count(), 0);
+            harness.get_by_label_contains("nothing here but us");
+        }
+
+        #[test]
+        fn a_line_with_no_time_of_its_own_cannot_be_jumped_to() {
+            use egui_kittest::kittest::NodeT;
+            let mut harness = heard_on_the_grid("words-stacked");
+            let app = harness.state_mut();
+            let id = app.selected.unwrap();
+            app.library.get_mut(id).unwrap().lyrics[1].start_ms = 40_000;
+            app.rebuild();
+            harness.run();
+            let disabled: Vec<bool> = harness
+                .query_all_by_label("Jump")
+                .map(|button| button.accesskit_node().is_disabled())
+                .collect();
+            assert_eq!(disabled, [false, true]);
         }
 
         #[test]
