@@ -843,6 +843,9 @@ struct Answered {
     /// A lookup inside Quick Cues from Lyrics File that found nothing, so the
     /// track was cued from the words it had.
     unfound: bool,
+    /// A lookup inside Quick Cues from Lyrics File that left the track with
+    /// words and no times, so nothing was cued from them.
+    untimed: bool,
 }
 
 /// The tracks a cue or words command acts on, once each.
@@ -891,6 +894,11 @@ const FIND_LYRICS: &str = "Looks for an .lrc or .txt of the same name beside the
 /// `booth_cli::transcribe::shares_its_time`.
 fn timed(track: &Track) -> bool {
     track.lyrics.iter().any(|line| line.start_ms > 0 || line.end_ms > 0)
+}
+
+/// Whether a track has words and none of them can place a cue.
+fn places_nothing(track: &Track) -> bool {
+    !track.instrumental && !track.lyrics.is_empty() && !timed(track)
 }
 
 /// Whether the recogniser has been over a track: what Precise does, and so
@@ -4961,23 +4969,6 @@ impl App {
                 theme::text(),
             );
         }
-        // Words with no times place nothing, which looks like a fault from
-        // outside, so it is said, with what would time them.
-        let untimed = now
-            .iter()
-            .filter_map(|id| self.library.get(*id))
-            .filter(|track| !track.instrumental && !timed(track))
-            .count();
-        if untimed > 0 {
-            self.note(
-                format!(
-                    "the words on {} have no times, so they place nothing \u{2014} Cue from vocals \
-                     from Words times them",
-                    plural(untimed, "track")
-                ),
-                theme::amber(),
-            );
-        }
         let mut missed = unfound.len();
         for (id, file) in &beside {
             // An unreadable or empty file has said so; the track is still cued,
@@ -4990,12 +4981,41 @@ impl App {
         for id in &unfound {
             self.auto_cue(*id);
         }
+        // Counted once the files are in, because a `.txt` beside the track is
+        // words with no times as much as any already in the collection. The
+        // ones a server is being asked about are counted when it answers.
+        let untimed = now
+            .iter()
+            .chain(beside.iter().map(|(id, _)| id))
+            .filter(|id| self.library.get(**id).is_some_and(places_nothing))
+            .count();
+        self.say_untimed(untimed);
         self.say_unfound(missed);
         if !asking.is_empty() {
             crate::info!("asking a lyrics server about {}", plural(asking.len(), "track"));
             self.start(Job::LookUpWords { tracks: asking, servers: self.config.lyrics.servers() });
         }
         !now.is_empty() || !beside.is_empty() || !unfound.is_empty()
+    }
+
+    /// Say that Quick had words for some tracks and no times to cue from, and
+    /// what would time them.
+    ///
+    /// Words with no times place nothing, which looks like a fault from
+    /// outside: the lyrics are there in the panel and no cue is on any of
+    /// them. docs/cue-rules.md 1.1.1 and 1.1.4.
+    fn say_untimed(&mut self, untimed: usize) {
+        if untimed == 0 {
+            return;
+        }
+        self.note(
+            format!(
+                "the lyrics for {} have no times, so no cue could be set from them \u{2014} Cue \
+                 from vocals listens for when they are sung",
+                plural(untimed, "track")
+            ),
+            theme::amber(),
+        );
     }
 
     /// Say that Quick found no lyric file for some tracks, which were cued
@@ -5007,7 +5027,7 @@ impl App {
         self.note(
             format!(
                 "no lyric file for {}, so cued from the words already there \u{2014} Cue from vocals \
-                 from Words listens for them",
+                 listens for them",
                 plural(missed, "track")
             ),
             theme::amber(),
@@ -5206,6 +5226,9 @@ impl App {
                 if !taken && verdict == Verdict::No {
                     answered.unfound = true;
                 }
+                // Only of words just taken: a miss has been said already, and
+                // a question still open may yet bring the times.
+                answered.untimed = taken && self.library.get(id).is_some_and(places_nothing);
             }
             // Listened to whatever the server said, and whether or not the
             // question is still open: written words are timed by what is
@@ -5715,6 +5738,8 @@ impl App {
         let mut unanswered = 0usize;
         // Lookups inside Quick Cues from Lyrics File that found nothing.
         let mut unfound = 0usize;
+        // And those that found words with no times on them.
+        let mut untimed = 0usize;
         // Whether anything timed a separation, so the settings are written
         // once at the end of the batch rather than once per track.
         let mut paced = false;
@@ -6188,6 +6213,7 @@ impl App {
                     to_read.extend(answered.read);
                     unanswered += usize::from(answered.unanswered);
                     unfound += usize::from(answered.unfound);
+                    untimed += usize::from(answered.untimed);
                 }
                 Update::Transcribed { id, lyrics, confidence, language, sounds, words } => {
                     self.take_heard_words(id, lyrics, confidence, language, sounds, words);
@@ -6317,6 +6343,7 @@ impl App {
             self.auto_cue(*id);
             changed = true;
         }
+        self.say_untimed(untimed);
         self.say_unfound(unfound);
         if unanswered > 0 {
             self.note(
@@ -9629,7 +9656,8 @@ impl App {
                 choices: ["Only new", "Redo all"],
                 help: [
                     "Cues the hook, the drops and the lines from the times in the lyrics. \
-                     Seconds a track. Replaces the cues Booth placed; cues you set stay.",
+                     Seconds a track. Lyrics with no times need Cue from vocals. Replaces the \
+                     cues Booth placed; cues you set stay.",
                     "Cues every track again from the times in its lyrics, replacing the cues \
                      Booth placed. Cues you set stay.",
                 ],
@@ -12005,6 +12033,8 @@ impl App {
                     if self.take_found_words(id, &found) {
                         if cueing {
                             self.auto_cue(id);
+                            let untimed = self.library.get(id).is_some_and(places_nothing);
+                            self.say_untimed(usize::from(untimed));
                         }
                         touched = true;
                         self.save_words_beside(id);
@@ -25014,6 +25044,38 @@ mod tests {
                     let answered = app.answered(id, Found::default(), Verdict::No, job::Then::Cue);
                     assert!(answered.changed && answered.unfound, "{answered:?}");
                     assert_eq!(answered.read, None, "Quick listened");
+                    assert!(labels(&app, id).iter().any(|label| label == "hold me closer now"));
+                }
+
+                #[test]
+                fn a_lookup_inside_quick_cues_that_finds_words_with_no_times_says_so() {
+                    // docs/cue-rules.md 1.1.4. The words went into the panel
+                    // and no cue onto any of them, and nothing said why.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = sung("quick-plain", &[]);
+                    let plain =
+                        Found { plain: vec!["hold me closer now".into(); 3], ..Found::default() };
+                    let answered = app.answered(id, plain, Verdict::Keep, job::Then::Cue);
+                    assert!(answered.untimed && !answered.unfound, "{answered:?}");
+                    assert!(!labels(&app, id).iter().any(|label| label == "hold me closer now"));
+                }
+
+                #[test]
+                fn a_lookup_inside_quick_cues_cues_from_timed_words_with_no_stem_at_all() {
+                    // The claim on the button: nothing rendered, nothing
+                    // listened to.
+                    use booth_cli::tag::lyrics::Verdict;
+                    let (mut app, id) = sung("quick-no-stem", &[]);
+                    let track = app.library.get(id).unwrap();
+                    assert!(track.stems.vocals.is_none() && track.sounds.is_empty());
+                    let offered = found(&[
+                        (40_000, "hold me closer now"),
+                        (100_000, "hold me closer now"),
+                        (160_000, "hold me closer now"),
+                    ]);
+                    let answered = app.answered(id, offered, Verdict::Keep, job::Then::Cue);
+                    assert!(!answered.untimed && !answered.unfound, "{answered:?}");
+                    assert!(!app.running(), "something was queued to listen");
                     assert!(labels(&app, id).iter().any(|label| label == "hold me closer now"));
                 }
 
