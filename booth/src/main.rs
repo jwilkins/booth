@@ -51,11 +51,11 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Read here as well as in `App::new`, which runs once there is a window and
+    // so too late to say how big to open it.
+    let window = booth::config::Config::load(&booth::config::Config::path()).window;
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_title("Booth"),
+        viewport: window.viewport().with_title("Booth"),
         ..Default::default()
     };
 

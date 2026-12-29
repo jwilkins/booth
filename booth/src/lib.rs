@@ -50,3 +50,4 @@ pub mod verify;
 pub mod versions;
 pub mod watch;
 pub mod wave;
+pub mod window;
