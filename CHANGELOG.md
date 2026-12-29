@@ -11,6 +11,41 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
+## 0.3.0 — 28 December 2026
+
+Missing tracks matched with the ones already in the collection, **Fix grid** back
+inside the window, and grids from a CDJ that start before the music does.
+
+**Missing tracks**
+
+- Tracks from a USB stick are no longer listed as missing once the stick is out,
+  if the collection has the same audio. Tracks imported from rekordbox had never
+  been compared this way. Booth now reads their audio in the background, which
+  may take a while the first time on a large collection.
+- A track on a stick that is unplugged can't be read until it is plugged in again.
+- **Missing tracks** looks through the collection as soon as it opens, before you
+  search any folders. The same title and length is enough to be offered when one
+  artist is blank or the two share a name.
+- **Join to this one** makes a missing track and the one you already have a single
+  track, where there used to be two tracks on one file. **Undo** separates them
+  again, there or in **Duplicates**, even after a restart.
+- Tracks are joined without asking only if you have set matches to be relinked
+  automatically, the audio is identical, and they don't both have cues you set.
+- Importing from a drive no longer copies in a track the collection already has,
+  where the audio of both has been read.
+
+**Grids and the track's buttons**
+
+- **Fix grid**, the grid, key and loudness readings, and buttons such as
+  **Re-analyse** and **Restore grid, cues or phrases…** were drawn below the
+  bottom of the window in 0.2.9. They are back, and scroll where the window is
+  too short for them all. The track list is about three rows shorter to make room.
+- A CDJ-3000X can save a grid whose first beat is before the start of the track.
+  Booth now leaves that beat out, and the next sync writes the grid back to the
+  stick without it. This was found on a track that played off the beat with
+  instant doubles; the mended grid hasn't been tried on two players yet.
+- A track mended by a sync is no longer offered for mending again straight after.
+
 ## 0.2.9 — 26 December 2026
 
 Changes made on a USB stick imported when it is plugged in, better files offered

@@ -2125,6 +2125,13 @@ what would bring it back:
   is downloaded by the app as it is taken.
 - **Only ever streamed**: there was never a file, so it has to be bought.
 
+Opening the window compares each missing track with the tracks the collection
+already has, without opening a file. One with the same audio, or the same names
+and length, is offered with **Join to this one**, which makes the two a single
+track and has an **Undo**, there and in **Duplicates**. Only the same audio is
+ever joined without asking, and only where matches are set to be relinked
+automatically.
+
 **Search this computer** walks Music, Downloads, the library folder and every
 drive plugged in. A file with the same name and size as the one that was read
 is a sure find, and **Use the sure finds** takes them all at once; a file whose
