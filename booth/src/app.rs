@@ -614,6 +614,8 @@ pub struct App {
     /// Set when a panel has been dragged and the new size is not written out
     /// yet. See [`App::save_layout`].
     layout_moved: bool,
+    /// Whether the main window has been left at another size.
+    window: crate::window::Watch,
     /// Set by the sidebar, acted on after every panel has drawn. The tree is
     /// walked while the library is borrowed, so it cannot save or rebuild from
     /// inside the walk.
@@ -1736,6 +1738,7 @@ impl App {
             finding: None,
             find_tally: crate::missing::Tally::default(),
             layout_moved: false,
+            window: crate::window::Watch::default(),
             pending_save: false,
             pending_rebuild: false,
             tag_entry: String::new(),
@@ -2137,6 +2140,32 @@ impl App {
         }
         *stored = size;
         self.layout_moved = true;
+    }
+
+    /// Keep the size of the main window, once it has stopped changing.
+    ///
+    /// As it happens rather than only on the way out, so that a run that ends
+    /// in a crash or a flat battery is still remembered.
+    fn keep_window(&mut self, ctx: &egui::Context) {
+        let Some(now) = crate::window::Window::seen(ctx) else { return };
+        for ask in self.window.reopen(now, self.config.window) {
+            ctx.send_viewport_cmd(ask);
+        }
+        if self.window.opening() {
+            ctx.request_repaint();
+        }
+        if self.window.look(now, ctx.input(|i| i.time), &mut self.config.window) {
+            self.save_window();
+        }
+        if let Some(wait) = self.window.look_again() {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    fn save_window(&self) {
+        if let Err(e) = self.config.save(&self.config_path) {
+            crate::warn!("could not save the size of the window: {e:#}");
+        }
     }
 
     /// Whether a section is currently in a window of its own.
@@ -7609,6 +7638,7 @@ fn fetch_row(
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame(ctx);
+        self.keep_window(ctx);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -7617,6 +7647,9 @@ impl eframe::App for App {
         self.stop_recording();
         self.save_now();
         self.save_review();
+        if self.window.settle(&mut self.config.window) {
+            self.save_window();
+        }
         if let Err(e) = self.telemetry.save() {
             crate::warn!("could not keep this run's performance numbers: {e:#}");
         }
@@ -30125,6 +30158,28 @@ mod tests {
                 app.rows.iter().filter(|row| !row.indented()).map(|row| row.id).collect();
             assert_eq!(showing.len(), 3, "the list did not follow the drops: {showing:?}");
             assert_eq!(showing, ids);
+        }
+
+        #[test]
+        fn a_resized_window_is_written_down_for_the_next_start() {
+            let mut app = app("window-size");
+            app.config_path =
+                std::env::temp_dir().join(format!("booth-window-size-{}.json", std::process::id()));
+            let ctx = egui::Context::default();
+            for (at, size) in [(0.0, 1240.0), (1.0, 1240.0), (2.0, 1500.0), (3.0, 1500.0)] {
+                let input = egui::RawInput {
+                    time: Some(at),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(size, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.keep_window(ctx));
+            }
+            let next = Config::load(&app.config_path).window.viewport();
+            assert_eq!(next.inner_size, Some(egui::vec2(1500.0, 900.0)));
+            let _ = std::fs::remove_file(&app.config_path);
         }
 
         /// A collection with "Warm up" in the folder "Nights", and the sidebar

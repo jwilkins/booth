@@ -730,6 +730,9 @@ pub struct Config {
     /// How wide or tall each panel was left.
     #[serde(default)]
     pub panels: Panels,
+    /// How big the main window was left.
+    #[serde(default)]
+    pub window: crate::window::Window,
     /// Where to find a speech recogniser, for reading the words off a vocal
     /// stem and cueing the hook.
     #[serde(default)]
@@ -1136,6 +1139,7 @@ impl Default for Config {
             columns: crate::rows::Layout::default(),
             popped: Vec::new(),
             panels: Panels::default(),
+            window: crate::window::Window::default(),
             paint: crate::wave::Paint::default(),
             length: Length::default(),
             counting: Counting::default(),
@@ -1286,6 +1290,7 @@ impl Config {
         // nothing downstream has to wonder whether the list it was handed
         // covers every column.
         config.columns.repair();
+        config.window.repair();
         // The slider cannot leave the range, and a hand-edited file can.
         config.volume_level =
             config.volume_level.clamp(*VOLUME_LEVELS.start(), *VOLUME_LEVELS.end());
