@@ -14,7 +14,8 @@ commits as their new names.
 ## 0.3.0 — 28 December 2026
 
 Missing tracks matched with the ones already in the collection, **Fix grid** back
-inside the window, and grids from a CDJ that start before the music does.
+inside the window, grids from a CDJ that start before the music does, and memory
+cues that keep their words.
 
 **Missing tracks**
 
@@ -45,6 +46,15 @@ inside the window, and grids from a CDJ that start before the music does.
   stick without it. This was found on a track that played off the beat with
   instant doubles; the mended grid hasn't been tried on two players yet.
 - A track mended by a sync is no longer offered for mending again straight after.
+
+**Memory cues**
+
+- Analysing a track that already has lyrics with times names its memory cues after
+  the lines. It used to replace them with "Vocal 1" and "Vocal 2". Cues you set,
+  and those from rekordbox, stay as they are.
+- **Cue from lyrics** no longer passes over tracks this has already happened to,
+  so one press names their cues again.
+- A voice that comes in on a single word is named for that word.
 
 ## 0.2.9 — 26 December 2026
 
