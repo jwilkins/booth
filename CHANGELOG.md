@@ -11,7 +11,7 @@ The first and third releases were tagged `0.01` and `0.03` and renamed to
 used here. Both old tags are still in the repository, pointing at the same two
 commits as their new names.
 
-## 0.3.0 — 28 December 2026
+## 0.3.0 — 29 December 2026
 
 Missing tracks matched with the ones already in the collection, **Fix grid** back
 inside the window, grids from a CDJ that start before the music does, memory
@@ -54,6 +54,9 @@ cues that keep their words, and a **Jump** button on each line of the lyrics.
   and those from rekordbox, stay as they are.
 - **Cue from lyrics** no longer passes over tracks this has already happened to,
   so one press names their cues again.
+- Finding lyrics with times names the "Vocal 1" and "Vocal 2" memory cues already on
+  a track, where a line starts within a bar of one. Only the name changes, and the
+  earlier names can be put back.
 - A voice that comes in on a single word is named for that word.
 - Once **Cue from vocals** has listened to a track, each line in the **Lyrics**
   panel has a **Jump** button. It goes to where a cue for that line belongs, and
