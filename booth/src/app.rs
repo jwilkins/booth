@@ -884,8 +884,10 @@ fn lyrics_verb(track: &Track) -> &'static str {
 }
 
 /// And what resting on it says, wherever it is.
-const FIND_LYRICS: &str = "Looks for an .lrc or .txt of the same name beside the track, and failing \
-     that asks a lyrics server and keeps what it finds as an .lrc there. The cues stay as they are.";
+const FIND_LYRICS: &str =
+    "Looks for an .lrc or .txt of the same name beside the track, and failing \
+     that asks a lyrics server and keeps what it finds as an .lrc there. Cues don't move; ones \
+     named \"Vocal 2\" get their words.";
 
 /// Whether any of a track's lines has a time on it.
 ///
@@ -5317,6 +5319,7 @@ impl App {
         // until the recogniser has heard where they are sung.
         track.lyrics_aligned = !synced;
         track.words_uncued = true;
+        let named = name_unread_voices(track);
 
         crate::info!(
             "#{id} took {} from a lyrics server{}",
@@ -5327,6 +5330,10 @@ impl App {
                 _ => "",
             }
         );
+        if named > 0 {
+            crate::info!("#{id}: {} named for the words sung there", plural(named, "marker"));
+            self.prep_changed(id);
+        }
         true
     }
 
@@ -19571,6 +19578,39 @@ fn not_a_line(label: &str) -> bool {
     matches!(named, "Start" | "End" | "Instrumental") || numbered_vocal(named)
 }
 
+/// Put the words on the markers the analyser could only number, where a line
+/// starts within a bar of one, and say how many that named. Rule 1.6.2 of
+/// `docs/cue-rules.md`.
+///
+/// Names only: nothing moves, and a cue somebody set or named is left alone.
+/// A bar, because the analyser puts a voice on the bar line or the beat near
+/// where it rose, and any further off it is a guess which line it heard. One
+/// with no line that near keeps its number, wrong words being worse than none.
+fn name_unread_voices(track: &mut Track) -> usize {
+    use booth_cli::analysis::place::{beats_between, BEATS_PER_BAR};
+    if !timed(track) || !track.cues.iter().any(names_an_unread_voice) {
+        return 0;
+    }
+    let beats = beat_times(track);
+    // The moments cueing would mark, so that a line reads the same on a marker
+    // whichever of the two named it.
+    let moments = crate::library::words_of(track).moments();
+    let mut named = 0;
+    for cue in track.cues.iter_mut().filter(|cue| names_an_unread_voice(cue)) {
+        let nearest = moments
+            .iter()
+            .filter(|moment| !moment.text.is_empty())
+            .min_by_key(|moment| moment.time_ms.abs_diff(cue.time_ms));
+        let Some(moment) = nearest else { continue };
+        let (from, to) = (moment.time_ms.min(cue.time_ms), moment.time_ms.max(cue.time_ms));
+        if beats_between(&beats, from, to).is_some_and(|apart| apart <= BEATS_PER_BAR as f32) {
+            cue.label = moment.text.clone();
+            named += 1;
+        }
+    }
+    named
+}
+
 /// "Vocal 2": see `booth_cli::analysis::cues::memory_cues`.
 fn numbered_vocal(label: &str) -> bool {
     label.strip_prefix("Vocal ").is_some_and(|n| n.parse::<u32>().is_ok())
@@ -24540,6 +24580,52 @@ mod tests {
                         cue(8, 77_000, "my loop", Some(81_000), true),
                     ];
                     (app, id)
+                }
+
+                #[test]
+                fn finding_words_names_the_numbered_vocals_and_moves_nothing() {
+                    let (mut app, id) = sung("names-vocals", &[]);
+                    let track = app.library.get_mut(id).unwrap();
+                    track.cues = analysed_without_words().cues;
+                    let mark = track.cues[2].clone();
+                    // One no line starts near, and one somebody typed.
+                    track.cues.push(CueMark {
+                        time_ms: 200_000,
+                        label: "Vocal 3".into(),
+                        ..mark.clone()
+                    });
+                    track.cues.push(CueMark {
+                        time_ms: 160_000,
+                        label: "Vocal 4".into(),
+                        yours: true,
+                        ..mark
+                    });
+                    let places = |app: &App| -> Vec<u32> {
+                        app.library.get(id).unwrap().cues.iter().map(|cue| cue.time_ms).collect()
+                    };
+                    let before = places(&app);
+
+                    assert!(app.take_found_words(
+                        id,
+                        &found(&[
+                            (40_900, "everybody in the room"),
+                            (99_600, "walking through the city"),
+                            (160_000, "somebody else's line"),
+                        ])
+                    ));
+
+                    assert_eq!(places(&app), before);
+                    assert_eq!(
+                        marker_names(&app, id),
+                        [
+                            "Start",
+                            "everybody in the room",
+                            "walking through the city",
+                            "Vocal 3",
+                            "Vocal 4"
+                        ]
+                    );
+                    assert!(!cued_from_words(app.library.get(id).unwrap()));
                 }
 
                 #[test]
