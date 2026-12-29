@@ -851,7 +851,8 @@ impl Action {
             Action::QuickCue => {
                 "Cue the hook, the drops and the lines from the times a lyric file gives them: \
                  one beside the track, or a lyrics server's. Seconds; nothing is rendered or \
-                 listened to. Replaces the cues Booth placed; cues you set stay."
+                 listened to. Lyrics with no times need Cue from vocals. Replaces the cues \
+                 Booth placed; cues you set stay."
             }
             Action::PreciseCue => {
                 "Listen to the vocal stem for when every word is sung, keep a lyric file's words \

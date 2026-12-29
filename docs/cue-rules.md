@@ -33,7 +33,8 @@ recogniser, so it takes a second a track.
    Precise is for.
 4. A lyric file with no times is taken as the track's words. Where the
    recogniser heard the track before, its line times are lent to the written
-   lines. Where it didn't, those words place nothing.
+   lines. Where it didn't, those words place nothing, and Booth says so, and that
+   Precise can time them.
 5. Where no lyric file is found, the track is cued from whatever words it
    already has, and where it has none, from its arrangement alone. Booth says
    so, and that Precise can listen for the words.
