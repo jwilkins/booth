@@ -122,7 +122,11 @@ impl App {
 
     /// Whether this file is one a swap left behind, so not a stray.
     pub(super) fn left_by_a_swap(&mut self, path: &std::path::Path) -> bool {
-        self.read_swaps().iter().any(|done| done.from.path == path)
+        self.read_swaps().iter().any(|done| {
+            // A linked copy's two names are one file the collection has, by
+            // whichever of them its track goes.
+            done.from.path == path || (done.why == Why::Linked && done.to.path == path)
+        })
     }
 
     fn read_swaps(&mut self) -> &mut Vec<Done> {
@@ -145,6 +149,17 @@ impl App {
         written.is_ok()
     }
 
+    /// Write these down, or say that it could not be done and leave them out.
+    pub(super) fn keep_swaps(&mut self, made: &[Done]) -> bool {
+        let had = self.read_swaps().clone();
+        self.read_swaps().extend(made.iter().cloned());
+        let kept = self.write_swaps();
+        if !kept {
+            *self.read_swaps() = had;
+        }
+        kept
+    }
+
     /// Which swaps can be taken back and which have left a file behind.
     fn refresh_swaps(&mut self) {
         self.read_swaps();
@@ -152,7 +167,11 @@ impl App {
         self.swaps.undoable = (0..done.len())
             .filter(|n| {
                 let done = &done[*n];
-                done.stands(&self.library) && (done.why == Why::Missing || done.from.path.exists())
+                match done.why {
+                    Why::Missing => done.stands(&self.library),
+                    Why::Linked => swap::can_undo(&self.library, done).is_ok(),
+                    _ => done.stands(&self.library) && done.from.path.exists(),
+                }
             })
             .collect();
         let left = swap::left_behind(&self.library, done);
@@ -169,14 +188,24 @@ impl App {
             Act::AskTrash | Act::KeepOld => return,
             Act::Listen => return self.listen_for_quality(),
             Act::Swap => self.make_swaps(),
-            Act::Undo(n) => self.undo_swaps(&[n]),
+            Act::Undo(n) => {
+                let one = self.read_swaps().get(n).cloned();
+                return self.put_back(one.into_iter().collect());
+            }
             // The last first: a file swapped twice goes back the way it came.
             Act::UndoAll => {
-                let all: Vec<usize> = self.swaps.undoable.iter().rev().copied().collect();
-                self.undo_swaps(&all);
+                let all = self.swaps.undoable.clone();
+                let done = self.read_swaps();
+                let all = all.iter().rev().filter_map(|n| done.get(*n).cloned()).collect();
+                return self.put_back(all);
             }
             Act::Trash => self.trash_left_behind(),
         }
+        self.after_swaps();
+    }
+
+    /// What everything else has to know once swaps are made or unmade.
+    pub(super) fn after_swaps(&mut self) {
         self.replan();
         self.rebuild();
         self.save();
@@ -211,11 +240,8 @@ impl App {
         }
         // What it takes to undo them is written before the collection is. If
         // it cannot be, they are not made.
-        let had = self.read_swaps().len();
-        self.read_swaps().extend(made.iter().cloned());
-        if !self.write_swaps() {
+        if !self.keep_swaps(&made) {
             self.library = before;
-            self.read_swaps().truncate(had);
             return;
         }
         for done in &made {
@@ -243,10 +269,7 @@ impl App {
     /// taken apart again. `false` where that could not be saved, and then they
     /// are not to be joined.
     pub(super) fn keep_joined(&mut self, made: &[Done]) -> bool {
-        let had = self.read_swaps().len();
-        self.read_swaps().extend(made.iter().cloned());
-        if !self.write_swaps() {
-            self.read_swaps().truncate(had);
+        if !self.keep_swaps(made) {
             return false;
         }
         for done in made {
@@ -268,8 +291,7 @@ impl App {
         self.refresh_swaps();
         let all = self.swaps.done.as_deref().unwrap_or_default();
         // The last first, as with every swap.
-        let which: Vec<usize> =
-            (0..all.len()).rev().filter(|n| joined.contains(&all[*n])).collect();
+        let which: Vec<Done> = all.iter().rev().filter(|d| joined.contains(d)).cloned().collect();
         self.undo_swaps(&which);
         self.refresh_swaps();
         self.replan();
@@ -310,33 +332,27 @@ impl App {
         }
     }
 
-    fn undo_swaps(&mut self, which: &[usize]) {
-        let done = self.read_swaps().clone();
-        let mut undone = Vec::new();
-        for n in which {
-            let Some(one) = done.get(*n) else { continue };
+    pub(super) fn undo_swaps(&mut self, which: &[Done]) {
+        let mut undone: Vec<&Done> = Vec::new();
+        for one in which {
             match swap::undo(&mut self.library, one) {
                 Ok(()) => {
-                    self.redraw_after_swap(one, &one.to.path, &one.from.path);
+                    match one.why {
+                        Why::Linked => self.redraw_linked(one),
+                        _ => self.redraw_after_swap(one, &one.to.path, &one.from.path),
+                    }
                     // Asked for back, so not to be swapped again by the next
                     // press of the button.
                     self.swaps.skipped.insert(one.from.path.clone());
-                    undone.push(*n);
+                    undone.push(one);
                 }
-                Err(e) => self.note(
-                    format!("{} was not put back: {e:#}", one.from.display_title()),
-                    theme::alert(),
-                ),
+                Err(e) => self.was_not_put_back(&one.from, &format!("{e:#}")),
             }
         }
         if undone.is_empty() {
             return;
         }
-        let mut n = 0;
-        self.read_swaps().retain(|_| {
-            n += 1;
-            !undone.contains(&(n - 1))
-        });
+        self.read_swaps().retain(|done| !undone.contains(&done));
         self.write_swaps();
         self.note(format!("Put back {}.", swap::files(undone.len())), theme::text());
     }
@@ -607,57 +623,82 @@ impl App {
             return None;
         }
         let mut act = None;
-        egui::CollapsingHeader::new(format!("Swapped {}", swap::files(self.swaps.undoable.len())))
-            .id_salt("swapped")
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("swaps-made")
-                    .max_height(140.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for n in self.swaps.undoable.iter().rev().take(SHOWN) {
-                            let Some(one) = done.get(*n) else { continue };
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .small_button("Undo")
-                                    .on_hover_text(match one.why {
-                                        Why::Missing => {
-                                            "Makes them two tracks again, one of them missing."
-                                        }
-                                        _ => "Plays it from the old file again.",
-                                    })
-                                    .clicked()
-                                {
-                                    act = Some(Act::Undo(*n));
-                                }
-                                let title = self.library.get(one.kept).map(Track::display_title);
-                                ui.label(title.unwrap_or_default());
-                                ui.label(
-                                    RichText::new(match one.why {
-                                        Why::Missing => format!(
-                                            "joined with the one missing from {}",
-                                            one.from.path.display()
-                                        ),
-                                        _ => format!(
-                                            "{} instead of {}",
-                                            one.to.quality_text(),
-                                            one.from.quality_text()
-                                        ),
-                                    })
-                                    .size(theme::SMALL)
-                                    .color(theme::dim()),
-                                );
-                            });
-                        }
-                    });
-            });
+        let linked = self
+            .swaps
+            .undoable
+            .iter()
+            .filter(|n| done.get(**n).is_some_and(|one| one.why == Why::Linked))
+            .count();
+        let swapped = self.swaps.undoable.len() - linked;
+        let mut said = Vec::new();
+        if swapped > 0 {
+            said.push(format!("Swapped {}", swap::files(swapped)));
+        }
+        if linked > 0 {
+            said.push(format!("Replaced {} with links", plural(linked, "copy")));
+        }
+        egui::CollapsingHeader::new(said.join(" \u{00B7} ")).id_salt("swapped").show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("swaps-made")
+                .max_height(140.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for n in self.swaps.undoable.iter().rev().take(SHOWN) {
+                        let Some(one) = done.get(*n) else { continue };
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("Undo")
+                                .on_hover_text(match one.why {
+                                    Why::Missing => {
+                                        "Makes them two tracks again, one of them missing."
+                                    }
+                                    Why::Linked => {
+                                        "Makes this a file of its own again, with the tags \
+                                             it had, and a track of its own."
+                                    }
+                                    _ => "Plays it from the old file again.",
+                                })
+                                .clicked()
+                            {
+                                act = Some(Act::Undo(*n));
+                            }
+                            let title = self.library.get(one.kept).map(Track::display_title);
+                            ui.label(title.unwrap_or_default());
+                            ui.label(
+                                RichText::new(match one.why {
+                                    Why::Missing => format!(
+                                        "joined with the one missing from {}",
+                                        one.from.path.display()
+                                    ),
+                                    Why::Linked => {
+                                        format!("link at {}", one.from.path.display())
+                                    }
+                                    _ => format!(
+                                        "{} instead of {}",
+                                        one.to.quality_text(),
+                                        one.from.quality_text()
+                                    ),
+                                })
+                                .size(theme::SMALL)
+                                .color(theme::dim()),
+                            );
+                        });
+                    }
+                });
+        });
         let left = &self.swaps.left_behind;
         let bytes: u64 = left.iter().filter_map(|n| done.get(*n)).map(|d| d.from.bytes).sum();
         let old = format!("{} ({})", plural(left.len(), "old file"), sync::bytes(bytes));
         ui.horizontal_wrapped(|ui| {
             if ui
-                .small_button("Undo all swaps")
-                .on_hover_text("Plays every one of them from its old file again.")
+                .small_button(if linked > 0 { "Undo all" } else { "Undo all swaps" })
+                .on_hover_text(match linked {
+                    0 => "Plays every one of them from its old file again.",
+                    _ => {
+                        "Plays every swapped track from its old file again, and makes every \
+                         link a file of its own again, which takes up the room it freed."
+                    }
+                })
                 .clicked()
             {
                 act = Some(Act::UndoAll);

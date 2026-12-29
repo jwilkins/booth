@@ -35,6 +35,7 @@ use booth_cli::recording::{Same, Summary, LENGTH_ROOM};
 use serde::{Deserialize, Serialize};
 
 use crate::library::{now, plural, Field, Library, Role, Side, StemKit, Track, Written};
+use crate::links::Extra;
 use crate::missing::{settle, Gap, Wanted};
 
 /// What listening to a track's file found, and which file that was.
@@ -192,6 +193,9 @@ pub enum Why {
     /// The other file is not there, and this one is: a missing track joined to
     /// the copy of it the collection has. See [`join`].
     Missing,
+    /// An extra copy of the same file, made another name for the one kept. See
+    /// [`crate::links`].
+    Linked,
 }
 
 /// How one file sits against another in time, and how loud the other is.
@@ -290,7 +294,7 @@ pub fn find(mut copies: Vec<Copy>, stopped: &dyn Fn() -> bool) -> Option<Vec<Off
         }
         let (from, to) = (&copies[from], &copies[to]);
         let laid = match why {
-            Why::Smaller | Why::Missing => None,
+            Why::Smaller | Why::Missing | Why::Linked => None,
             Why::Better => match lay(from, to) {
                 Ok(laid) => Some(laid),
                 Err(e) => {
@@ -436,7 +440,7 @@ pub struct Done {
     /// Whether the old file has been sent to the trash since.
     #[serde(default)]
     pub trashed: bool,
-    /// For a missing track joined to another: the track that was left, as the
+    /// For two tracks joined into one: the track that was left, as the
     /// joining left it, which is how what has been changed since is told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<Box<Track>>,
@@ -586,6 +590,18 @@ pub fn swap(library: &mut Library, library_path: &Path, offer: &Offer) -> Result
         bail!("{} is not there", to.path.display());
     }
     let kept = library.pick_keeper(&[from.id, to.id], library_path);
+    Ok(fold(library, offer, (from, to), kept, HashMap::new()))
+}
+
+/// The swapping itself, once it is known which of the two tracks stays and
+/// what somebody has said where they disagree.
+fn fold(
+    library: &mut Library,
+    offer: &Offer,
+    (from, to): (Track, Track),
+    kept: u32,
+    mut picks: HashMap<Field, Side>,
+) -> Done {
     let gone = if kept == from.id { to.id } else { from.id };
     let later_ms = offer.laid.map_or(0.0, |laid| laid.later_ms);
 
@@ -621,9 +637,8 @@ pub fn swap(library: &mut Library, library_path: &Path, offer: &Offer) -> Result
     // they are on.
     let yours =
         |id: u32| library.get(id).is_some_and(|track| track.cues.iter().any(|cue| cue.yours));
-    let mut picks = HashMap::new();
     if yours(gone) && !yours(kept) {
-        picks.insert(Field::Cues, Side::Other);
+        picks.entry(Field::Cues).or_insert(Side::Other);
     }
     let (stays, goes) = (library.get(kept).cloned(), library.get(gone).cloned());
     library.merge_copy(kept, gone, &picks);
@@ -644,7 +659,7 @@ pub fn swap(library: &mut Library, library_path: &Path, offer: &Offer) -> Result
     if offer.why == Why::Better {
         written_again(library, kept);
     }
-    Ok(Done {
+    Done {
         at: now(),
         why: offer.why,
         kept,
@@ -657,7 +672,46 @@ pub fn swap(library: &mut Library, library_path: &Path, offer: &Offer) -> Result
         trashed: false,
         after: None,
         wanted: None,
-    })
+    }
+}
+
+/// Make one track of two whose files have been made one, with what both knew.
+///
+/// `tags` is what the track is to be tagged, where somebody has said. The two
+/// paths are the same file now, so the track goes by the better of them: the
+/// one in the library folder, or else the one no copier numbered.
+pub fn link(
+    library: &mut Library,
+    library_path: &Path,
+    extra: &Extra,
+    tags: Option<&[String]>,
+) -> Result<Done> {
+    let find =
+        |(id, path): &(u32, PathBuf)| library.get(*id).filter(|track| track.path == *path).cloned();
+    let (Some(from), Some(to)) = (find(&extra.copy), find(&extra.kept)) else {
+        bail!("{} has changed since", extra.copy.1.display());
+    };
+    let kept = to.id;
+    let picks = extra.picks.iter().copied().collect();
+    let offer =
+        Offer { from: extra.copy.clone(), to: extra.kept.clone(), why: Why::Linked, laid: None };
+    let mut done = fold(library, &offer, (from, to), kept, picks);
+    if let Some(track) = library.get_mut(kept) {
+        if let Some(tags) = tags {
+            track.tags = tags.to_vec();
+        }
+        let good = |path: &Path| {
+            (
+                path.starts_with(library_path),
+                crate::library::name_without_copy_number(path).is_none(),
+            )
+        };
+        if good(&extra.copy.1) > good(&track.path) {
+            track.path.clone_from(&extra.copy.1);
+        }
+    }
+    done.after = library.get(kept).cloned().map(Box::new);
+    Ok(done)
 }
 
 /// Join a missing track to the track that plays from a copy of its file: one
@@ -762,24 +816,38 @@ fn written_again(library: &mut Library, id: u32) {
     }
 }
 
+/// Whether the collection is still as a swap left it, so far as undoing it goes.
+pub fn can_undo(library: &Library, done: &Done) -> Result<()> {
+    let track = library.get(done.kept).context("the track has been removed since")?;
+    if !done.stands(library) {
+        bail!("the track has been given another file since");
+    }
+    if library.get(done.gone().id).is_some() {
+        bail!("the other track is in the collection already");
+    }
+    // The track is to go back to the name it had, which has to be there.
+    if done.why == Why::Linked && track.path == done.from.path && !done.to.path.exists() {
+        bail!("{} is not there", done.to.path.display());
+    }
+    Ok(())
+}
+
 /// Take a swap back: the track plays from the file it had, and the one it was
 /// swapped for is a track of its own again.
 ///
 /// What has been done to the track since stays done. A cue set after the swap
 /// moves back with the sound rather than going.
+///
+/// For a linked copy the file itself has to have been put back first: see
+/// [`crate::links::restore`].
 pub fn undo(library: &mut Library, done: &Done) -> Result<()> {
+    can_undo(library, done)?;
     let now_at = library.get(done.kept).context("the track has been removed since")?;
-    if !done.stands(library) {
-        bail!("the track has been given another file since");
-    }
     // One that was missing goes back to being missing.
     if done.why != Why::Missing && !done.from.path.exists() {
         bail!("{} is not there", done.from.path.display());
     }
     let gone = done.gone().clone();
-    if library.get(gone.id).is_some() {
-        bail!("the other track is in the collection already");
-    }
     let restored = match &done.after {
         Some(after) => {
             let before = if done.kept == done.from.id { &done.from } else { &done.to };
@@ -876,7 +944,14 @@ pub fn read(at: &Path) -> Result<Vec<Done>> {
 }
 
 pub fn write(at: &Path, done: &mut Vec<Done>) -> Result<()> {
-    done.drain(..done.len().saturating_sub(MOST));
+    // Never a linked copy: what was in its file and nowhere else is only kept
+    // for as long as this says whose it is.
+    let mut over = done.len().saturating_sub(MOST);
+    done.retain(|one| {
+        let goes = over > 0 && one.why != Why::Linked;
+        over -= usize::from(goes);
+        !goes
+    });
     keep(at, done)
 }
 
@@ -886,7 +961,8 @@ pub fn left_behind<'a>(library: &Library, done: &'a [Done]) -> Vec<&'a Done> {
     done.iter()
         // A missing track's file was never left behind by anybody. It may be
         // on a drive that is plugged in again, and is that drive's.
-        .filter(|done| !done.trashed && done.why != Why::Missing)
+        // And a linked copy's is the very file the track plays.
+        .filter(|done| !done.trashed && !matches!(done.why, Why::Missing | Why::Linked))
         .filter(|done| {
             done.stands(library) && library.get(done.kept).is_some_and(|t| t.path.exists())
         })
@@ -910,6 +986,7 @@ pub fn describe(offer: &Offer, from: &Track, to: &Track) -> String {
             _ => format!("better: {} instead of {}", to.quality_text(), from.quality_text()),
         },
         Why::Missing => "the file it had is missing".to_string(),
+        Why::Linked => "another copy of the same file".to_string(),
     }
 }
 
